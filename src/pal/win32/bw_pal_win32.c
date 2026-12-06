@@ -54,6 +54,7 @@ static int winerr(DWORD e)
         case ERROR_FILENAME_EXCED_RANGE: return ENAMETOOLONG;
         case ERROR_INVALID_HANDLE: return EBADF;
         case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return EEXIST;
+        case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
         case ERROR_INVALID_PARAMETER: case ERROR_INVALID_NAME: return EINVAL;
         case ERROR_DISK_FULL: return ENOSPC;
         default: return EIO;
@@ -687,7 +688,9 @@ bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBu
                 if (got > 0 && got <= need) {
                     const wchar_t *p = buf; size_t len = got;
                     if (len >= 8 && !wcsncmp(p, L"\\\\?\\UNC\\", 8)) {
-                        ok = bw_sb_append_cstr(out_path, "\\\\") && utf8(p + 8, len - 8, out_path);
+                        bw_sb_clear(out_path);
+                        ok = bw_sb_append_cstr(out_path, "\\\\") &&
+                            bw_utf16_to_utf8((const uint16_t *)(p + 8), len - 8, out_path);
                     } else if (len >= 6 && !wcsncmp(p, L"\\\\?\\", 4) && p[5] == L':') {
                         ok = utf8(p + 4, len - 4, out_path);
                     } else {
