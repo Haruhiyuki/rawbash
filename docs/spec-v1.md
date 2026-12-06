@@ -49,3 +49,14 @@
 - **字节流与 CRLF**：全程使用带长度字节流；`read` 不默认吞 `\r`；CRLF 宽容仅作用于脚本源读取；`/dev/null -> NUL` 仅在重定向词展开得单一目标后匹配，普通 argv 透传 `/dev/null`。
 - **状态码**：`PIPESTATUS` 保序，`pipefail` 取最右非零；命令未找到 `127`，找到不可执行 `126`；`set -e` 严格携带语法抑制条件（`if`/`&&`/`||`/`!`/函数/命令替换）。
 - **验证铁律**：`pal_host_posix` 仅用于非 Windows 主机单测核心引擎，不可用于宣称 Win32 PAL 通过；Win32 行为必须经 `windows-latest` CI 或 Windows 真机跑通 `test_probe.exe` 与 ConPTY 测试。
+
+## 4. Windows 遗留与兼容层三层抽象边界
+1. **彻底消灭的兼容层伪问题**：不做 `/c/...` 虚拟根与启发式路径改写（零 `MSYS_NO_PATHCONV`）；不模拟 `fork()`；不伪造 NTFS `chmod`/UID/GID；零外部运行时 DLL。
+2. **由 `pal/win32/` 彻底屏蔽的 Windows 历史遗留**：
+   - 全仓禁用 `*A` ANSI API，上层 100% UTF-8 字节流；
+   - 管道/重定向/文件读写**绕开 CRT 文本模式**，直调原生 `ReadFile`/`WriteFile` 二进制语义（消灭自动 `\r\n` 篡改与 `0x1A` Ctrl-Z 提前 EOF 截断）；
+   - `pal_path` 规范化绝对路径，超阈值自动补齐 `\\?\` / `\\?\UNC\` 突破 260 字符 `MAX_PATH` 遗留；
+   - 并发路径禁止全局 `SetCurrentDirectoryW`/`SetStdHandle`，全部经 `ctx->cwd` 与 `ctx->fds` 抽象；
+   - 放弃 Win7 前老控制台属性 API，统一基于 Win10 (1809+) VT100 + ConPTY + 宽字符控制台 API。
+3. **显式声明、绝不伪抽象的 NT 内核真相**：`.bat`/`.cmd` 二次解析受限字符集、NTFS 文件锁、外部进程高位 FD 映射、交互式 `SIGTSTP` 挂起/恢复、非 UCRT 远古程序自写命令行解析器。
+
