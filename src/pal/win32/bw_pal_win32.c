@@ -340,6 +340,15 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
     err(out_err, 0); return (ptrdiff_t)n;
 }
 bool bw_fd_is_tty(const BwFd *f) { DWORD m; return f && GetConsoleMode(f->h, &m); }
+bool bw_fd_same_file(const BwFd *a, const BwFd *b)
+{
+    if (!a || !b) return false;
+    if (GetFileType(a->h) != FILE_TYPE_DISK || GetFileType(b->h) != FILE_TYPE_DISK) return false;
+    BY_HANDLE_FILE_INFORMATION ia, ib;
+    return GetFileInformationByHandle(a->h, &ia) && GetFileInformationByHandle(b->h, &ib) &&
+        ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+        ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
+}
 
 BwJob *bw_job_create(void)
 {
@@ -494,15 +503,23 @@ bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
         DWORD a = info.dwFileAttributes;
         out->exists = true; out->is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
         FILE_ATTRIBUTE_TAG_INFO tag;
-        out->is_symlink = !follow && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-            GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
-            (tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT);
-        if (out->is_symlink) out->is_dir = false;
+        if (!follow && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) ||
+                tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+                out->is_symlink = true;
+                out->is_dir = false;
+            }
+        }
         out->is_regular = !out->is_dir && !out->is_symlink && GetFileType(h) == FILE_TYPE_DISK;
         out->is_hidden = (a & FILE_ATTRIBUTE_HIDDEN) != 0;
         out->size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
         uint64_t ft = ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
-        out->mtime_sec = ft >= 116444736000000000ULL ? (int64_t)((ft - 116444736000000000ULL) / 10000000ULL) : 0;
+        const uint64_t epoch = 116444736000000000ULL;
+        if (ft >= epoch) out->mtime_sec = (int64_t)((ft - epoch) / 10000000ULL);
+        else {
+            uint64_t diff = epoch - ft;
+            out->mtime_sec = -(int64_t)((diff + 9999999ULL) / 10000000ULL);
+        }
         out->readable = access_file(p, GENERIC_READ, flags);
         out->writable = !(a & FILE_ATTRIBUTE_READONLY) && access_file(p, GENERIC_WRITE, flags);
         out->executable = out->is_dir ? access_file(p, FILE_TRAVERSE, flags) :

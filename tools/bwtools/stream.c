@@ -22,6 +22,11 @@ int tool_cat(Tool *t, int argc, char **argv)
         const char *path = count ? argv[i] : "-";
         BwFd *fd = input(t, path);
         if (!fd) continue;
+        if (bw_fd_same_file(fd, t->out)) {
+            diagnostic(t, path, "输入文件与输出文件相同", 0);
+            bw_fd_release(fd);
+            continue;
+        }
         char buf[CHUNK];
         ptrdiff_t n;
         while (!t->output_failed && (n = read_input(t, fd, path, buf, sizeof(buf))) > 0) {
@@ -74,6 +79,7 @@ typedef struct { char *data; size_t cap, start, len; } Ring;
 static bool ring_append(Ring *r, const char *s, size_t n)
 {
     if (n > SIZE_MAX - r->len) return false;
+    if (r->len + n > (64u * 1024u * 1024u)) return false;
     if (r->len + n > r->cap) {
         size_t cap = r->cap ? r->cap : CHUNK;
         while (cap < r->len + n) {
@@ -140,7 +146,12 @@ static void cut_stream(Tool *t, BwFd *fd, const char *path, Cut cut, bool head)
     Ring r = {0};
     uint64_t lines = 0;
     bool start = true;
-    while (!t->output_failed && (n = read_input(t, fd, path, buf, sizeof(buf))) > 0) {
+    while (!t->output_failed) {
+        size_t req = (!keep_end && head && cut.bytes && remaining < sizeof(buf))
+            ? (size_t)remaining : sizeof(buf);
+        if (!req) break;
+        n = read_input(t, fd, path, buf, req);
+        if (n <= 0) break;
         size_t len = (size_t)n;
         if (!keep_end) {
             size_t k = 0;

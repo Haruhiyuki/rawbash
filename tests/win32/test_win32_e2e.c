@@ -538,10 +538,11 @@ static void test_bwtools(void)
     wchar_t bin[MAX_PATH];
     if (path_for(bin, L"工具 bin") && SetEnvironmentVariableW(L"BW_TEST_BIN", bin)) {
         expect("bwtools PATH 显式激活及隔离",
-               L"PATH=\"$BW_TEST_BIN;$PATH\"; p=$(command -v cat); "
+               L"PATHEXT=.exe; PATH=\"$BW_TEST_BIN;$PATH\"; p=$(command -v cat); "
                L"test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 41; \"$p\" -- '中文 文件' >/dev/null || exit 42; "
                L"p=$(type -P cat); test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 43; "
                L"\"$p\" -- '中文 文件' >/dev/null || exit 44; "
+               L"for cmd in basename cat dirname head ls mkdir tail wc; do command -v \"$cmd\" >/dev/null || exit 45; done; "
                L"PATH=''; command -v cat || echo isolated; "
                L"unset PATH; command -v cat || echo isolated; command -p -v cat || echo default-isolated",
                0, "isolated\nisolated\ndefault-isolated\n", "");

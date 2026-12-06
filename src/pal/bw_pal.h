@@ -15,6 +15,7 @@ bool bw_fd_pipe(BwFd **out_read, BwFd **out_write, int *out_err);
 ptrdiff_t bw_fd_read(BwFd *fd, void *buf, size_t len, int *out_err);
 ptrdiff_t bw_fd_write(BwFd *fd, const void *buf, size_t len, int *out_err);
 bool bw_fd_is_tty(const BwFd *fd);
+bool bw_fd_same_file(const BwFd *a, const BwFd *b);
 
 typedef struct BwCancelToken BwCancelToken;
 BwCancelToken *bw_cancel_create(void);

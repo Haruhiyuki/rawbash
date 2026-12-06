@@ -189,6 +189,9 @@ int main(int argc, char **argv)
     shell(path.data, "PATH=''; command -v cat || echo isolated; unset PATH; command -v cat || echo isolated", "isolated\nisolated\n");
     shell(path.data, "command -p -v cat", access("/usr/bin/cat", X_OK) == 0 ? "/usr/bin/cat\n" : "/bin/cat\n");
     shell(path.data, "command -p cat text", "ok\n");
+    shell(path.data, "cat text >> text 2>/dev/null; echo $?", "1\n");
+    read_file("text", &out); assert(out.len == 3 && !memcmp(out.data, "ok\n", 3));
+    EXPECT("\\\\server\\share\\\n\\\\?\\C:\\\n", "dirname", "\\\\server\\share\\a", "\\\\?\\C:\\file");
     shell("/usr/bin:/bin", "echo \"$PATH\"", "/usr/bin:/bin\n");
     bw_sb_destroy(&path);
     for (size_t i = 0; i < N(commands); ++i) {

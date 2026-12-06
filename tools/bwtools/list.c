@@ -115,32 +115,38 @@ static void list_directory(Tool *t, ListOptions *o, const char *dir, unsigned de
     }
     if (depth > 64) { diagnostic(t, dir, "递归深度超过 64", 0); return; }
     Entries e = {0};
-    BwStrBuf path = {0};
+    BwStrBuf resolved = {0}, path = {0};
+    const char *base_dir = bw_pal_resolve_path(t->cwd, dir, &resolved) ? resolved.data : dir;
     if (o->headings) {
         if (o->printed) say(t, "\n");
         say(t, dir); say(t, ":\n");
     }
     o->printed = true;
     if (o->all) { collect(".", true, &e); collect("..", true, &e); }
-    if (!e.oom && !bw_pal_readdir(t->cwd, dir, collect, &e))
+    if (!e.oom && !bw_pal_readdir(t->cwd, base_dir, collect, &e))
         diagnostic(t, dir, "读取目录失败", 0);
     if (e.oom) { diagnostic(t, dir, "内存不足", ENOMEM); goto done; }
     if (e.n > 1) qsort(e.names, e.n, sizeof(*e.names), o->reverse ? compare_reverse : compare_names);
     for (size_t i = 0; i < e.n && !t->output_failed; ++i) {
         BwStat st;
-        if (entry_stat(t, dir, e.names[i], &path, &st) && visible(o, e.names[i], &st))
+        if (entry_stat(t, base_dir, e.names[i], &path, &st) && visible(o, e.names[i], &st))
             display(t, o, e.names[i], &st);
     }
     if (o->recursive) for (size_t i = 0; i < e.n && !t->output_failed; ++i) {
         const char *name = e.names[i];
         if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
         BwStat st;
-        if (entry_stat(t, dir, name, &path, &st) && visible(o, name, &st) &&
-                st.is_dir && !st.is_symlink)
-            list_directory(t, o, path.data, depth + 1);
+        if (entry_stat(t, base_dir, name, &path, &st) && visible(o, name, &st) &&
+                st.is_dir && !st.is_symlink) {
+            BwStrBuf child = {0};
+            if (!join_path(&child, dir, name)) diagnostic(t, dir, "内存不足", ENOMEM);
+            else list_directory(t, o, child.data, depth + 1);
+            bw_sb_destroy(&child);
+        }
     }
 done:
     destroy_entries(&e);
+    bw_sb_destroy(&resolved);
     bw_sb_destroy(&path);
 }
 

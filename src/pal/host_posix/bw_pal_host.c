@@ -279,6 +279,14 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
     pthread_sigmask(SIG_SETMASK, &old, NULL); err(out_err, e); return result;
 }
 bool bw_fd_is_tty(const BwFd *f) { return f && isatty(f->fd); }
+bool bw_fd_same_file(const BwFd *a, const BwFd *b)
+{
+    if (!a || !b) return false;
+    struct stat sa, sb;
+    return fstat(a->fd, &sa) == 0 && fstat(b->fd, &sb) == 0 &&
+        S_ISREG(sa.st_mode) && S_ISREG(sb.st_mode) &&
+        sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
 
 BwJob *bw_job_create(void) { return calloc(1, sizeof(BwJob)); }
 void bw_job_destroy(BwJob *j) { free(j); }

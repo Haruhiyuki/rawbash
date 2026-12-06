@@ -166,10 +166,41 @@ int tool_basename(Tool *t, int argc, char **argv)
     return t->failed;
 }
 
+static size_t path_root_len(const char *path)
+{
+    size_t n = strlen(path);
+    if (n >= 4 && separator(path[0]) && separator(path[1]) &&
+            (path[2] == '?' || path[2] == '.') && separator(path[3])) {
+        if (n >= 8 && (path[4] == 'U' || path[4] == 'u') && (path[5] == 'N' || path[5] == 'n') &&
+                (path[6] == 'C' || path[6] == 'c') && separator(path[7])) {
+            size_t i = 8;
+            while (i < n && !separator(path[i])) ++i;
+            if (i < n && separator(path[i])) ++i;
+            while (i < n && !separator(path[i])) ++i;
+            if (i < n && separator(path[i])) ++i;
+            return i;
+        }
+        if (n >= 6 && drive(path + 4)) return (n >= 7 && separator(path[6])) ? 7 : 6;
+        return 4;
+    }
+    if (n >= 2 && separator(path[0]) && separator(path[1]) && !separator(path[2])) {
+        size_t i = 2;
+        while (i < n && !separator(path[i])) ++i;
+        if (i < n && separator(path[i])) {
+            ++i;
+            while (i < n && !separator(path[i])) ++i;
+            if (i < n && separator(path[i])) ++i;
+            return i;
+        }
+    }
+    size_t root = drive(path) ? 2 : 0;
+    if (separator(path[root])) ++root;
+    return root;
+}
+
 static void dirname_one(Tool *t, const char *path, bool zero)
 {
-    size_t n = strlen(path), root = drive(path) ? 2 : 0;
-    if (separator(path[root])) ++root;
+    size_t n = strlen(path), root = path_root_len(path);
     while (n > root && separator(path[n - 1])) --n;
     while (n > root && !separator(path[n - 1])) --n;
     while (n > root && separator(path[n - 1])) --n;
