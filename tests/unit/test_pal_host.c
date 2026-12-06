@@ -3,6 +3,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>

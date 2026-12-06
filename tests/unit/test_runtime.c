@@ -1,4 +1,5 @@
 #include "runtime/bw_runtime.h"
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

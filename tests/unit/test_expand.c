@@ -2,6 +2,7 @@
 #include "expand/bw_regex.h"
 #include "frontend/bw_lexer.h"
 #include "pal/bw_pal.h"
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
