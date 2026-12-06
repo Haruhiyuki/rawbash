@@ -33,4 +33,23 @@ BwLineStatus bw_lineedit_read(BwConsole *console, BwFd *fd_in, BwFd *fd_out,
                              const char *prompt, BwHistory *hist,
                              BwCancelToken *cancel, BwStrBuf *out_line);
 
+typedef enum { BW_COMP_COMMAND = 0, BW_COMP_VAR, BW_COMP_PATH } BwCompKind;
+/* 候选为未转义完整 token（变量可提供裸名称或带 $ 前缀的名称）。 */
+typedef bool (*BwCompAddFn)(const char *text, bool is_dir, void *ctx);
+typedef void (*BwCompProviderFn)(BwCompKind kind, const char *prefix, size_t prefix_len,
+                                BwCompAddFn add, void *add_ctx, void *userdata);
+typedef struct {
+    BwCompProviderFn complete;
+    void *complete_userdata;
+    const char *cwd;
+} BwLineEditOpts;
+/* 调用方负责编辑与前台模式的切换；非 TTY 输入不回显。 */
+BwLineStatus bw_lineedit_read_ex(BwConsole *console, BwFd *fd_in, BwFd *fd_out,
+                                const char *prompt, BwHistory *hist,
+                                BwCancelToken *cancel, const BwLineEditOpts *opts,
+                                BwStrBuf *out_line);
+BwLineStatus bw_lineedit_run_keys(const BwKeyEvent *keys, size_t key_count, BwFd *fd_out,
+                                 const char *prompt, BwHistory *hist,
+                                 const BwLineEditOpts *opts, BwStrBuf *out_line);
+
 #endif

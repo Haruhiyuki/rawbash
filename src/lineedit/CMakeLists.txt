@@ -1,4 +1,4 @@
-add_library(bashwin_lineedit STATIC bw_lineedit.c)
+add_library(bashwin_lineedit STATIC bw_lineedit.c bw_complete.c)
 target_link_libraries(bashwin_lineedit PUBLIC bashwin_base bashwin_pal bashwin_warnings)
 
 if(BASHWIN_BUILD_TESTS)

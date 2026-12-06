@@ -95,6 +95,18 @@ BwConsole *bw_console_init(BwCancelToken *sigint_token);
 void bw_console_enter_edit(BwConsole *c);
 void bw_console_enter_foreground(BwConsole *c);
 void bw_console_destroy(BwConsole *c);
+typedef enum {
+    BW_KEY_NONE = 0, BW_KEY_CHAR, BW_KEY_ENTER, BW_KEY_BACKSPACE, BW_KEY_DELETE,
+    BW_KEY_TAB, BW_KEY_LEFT, BW_KEY_RIGHT, BW_KEY_UP, BW_KEY_DOWN, BW_KEY_HOME,
+    BW_KEY_END, BW_KEY_CTRL_LEFT, BW_KEY_CTRL_RIGHT, BW_KEY_ALT_B, BW_KEY_ALT_F,
+    BW_KEY_CTRL_A, BW_KEY_CTRL_B, BW_KEY_CTRL_C, BW_KEY_CTRL_D, BW_KEY_CTRL_E,
+    BW_KEY_CTRL_F, BW_KEY_CTRL_H, BW_KEY_CTRL_K, BW_KEY_CTRL_L, BW_KEY_CTRL_N,
+    BW_KEY_CTRL_P, BW_KEY_CTRL_R, BW_KEY_CTRL_T, BW_KEY_CTRL_U, BW_KEY_CTRL_W,
+    BW_KEY_ESC, BW_KEY_EOF, BW_KEY_INTERRUPTED, BW_KEY_ERROR, BW_KEY_CTRL_G
+} BwKeyKind;
+typedef struct { BwKeyKind kind; uint32_t cp; } BwKeyEvent;
+bool bw_console_read_key(BwConsole *c, BwKeyEvent *out);
+int bw_console_width(const BwConsole *c);
 /* 读取一行 UTF-8（保留末尾 LF/CRLF）；>0 为字节数，0 为 EOF，-2 为取消，-1 为错误。 */
 ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out);
 #endif

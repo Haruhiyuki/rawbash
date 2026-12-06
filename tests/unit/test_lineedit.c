@@ -113,7 +113,10 @@ static void test_stream(void)
     const char source[] = "中文😀\r\n\n\r\r\nlast\r";
     assert(bw_fd_write(w, source, sizeof(source) - 1, NULL) == (ptrdiff_t)(sizeof(source) - 1));
     bw_fd_release(w);
-    assert(bw_lineedit_read(NULL, r, prompt_w, "prompt> ", h, NULL, &out) == BW_LINE_OK);
+    BwConsole *console = bw_console_init(NULL);
+    assert(console);
+    assert(bw_lineedit_read_ex(console, r, prompt_w, "prompt> ", h, NULL, NULL, &out) == BW_LINE_OK);
+    bw_console_destroy(console);
     assert(!strcmp(out.data, "中文😀"));
     assert(bw_lineedit_read(NULL, r, NULL, NULL, h, NULL, &out) == BW_LINE_OK && !out.len);
     assert(bw_lineedit_read(NULL, r, NULL, NULL, h, NULL, &out) == BW_LINE_OK && !strcmp(out.data, "\r"));
@@ -184,11 +187,260 @@ static void test_cancel(void)
     bw_sb_destroy(&out);
 }
 
+
+#define K(kind) {BW_KEY_##kind, 0}
+#define C(cp) {BW_KEY_CHAR, (cp)}
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static void key_expect(const BwKeyEvent *keys, size_t n, BwHistory *h,
+                       const BwLineEditOpts *opts, const char *expected)
+{
+    BwStrBuf out = {0};
+    assert(bw_lineedit_run_keys(keys, n, NULL, "$ ", h, opts, &out) == BW_LINE_OK);
+    assert(out.data && !strcmp(out.data, expected));
+    bw_sb_destroy(&out);
+}
+#define EXPECT(keys, expected) key_expect(keys, COUNT(keys), NULL, NULL, expected)
+
+static void test_emacs(void)
+{
+    const BwKeyEvent movement[] = {
+        C('b'), C('d'), K(LEFT), C('c'), K(HOME), C('a'), K(RIGHT),
+        K(CTRL_F), K(CTRL_B), C('X'), K(END), C('e'), K(CTRL_A),
+        K(DELETE), K(CTRL_E), C('!'), K(ENTER)
+    };
+    EXPECT(movement, "bXcde!");
+    const BwKeyEvent delete_keys[] = {
+        C('a'), C('b'), C('c'), C('d'), K(LEFT), K(BACKSPACE),
+        K(CTRL_H), K(HOME), K(CTRL_D), C('x'), K(ENTER)
+    };
+    EXPECT(delete_keys, "xd");
+    const BwKeyEvent kill[] = {
+        C('a'), C(' '), C('b'), C('c'), C(' '), C('d'), K(CTRL_W),
+        K(CTRL_LEFT), K(CTRL_K), K(CTRL_U), C('x'), K(CTRL_L), K(ENTER)
+    };
+    EXPECT(kill, "x");
+    const BwKeyEvent word[] = {
+        C('a'), C('b'), C(' '), C('c'), C('d'), K(ALT_B),
+        C('X'), K(CTRL_LEFT), K(ALT_B), C('Y'), K(ALT_F),
+        K(CTRL_RIGHT), C('Z'), K(ENTER)
+    };
+    EXPECT(word, "Yab XcdZ");
+    const BwKeyEvent transpose_keys[] = {
+        C('a'), C('c'), K(CTRL_T), C('b'), K(HOME), K(RIGHT),
+        K(CTRL_T), K(CTRL_T), K(ENTER)
+    };
+    EXPECT(transpose_keys, "abc");
+    const BwKeyEvent kill_start[] = {
+        C('a'), C('b'), C('c'), K(LEFT), K(CTRL_U), C('X'), K(ENTER)
+    };
+    EXPECT(kill_start, "Xc");
+    const BwKeyEvent kill_end[] = {
+        C('a'), C('b'), C('c'), K(HOME), K(RIGHT), K(CTRL_K), K(ENTER)
+    };
+    EXPECT(kill_end, "a");
+    const BwKeyEvent kill_word[] = {
+        C('a'), C(' '), C('b'), C('-'), C('c'), K(CTRL_W), K(ENTER)
+    };
+    EXPECT(kill_word, "a ");
+    const BwKeyEvent utf8[] = {
+        C(0x4e2d), C(0x6587), C(0x1f600), K(LEFT), K(CTRL_H),
+        C(0x5b57), K(LEFT), K(CTRL_T), K(END), K(BACKSPACE), K(ENTER)
+    };
+    EXPECT(utf8, "字中");
+    const BwKeyEvent wide_delete[] = {C(0x4e2d), C(0x1f600), C('x'), K(HOME), K(DELETE), K(RIGHT), K(CTRL_D), K(ENTER)};
+    EXPECT(wide_delete, "😀");
+
+    BwStrBuf out = {0};
+    const BwKeyEvent interrupt[] = {C('x'), K(CTRL_C)};
+    const BwKeyEvent eof[] = {K(CTRL_D)};
+    assert(bw_lineedit_run_keys(interrupt, COUNT(interrupt), NULL, "", NULL, NULL, &out) == BW_LINE_INTERRUPTED);
+    assert(!out.len);
+    assert(bw_lineedit_run_keys(eof, COUNT(eof), NULL, "", NULL, NULL, &out) == BW_LINE_EOF);
+    assert(!out.len);
+    const BwKeyEvent cancel[] = {K(INTERRUPTED)};
+    assert(bw_lineedit_run_keys(cancel, COUNT(cancel), NULL, "", NULL, NULL, &out) == BW_LINE_INTERRUPTED);
+    bw_sb_destroy(&out);
+}
+
+static BwHistory *sample_history(void)
+{
+    BwHistory *h = bw_history_create(10);
+    assert(h);
+    assert(bw_history_add(h, "echo old", 8));
+    assert(bw_history_add(h, "ls", 2));
+    assert(bw_history_add(h, "echo new", 8));
+    return h;
+}
+static void test_history_keys(void)
+{
+    BwHistory *h = sample_history();
+    const BwKeyEvent draft[] = {
+        C('x'), C('z'), K(LEFT), K(UP), K(CTRL_P), K(UP), K(UP),
+        K(DOWN), K(CTRL_N), K(DOWN), K(DOWN), C('y'), K(ENTER)
+    };
+    key_expect(draft, COUNT(draft), h, NULL, "xyz");
+    bw_history_destroy(h);
+    h = sample_history();
+    const BwKeyEvent search[] = {
+        K(CTRL_R), C('e'), C('c'), C('h'), K(CTRL_R), K(ENTER)
+    };
+    key_expect(search, COUNT(search), h, NULL, "echo old");
+    bw_history_destroy(h);
+    h = sample_history();
+    const BwKeyEvent search_edit[] = {
+        K(CTRL_R), C('l'), C('s'), K(LEFT), C('!'), K(ENTER)
+    };
+    key_expect(search_edit, COUNT(search_edit), h, NULL, "ls!");
+    bw_history_destroy(h);
+    h = sample_history();
+    const BwKeyEvent search_cancel[] = {
+        C('x'), C('z'), K(LEFT), K(CTRL_R), C('e'), K(CTRL_G),
+        C('y'), K(CTRL_R), C('l'), K(CTRL_C), K(ENTER)
+    };
+    key_expect(search_cancel, COUNT(search_cancel), h, NULL, "xyz");
+    const BwKeyEvent search_escape[] = {K(CTRL_R), C('l'), K(ESC), K(END), C('!'), K(ENTER)};
+    key_expect(search_escape, COUNT(search_escape), h, NULL, "ls!");
+    bw_history_destroy(h);
+    h = sample_history();
+    const BwKeyEvent search_backspace[] = {K(CTRL_R), C('l'), C('x'), K(BACKSPACE), K(RIGHT), K(ENTER)};
+    key_expect(search_backspace, COUNT(search_backspace), h, NULL, "ls");
+    bw_history_destroy(h);
+}
+
+typedef struct { BwCompKind expected; unsigned calls; const char *last_prefix; } CompletionTest;
+static void complete(BwCompKind kind, const char *prefix, size_t n,
+                     BwCompAddFn add, void *ctx, void *userdata)
+{
+    CompletionTest *test = userdata;
+    assert(kind == test->expected && strlen(prefix) == n);
+    test->calls++;
+    if (test->last_prefix) assert(!strcmp(prefix, test->last_prefix));
+    if (kind == BW_COMP_COMMAND) {
+        assert(add("echo", false, ctx));
+        assert(add("printf", false, ctx));
+        assert(add("printenv", false, ctx));
+        assert(add("printenv", false, ctx));
+    } else if (kind == BW_COMP_VAR) {
+        assert(add("HOME", false, ctx));
+        assert(add("HOST", false, ctx));
+    } else {
+        assert(add("dir", true, ctx));
+        assert(add("file name", false, ctx));
+        assert(add("file note", false, ctx));
+    }
+}
+static void capture_keys(const BwKeyEvent *keys, size_t n, const char *prompt,
+                         BwHistory *h, const BwLineEditOpts *opts, const char *expected,
+                         BwStrBuf *render)
+{
+    BwFd *r, *w;
+    assert(bw_fd_pipe(&r, &w, NULL));
+    BwStrBuf out = {0};
+    assert(bw_lineedit_run_keys(keys, n, w, prompt, h, opts, &out) == BW_LINE_OK);
+    assert(!strcmp(out.data, expected));
+    bw_fd_release(w);
+    char buf[128];
+    ptrdiff_t got;
+    while ((got = bw_fd_read(r, buf, sizeof(buf), NULL)) > 0)
+        assert(bw_sb_append(render, buf, (size_t)got));
+    assert(!got);
+    bw_fd_release(r);
+    bw_sb_destroy(&out);
+}
+static void test_completion(void)
+{
+    CompletionTest t = {BW_COMP_COMMAND, 0, "ec"};
+    BwLineEditOpts opts = {complete, &t, NULL};
+    const BwKeyEvent command[] = {C('e'), C('c'), K(TAB), K(ENTER)};
+    key_expect(command, COUNT(command), NULL, &opts, "echo ");
+    assert(t.calls == 1);
+    const BwKeyEvent pipeline[] = {
+        C('x'), C(' '), C('|'), C(' '), C('e'), C('c'), K(TAB), K(ENTER)
+    };
+    key_expect(pipeline, COUNT(pipeline), NULL, &opts, "x | echo ");
+    const BwKeyEvent multi[] = {C('p'), C('r'), K(TAB), K(TAB), K(ENTER)};
+    t.last_prefix = NULL;
+    BwStrBuf render = {0};
+    capture_keys(multi, COUNT(multi), "$ ", NULL, &opts, "print", &render);
+    assert(strstr(render.data, "printenv  printf"));
+    bw_sb_clear(&render);
+    const BwKeyEvent variable[] = {
+        C('$'), C('{'), C('H'), C('O'), C('M'), K(TAB), K(ENTER)
+    };
+    t.expected = BW_COMP_VAR; t.last_prefix = "${HOM";
+    key_expect(variable, COUNT(variable), NULL, &opts, "${HOME} ");
+    const BwKeyEvent var_multi[] = {C('$'), C('H'), K(TAB), K(TAB), K(ENTER)};
+    t.last_prefix = NULL;
+    capture_keys(var_multi, COUNT(var_multi), "$ ", NULL, &opts, "$HO", &render);
+    assert(strstr(render.data, "$HOME  $HOST"));
+    t.expected = BW_COMP_PATH;
+    const BwKeyEvent path[] = {
+        C('x'), C(' '), C('f'), C('i'), C('l'), C('e'), C(0x5c), C(' '), C('n'), C('a'), K(TAB), K(ENTER)
+    };
+    key_expect(path, COUNT(path), NULL, &opts, "x file\\ name ");
+    const BwKeyEvent path_multi[] = {C('x'), C(' '), C('f'), K(TAB), K(TAB), K(ENTER)};
+    bw_sb_clear(&render);
+    capture_keys(path_multi, COUNT(path_multi), "$ ", NULL, &opts, "x file\\ n", &render);
+    assert(strstr(render.data, "file name  file note"));
+    const BwKeyEvent dir[] = {C('x'), C(' '), C('d'), K(TAB), K(ENTER)};
+    key_expect(dir, COUNT(dir), NULL, &opts, "x dir/");
+    bw_sb_destroy(&render);
+}
+static void test_default_path(void)
+{
+    BwStrBuf dir = {0}, cwd = {0}, name = {0};
+    assert(bw_pal_temp_dir(&cwd));
+    assert(bw_pal_mktemp(cwd.data, "bash-win-lineedit-XXXXXX", true, &name, NULL));
+    assert(bw_pal_resolve_path(cwd.data, name.data, &dir));
+    bw_sb_destroy(&name);
+    BwFd *fd = bw_fd_open_raw(dir.data, "中文 name", BW_OPEN_WRITE_EXCL, NULL);
+    assert(fd);
+    bw_fd_release(fd);
+    assert(bw_pal_mkdir(dir.data, "folder", NULL));
+    BwLineEditOpts opts = {NULL, NULL, dir.data};
+    const BwKeyEvent k[] = {C('x'), C(' '), C(0x4e2d), K(TAB), K(ENTER)};
+    key_expect(k, COUNT(k), NULL, &opts, "x 中文\\ name ");
+    const BwKeyEvent folder[] = {C('.'), C('/'), C('f'), K(TAB), K(ENTER)};
+    key_expect(folder, COUNT(folder), NULL, &opts, "./folder/");
+    assert(bw_pal_unlink(dir.data, "中文 name", false, NULL));
+    assert(bw_pal_rmdir(dir.data, "folder", NULL));
+    assert(bw_pal_rmdir(cwd.data, dir.data, NULL));
+    bw_sb_destroy(&dir); bw_sb_destroy(&cwd);
+}
+static void test_render(void)
+{
+    const BwKeyEvent k[] = {C(0x4e2d), C(0x1f600), K(LEFT), K(CTRL_L), K(ENTER)};
+    BwStrBuf render = {0};
+    capture_keys(k, COUNT(k), "\x1b[32m提示\x1b[0m$ ", NULL, NULL, "中😀", &render);
+    assert(strstr(render.data, "\x1b[32m提示\x1b[0m$ 中😀\r\x1b[8C"));
+    assert(strstr(render.data, "\x1b[2J\x1b[H"));
+    bw_sb_clear(&render);
+    BwHistory *h = sample_history();
+    const BwKeyEvent search[] = {K(CTRL_R), C('l'), K(ENTER)};
+    capture_keys(search, COUNT(search), "$ ", h, NULL, "ls", &render);
+    assert(strstr(render.data, "(reverse-i-search)'l': ls"));
+    bw_history_destroy(h);
+    bw_sb_clear(&render);
+    char long_prompt[79];
+    memset(long_prompt, 'p', 78);
+    long_prompt[78] = 0;
+    const BwKeyEvent wrapped[] = {C(0x4e2d), C('a'), K(HOME), K(ENTER)};
+    capture_keys(wrapped, COUNT(wrapped), long_prompt, NULL, NULL, "中a", &render);
+    assert(strstr(render.data, "中\r\na\r\x1b[1A\x1b[78C"));
+    bw_sb_destroy(&render);
+}
+
 int main(void)
 {
     test_history();
     test_prompt();
     test_stream();
     test_cancel();
+    test_emacs();
+    test_history_keys();
+    test_completion();
+    test_default_path();
+    test_render();
     return 0;
 }

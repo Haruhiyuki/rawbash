@@ -1,6 +1,10 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "pal/bw_pal.h"
+#include "pal/bw_console_keys.h"
+#include "base/bw_utf8.h"
+#include <termios.h>
+#include <sys/ioctl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,7 +29,7 @@ struct BwCancelToken { int rd, wr; atomic_bool set; };
 struct BwJob { int unused; };
 struct BwProc { pid_t pid; bool waited; int code; };
 struct BwThread { pthread_t thread; BwThreadFn fn; void *arg; };
-struct BwConsole { BwCancelToken *token; };
+struct BwConsole { BwCancelToken *token; struct termios saved; bool valid, editing, cr; int pending; };
 static pthread_key_t cancel_key;
 static pthread_once_t cancel_once = PTHREAD_ONCE_INIT;
 static bool cancel_key_valid;
@@ -821,13 +825,145 @@ void bw_pal_iter_host_env(BwEnvIterFn cb, void *ud)
         if (eq && eq != *p) cb(*p, (size_t)(eq-*p), eq+1, strlen(eq+1), ud);
     }
 }
-BwConsole *bw_console_init(BwCancelToken *t) { BwConsole *c = malloc(sizeof(*c)); if (c) c->token = t; return c; }
-void bw_console_enter_edit(BwConsole *c) { (void)c; }
-void bw_console_enter_foreground(BwConsole *c) { (void)c; }
-void bw_console_destroy(BwConsole *c) { free(c); }
+BwConsole *bw_console_init(BwCancelToken *t)
+{
+    BwConsole *c = calloc(1, sizeof(*c));
+    if (c) {
+        c->token = t;
+        c->valid = tcgetattr(STDIN_FILENO, &c->saved) == 0;
+        c->pending = -1;
+    }
+    return c;
+}
+void bw_console_enter_edit(BwConsole *c)
+{
+    if (!c || !c->valid || c->editing) return;
+    struct termios raw = c->saved;
+    raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | ICRNL | INLCR | IGNCR | INPCK | ISTRIP | IXON | IXOFF | IXANY | PARMRK);
+    raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | IEXTEN | ISIG);
+    raw.c_cflag = (raw.c_cflag & (tcflag_t)~(CSIZE | PARENB)) | CS8;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    c->editing = tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
+}
+void bw_console_enter_foreground(BwConsole *c)
+{
+    if (c && c->editing && tcsetattr(STDIN_FILENO, TCSANOW, &c->saved) == 0)
+        c->editing = false;
+}
+void bw_console_destroy(BwConsole *c)
+{
+    bw_console_enter_foreground(c);
+    free(c);
+}
+int bw_console_width(const BwConsole *c)
+{
+    (void)c;
+    struct winsize w;
+    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col) return w.ws_col;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col) return w.ws_col;
+    return 80;
+}
+
+/* 返回字节或负值：EOF、取消、错误、短暂超时。 */
+static int console_byte(BwConsole *c, int timeout)
+{
+    BwCancelToken *t = c->token ? c->token : thread_cancel();
+    if (bw_cancel_is_set(t)) return -2;
+    if (c->pending >= 0) {
+        int b = c->pending;
+        c->pending = -1;
+        return b;
+    }
+    struct pollfd p[2] = {{STDIN_FILENO, POLLIN, 0}, {t ? t->rd : -1, POLLIN, 0}};
+    for (;;) {
+        int rc = poll(p, 2, timeout);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return -3;
+        if (bw_cancel_is_set(t) || p[1].revents) return -2;
+        if (!rc) return -4;
+        unsigned char b;
+        ssize_t n = read(STDIN_FILENO, &b, 1);
+        if (n < 0 && errno == EINTR) continue;
+        return n > 0 ? b : n == 0 ? -1 : -3;
+    }
+}
+
+static BwKeyKind byte_status(int b)
+{
+    return b == -2 ? BW_KEY_INTERRUPTED : b == -1 ? BW_KEY_EOF : BW_KEY_ERROR;
+}
+static BwKeyKind escape_key(BwConsole *c)
+{
+    int b = console_byte(c, 40);
+    if (b == -4) return BW_KEY_ESC;
+    if (b < 0) return byte_status(b);
+    if (b == 'b' || b == 'B') return BW_KEY_ALT_B;
+    if (b == 'f' || b == 'F') return BW_KEY_ALT_F;
+    if (b != '[' && b != 'O') { c->pending = b; return BW_KEY_ESC; }
+    char seq[24];
+    size_t n = 0;
+    do {
+        b = console_byte(c, 40);
+        if (b == -4) return BW_KEY_ESC;
+        if (b < 0) return byte_status(b);
+        if (n == sizeof(seq) - 1) return BW_KEY_NONE;
+        seq[n++] = (char)b;
+    } while (b < 0x40 || b > 0x7e);
+    seq[n] = 0;
+    if (!strcmp(seq, "1;5C")) return BW_KEY_CTRL_RIGHT;
+    if (!strcmp(seq, "1;5D")) return BW_KEY_CTRL_LEFT;
+    if (!strcmp(seq, "3~")) return BW_KEY_DELETE;
+    if (!strcmp(seq, "1~") || !strcmp(seq, "7~")) return BW_KEY_HOME;
+    if (!strcmp(seq, "4~") || !strcmp(seq, "8~")) return BW_KEY_END;
+    if (n != 1) return BW_KEY_NONE;
+    switch (b) {
+    case 'A': return BW_KEY_UP;
+    case 'B': return BW_KEY_DOWN;
+    case 'C': return BW_KEY_RIGHT;
+    case 'D': return BW_KEY_LEFT;
+    case 'H': return BW_KEY_HOME;
+    case 'F': return BW_KEY_END;
+    default: return BW_KEY_NONE;
+    }
+}
+bool bw_console_read_key(BwConsole *c, BwKeyEvent *out)
+{
+    if (!out) return false;
+    *out = (BwKeyEvent){BW_KEY_ERROR, 0};
+    if (!c) return false;
+    int b;
+    do {
+        b = console_byte(c, -1);
+        if (!(c->cr && b == 10)) break;
+        c->cr = false;
+    } while (true);
+    c->cr = b == 13;
+    if (b < 0) out->kind = byte_status(b);
+    else if (b == 27) out->kind = escape_key(c);
+    else if (b < 128) *out = bw_console_char_key((uint32_t)b);
+    else {
+        char bytes[4] = {(char)b, 0, 0, 0};
+        size_t n = b >= 0xc2 && b <= 0xdf ? 2 : b >= 0xe0 && b <= 0xef ? 3 :
+                   b >= 0xf0 && b <= 0xf4 ? 4 : 1;
+        size_t i;
+        for (i = 1; i < n; i++) {
+            b = console_byte(c, -1);
+            if (b == -2 || b == -3) { out->kind = byte_status(b); return b != -3; }
+            if (b < 0 || (b & 0xc0) != 0x80) { c->pending = b; break; }
+            bytes[i] = (char)b;
+        }
+        uint32_t cp;
+        bw_utf8_decode(bytes, i, &cp);
+        *out = (BwKeyEvent){BW_KEY_CHAR, cp};
+    }
+    return out->kind != BW_KEY_ERROR;
+}
 ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
 {
     BwFd *f = bw_fd_std(0); if (!f) return -1;
+    bool editing = c && c->editing;
+    if (editing) bw_console_enter_foreground(c);
     bool registered = c && c->token && bw_cancel_register_thread(c->token);
     bw_sb_clear(out); ptrdiff_t n;
     char ch;
@@ -836,5 +972,7 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
         if (ch == '\n') break;
     }
     if (registered) bw_cancel_unregister_thread(c->token);
-    bw_fd_release(f); return n < 0 ? n : (ptrdiff_t)out->len;
+    bw_fd_release(f);
+    if (editing) bw_console_enter_edit(c);
+    return n < 0 ? n : (ptrdiff_t)out->len;
 }

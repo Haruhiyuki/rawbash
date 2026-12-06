@@ -1,4 +1,5 @@
 #include "pal/bw_pal.h"
+#include "pal/bw_console_keys.h"
 #include "base/bw_utf8.h"
 #include <windows.h>
 #include <errno.h>
@@ -17,7 +18,15 @@ struct BwCancelToken { HANDLE event, stop, worker; CRITICAL_SECTION lock; Cancel
 struct BwJob { HANDLE h; };
 struct BwProc { HANDLE h; DWORD pid; BwJob *task_job; };
 struct BwThread { HANDLE h; BwThreadFn fn; void *arg; };
-struct BwConsole { HANDLE in; DWORD saved_mode; BwCancelToken *token; bool mode_valid, editing; };
+struct BwConsole {
+    HANDLE in, outputs[2];
+    DWORD saved_mode, output_modes[2];
+    BwCancelToken *token;
+    bool mode_valid, editing, output_valid[2], cr;
+    KEY_EVENT_RECORD pending;
+    WORD repeats;
+    uint16_t surrogate;
+};
 /* 使用 Win32 TLS，避免 MinGW 的模拟 TLS 引入 libwinpthread 运行时。 */
 static INIT_ONCE cancel_tls_once = INIT_ONCE_STATIC_INIT;
 static DWORD cancel_tls = TLS_OUT_OF_INDEXES;
@@ -1040,6 +1049,10 @@ BwConsole *bw_console_init(BwCancelToken *t)
     BwConsole *c = calloc(1, sizeof(*c)); if (!c) return NULL;
     c->in = GetStdHandle(STD_INPUT_HANDLE); c->token = t;
     c->mode_valid = valid_handle(c->in) && GetConsoleMode(c->in, &c->saved_mode);
+    c->outputs[0] = GetStdHandle(STD_OUTPUT_HANDLE);
+    c->outputs[1] = GetStdHandle(STD_ERROR_HANDLE);
+    for (size_t i = 0; i < 2; i++)
+        c->output_valid[i] = valid_handle(c->outputs[i]) && GetConsoleMode(c->outputs[i], &c->output_modes[i]);
     if (t) {
         if (InterlockedCompareExchangePointer(&console_token, t, NULL)) { free(c); return NULL; }
         if (!SetConsoleCtrlHandler(ctrl_handler, TRUE)) { InterlockedExchangePointer(&console_token, NULL); free(c); return NULL; }
@@ -1048,12 +1061,110 @@ BwConsole *bw_console_init(BwCancelToken *t)
 }
 void bw_console_enter_edit(BwConsole *c)
 {
-    if (c && c->mode_valid && !c->editing)
-        c->editing = SetConsoleMode(c->in, c->saved_mode|ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT|ENABLE_PROCESSED_INPUT) != FALSE;
+    if (!c || !c->mode_valid || c->editing) return;
+    /* Ctrl+C/G 作为编辑按键读取；前台任务仍使用原始控制信号模式。 */
+    DWORD mode = c->saved_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+                                  ENABLE_PROCESSED_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT |
+                                  ENABLE_QUICK_EDIT_MODE);
+    mode |= ENABLE_EXTENDED_FLAGS;
+    c->editing = SetConsoleMode(c->in, mode) != FALSE;
+    if (c->editing) {
+        for (size_t i = 0; i < 2; i++)
+            if (c->output_valid[i])
+                SetConsoleMode(c->outputs[i], c->output_modes[i] |
+                               ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
 }
 void bw_console_enter_foreground(BwConsole *c)
 {
-    if (c && c->editing && SetConsoleMode(c->in, c->saved_mode)) c->editing = false;
+    if (!c || !c->editing) return;
+    for (size_t i = 0; i < 2; i++)
+        if (c->output_valid[i]) SetConsoleMode(c->outputs[i], c->output_modes[i]);
+    if (SetConsoleMode(c->in, c->saved_mode)) c->editing = false;
+}
+int bw_console_width(const BwConsole *c)
+{
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (c) for (int i = 1; i >= 0; i--) {
+        if (c->output_valid[i] && GetConsoleScreenBufferInfo(c->outputs[i], &info))
+            return info.srWindow.Right - info.srWindow.Left + 1;
+    }
+    return 80;
+}
+
+bool bw_console_read_key(BwConsole *c, BwKeyEvent *out)
+{
+    if (!out) return false;
+    *out = (BwKeyEvent){BW_KEY_ERROR, 0};
+    if (!c || !c->mode_valid) return false;
+    BwCancelToken *t = c->token ? c->token : thread_cancel();
+    for (;;) {
+        if (bw_cancel_is_set(t)) { out->kind = BW_KEY_INTERRUPTED; return true; }
+        if (!c->repeats) {
+            HANDLE handles[2] = {c->in, t ? t->event : NULL};
+            DWORD wait = WaitForMultipleObjects(t ? 2 : 1, handles, FALSE, INFINITE);
+            if (wait == WAIT_OBJECT_0 + 1 || bw_cancel_is_set(t)) {
+                out->kind = BW_KEY_INTERRUPTED; return true;
+            }
+            if (wait != WAIT_OBJECT_0) return false;
+            INPUT_RECORD record;
+            DWORD got;
+            if (!ReadConsoleInputW(c->in, &record, 1, &got)) {
+                if (GetLastError() == ERROR_OPERATION_ABORTED) {
+                    out->kind = BW_KEY_INTERRUPTED; return true;
+                }
+                if (GetLastError() == ERROR_BROKEN_PIPE || GetLastError() == ERROR_HANDLE_EOF) {
+                    out->kind = BW_KEY_EOF; return true;
+                }
+                return false;
+            }
+            if (!got) { out->kind = BW_KEY_EOF; return true; }
+            if (record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown) continue;
+            c->pending = record.Event.KeyEvent;
+            c->repeats = c->pending.wRepeatCount ? c->pending.wRepeatCount : 1;
+        }
+        KEY_EVENT_RECORD k = c->pending;
+        uint32_t cp = k.uChar.UnicodeChar;
+        bool ctrl = (k.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+        bool alt = (k.dwControlKeyState & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0;
+        if (c->surrogate) {
+            if (cp >= 0xdc00 && cp <= 0xdfff) {
+                cp = 0x10000u + ((c->surrogate - 0xd800u) << 10) + cp - 0xdc00u;
+                c->surrogate = 0;
+            } else {
+                c->surrogate = 0;
+                *out = (BwKeyEvent){BW_KEY_CHAR, 0xfffd};
+                return true;
+            }
+        } else if (cp >= 0xd800 && cp <= 0xdbff) {
+            c->surrogate = (uint16_t)cp;
+            c->repeats--;
+            continue;
+        } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
+        c->repeats--;
+        if (c->cr && cp == 10) { c->cr = false; continue; }
+        c->cr = cp == 13 || (k.wVirtualKeyCode == VK_RETURN && cp != 10);
+        if (alt && !ctrl && k.wVirtualKeyCode == 'B') out->kind = BW_KEY_ALT_B;
+        else if (alt && !ctrl && k.wVirtualKeyCode == 'F') out->kind = BW_KEY_ALT_F;
+        else switch (k.wVirtualKeyCode) {
+        case VK_LEFT: out->kind = ctrl ? BW_KEY_CTRL_LEFT : BW_KEY_LEFT; break;
+        case VK_RIGHT: out->kind = ctrl ? BW_KEY_CTRL_RIGHT : BW_KEY_RIGHT; break;
+        case VK_UP: out->kind = BW_KEY_UP; break;
+        case VK_DOWN: out->kind = BW_KEY_DOWN; break;
+        case VK_HOME: out->kind = BW_KEY_HOME; break;
+        case VK_END: out->kind = BW_KEY_END; break;
+        case VK_DELETE: out->kind = BW_KEY_DELETE; break;
+        case VK_BACK: out->kind = BW_KEY_BACKSPACE; break;
+        case VK_TAB: out->kind = BW_KEY_TAB; break;
+        case VK_RETURN: out->kind = BW_KEY_ENTER; break;
+        default:
+            if (ctrl && !alt && k.wVirtualKeyCode >= 'A' && k.wVirtualKeyCode <= 'Z')
+                cp = k.wVirtualKeyCode - 'A' + 1u;
+            *out = bw_console_char_key(cp);
+            break;
+        }
+        if (out->kind != BW_KEY_NONE) return true;
+    }
 }
 void bw_console_destroy(BwConsole *c)
 {
@@ -1071,6 +1182,8 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
 {
     bw_sb_clear(out);
     if (!c) return -1;
+    bool editing = c->editing;
+    if (editing) bw_console_enter_foreground(c);
     bool registered = c->token && bw_cancel_register_thread(c->token);
     ptrdiff_t result = -1;
     if (c->mode_valid) {
@@ -1106,5 +1219,6 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
         }
     }
     if (registered) bw_cancel_unregister_thread(c->token);
+    if (editing) bw_console_enter_edit(c);
     return result;
 }
