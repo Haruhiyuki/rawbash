@@ -1,0 +1,14 @@
+build/
+build-*/
+out/
+.DS_Store
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+*.dSYM/
+compile_commands.json
+.cache/
