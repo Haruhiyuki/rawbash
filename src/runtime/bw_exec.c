@@ -1,0 +1,389 @@
+#include "runtime/bw_internal.h"
+#include "frontend/bw_parser.h"
+#include <errno.h>
+#include <stdio.h>
+#include <limits.h>
+
+static const char *env_override(BwShell *sh, const char *name, const BwEnvKV *extra, size_t n, char **owned)
+{
+    for (size_t i = n; i > 0; --i) {
+        const BwEnvKV *v = &extra[i-1];
+        if (v->name_len == strlen(name) && !memcmp(v->name, name, v->name_len)) {
+            *owned = bw_dup(v->value, v->value_len); return *owned;
+        }
+    }
+    return bw_var_get(sh, name);
+}
+/* PAL 的 NULL 流意为使用宿主标准流，而不是关闭。以断开的管道
+ * 显式表示关闭的虚拟标准流，防止外部进程意外继承宿主流。 */
+static BwFd *closed_stream(int fd)
+{
+    BwFd *r = NULL, *w = NULL;
+    if (!bw_fd_pipe(&r, &w, NULL)) return NULL;
+    if (fd == 0) { bw_fd_release(w); return r; }
+    bw_fd_release(r); return w;
+}
+static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
+                             const BwEnvKV *extra, size_t n, unsigned depth)
+{
+    if (!argc) return bw_result(0);
+    if (depth > 8) return bw_result(126);
+    char *path_owned = NULL, *ext_owned = NULL;
+    const char *path = env_override(sh, "PATH", extra, n, &path_owned);
+    const char *ext = env_override(sh, "PATHEXT", extra, n, &ext_owned);
+    BwStrBuf exe = {0}, interp = {0}, arg = {0}; int err = 0;
+    BwExeKind kind = bw_pal_find_exe(sh->cwd, argv[0], path, ext, &exe, &interp, &arg, &err);
+    free(path_owned); free(ext_owned);
+    BwExecResult r = bw_result(126);
+    if (kind == BW_EXE_NONE) {
+        r.status = err == ENOENT ? 127 : 126;
+        bw_ctx_printf_fd(sh, 2, "%s: %s\n", argv[0], r.status == 127 ? "找不到命令" : "无法执行");
+    } else if (kind == BW_EXE_SHEBANG) {
+        const char **args = calloc(argc + 3, sizeof(*args));
+        if (args) {
+            size_t i = 0; args[i++] = bw_text(&interp);
+            if (arg.len) args[i++] = arg.data;
+            args[i++] = exe.data;
+            for (size_t j = 1; j < argc; ++j) args[i++] = argv[j];
+            r = external(sh, args, i, extra, n, depth + 1); free(args);
+            if (r.status == 127) r.status = 126;
+        }
+    } else {
+        BwEnvKV *env = NULL; size_t count = 0;
+        if (bw_var_iter_exports(sh, extra, n, &env, &count)) {
+            BwFd *streams[3] = {0}; bool ok = true;
+            for (int i = 0; i < 3; ++i) {
+                streams[i] = sh->fds[i] ? bw_fd_retain(sh->fds[i]) : closed_stream(i);
+                if (!streams[i]) ok = false;
+            }
+            BwSpawnOpts opts = {exe.data, argv, argc, sh->cwd, env, count,
+                                streams[0], streams[1], streams[2], sh->job, kind == BW_EXE_BATCH};
+            BwProc *proc = ok ? bw_pal_spawn(&opts, &err) : NULL;
+            for (int i = 0; i < 3; ++i) bw_fd_release(streams[i]);
+            free(env);
+            if (proc) {
+                bw_bg_notify(sh, bw_pal_proc_pid(proc));
+                int status = 0;
+                if (bw_pal_wait(proc, sh->cancel, &status, &err)) r = bw_result(status);
+                else if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+                bw_pal_proc_destroy(proc);
+            } else bw_ctx_printf_fd(sh, 2, "%s: 启动失败 (%d)\n", argv[0], err);
+        }
+    }
+    bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg); return r;
+}
+BwExecResult bw_shell_exec_external(BwShell *sh, const char *const *argv, size_t argc, const BwEnvKV *extra, size_t n)
+{
+    return external(sh, argv, argc, extra, n, 0);
+}
+static bool assignment(BwShell *sh, const BwAssign *a)
+{
+    if (a->is_array) {
+        unsigned attr = bw_var_get_attr(sh, a->name);
+        if (attr & BW_VAR_READONLY) return false;
+        if (!a->append) {
+            if (!bw_var_array_clear(sh, a->name, (attr & BW_VAR_ASSOC_ARRAY) ? BW_VAR_ASSOC_ARRAY : BW_VAR_INDEXED_ARRAY)) return false;
+        }
+        for (size_t i = 0; i < a->array_count; ++i) {
+            BwStrBuf v = {0}; bool ok = bw_word(sh, a->array_elems[i], &v);
+            const char *s = bw_text(&v);
+            const char *end = *s == '[' ? strstr(s, "]=") : NULL;
+            if (ok && end) {
+                char *key = bw_dup(s + 1, (size_t)(end - s - 1));
+                ok = key && bw_var_array_set(sh, a->name, key, end + 2); free(key);
+            } else if (ok) ok = bw_var_array_append(sh, a->name, s);
+            bw_sb_destroy(&v); if (!ok) return false;
+        }
+        return true;
+    }
+    BwStrBuf v = {0}, key = {0}, combined = {0};
+    bool ok = bw_word(sh, a->value, &v) && (!a->subscript || bw_word(sh, a->subscript, &key));
+    const char *value = bw_text(&v);
+    if (ok && a->append) {
+        const char *old = a->subscript ? bw_var_array_get(sh, a->name, bw_text(&key)) : bw_var_get(sh, a->name);
+        ok = (!old || bw_sb_append_cstr(&combined, old)) && bw_sb_append_cstr(&combined, value);
+        value = bw_text(&combined);
+    }
+    if (ok) ok = a->subscript ? bw_var_array_set(sh, a->name, bw_text(&key), value) : bw_var_set(sh, a->name, value);
+    bw_sb_destroy(&v); bw_sb_destroy(&key); bw_sb_destroy(&combined); return ok;
+}
+static BwExecResult invoke_func(BwShell *sh, BwNamed *func, const BwStrList *args, bool suppressed)
+{
+    BwPersistentAst *ast = bw_ast_retain(func->ast);
+    BwStrList old = sh->args;
+    bw_strlist_init(&sh->args);
+    bool ok = true;
+    for (size_t i = 1; i < args->count && ok; ++i)
+        ok = bw_strlist_push(&sh->args, args->items[i], strlen(args->items[i]));
+    ++sh->scope; ++sh->in_func_depth;
+    BwExecResult r = ok ? bw_shell_exec_node(sh, bw_ast_root(ast), suppressed) : bw_result(1);
+    --sh->in_func_depth; bw_vars_pop(sh);
+    bw_strlist_destroy(&sh->args); sh->args = old; bw_ast_release(ast);
+    if (r.flow == BW_FLOW_RETURN) r.flow = BW_FLOW_NORMAL;
+    return r;
+}
+static BwExecResult simple(BwShell *sh, const BwNode *node, bool suppressed)
+{
+    sh->had_cmdsub = false;
+    BwStrList args = {0}; BwExpandHooks hooks = bw_hooks(sh); char msg[256];
+    BwExecResult r = bw_result(1);
+    BwFd *saved[BW_MAX_FDS]; BwHere *writers = NULL;
+    bool redirect = node->redir_count != 0;
+    bool redirected = false;
+    BwExpandStatus expand_status = bw_expand_words(node->as.simple.words, node->as.simple.word_count,
+                                                    &hooks, &args, msg, sizeof(msg));
+    if (expand_status != BW_EXP_OK) {
+        bw_ctx_printf_fd(sh, 2, "%s\n", msg);
+        if (expand_status == BW_EXP_ERR_UNBOUND && !sh->opts.interactive) r.flow = BW_FLOW_EXIT_SHELL;
+        goto done;
+    }
+    if (redirect) {
+        for (int i = 0; i < BW_MAX_FDS; ++i) saved[i] = bw_fd_retain(sh->fds[i]);
+        redirected = true;
+        if (!bw_apply_redirs(sh, node, &writers)) goto done;
+    }
+    bool temp = args.count && node->as.simple.assignment_count;
+    if (temp) ++sh->scope;
+    for (size_t i = 0; i < node->as.simple.assignment_count; ++i) {
+        const BwAssign *a = &node->as.simple.assignments[i];
+        if ((temp && !bw_var_temp(sh, a->name)) || !assignment(sh, a) ||
+            (temp && !bw_var_set_attr(sh, a->name, BW_VAR_EXPORT, true))) goto restore;
+    }
+    if (!args.count) { r = bw_result(sh->had_cmdsub ? sh->cmdsub_status : 0); goto restore; }
+    if (sh->opts.xtrace) {
+        bw_ctx_printf_fd(sh, 2, "+");
+        for (size_t i = 0; i < args.count; ++i) bw_ctx_printf_fd(sh, 2, " %s", args.items[i]);
+        bw_ctx_printf_fd(sh, 2, "\n");
+    }
+    BwNamed *func = bw_named_get(sh->funcs, args.items[0], strlen(args.items[0]));
+    BwBuiltinFn builtin = bw_shell_lookup_builtin(sh, args.items[0]);
+    if (func || builtin || (!strcmp(args.items[0], "exec") && args.count == 1)) bw_bg_notify(sh, 0);
+    if (func) r = invoke_func(sh, func, &args, suppressed);
+    else if (!strcmp(args.items[0], "exec") && args.count == 1) {
+        sh->preserve_fds = true; r = bw_result(0);
+    } else if (builtin && args.count <= INT_MAX) r = builtin(sh, (int)args.count, (const char *const *)args.items);
+    else if (!strcmp(args.items[0], "exec")) {
+        r = bw_shell_exec_external(sh, (const char *const *)(args.items + 1), args.count - 1, NULL, 0);
+        if (r.flow == BW_FLOW_NORMAL) r.flow = BW_FLOW_EXIT_SHELL;
+    } else r = bw_shell_exec_external(sh, (const char *const *)args.items, args.count, NULL, 0);
+restore:
+    if (temp) bw_vars_pop(sh);
+done:
+    if (redirected) {
+        bool keep = sh->preserve_fds;
+        if (keep) { bw_keep_here(sh, writers); writers = NULL; }
+        for (int i = 0; i < BW_MAX_FDS; ++i) {
+            if (!keep) bw_ctx_set_fd(sh, i, saved[i]);
+            bw_fd_release(saved[i]);
+        }
+    }
+    sh->preserve_fds = false;
+    bw_finish_here(writers);
+    bw_strlist_destroy(&args); return r;
+}
+static bool loop_flow(BwExecResult *r, bool *stop)
+{
+    *stop = false;
+    if (r->flow == BW_FLOW_NORMAL) return true;
+    if (r->flow == BW_FLOW_BREAK || r->flow == BW_FLOW_CONTINUE) {
+        if (r->jump_levels > 1) { --r->jump_levels; return false; }
+        *stop = r->flow == BW_FLOW_BREAK; r->flow = BW_FLOW_NORMAL; r->jump_levels = 0; return true;
+    }
+    return false;
+}
+static BwExecResult loop_exec(BwShell *sh, const BwNode *n, bool suppressed)
+{
+    BwExecResult r = bw_result(0); bool stop = false;
+    ++sh->loop_depth;
+    if (n->kind == BW_NODE_FOR) {
+        BwStrList list = {0}; BwExpandHooks h = bw_hooks(sh); char msg[256];
+        bool ok = true;
+        if (n->as.for_stmt.has_in) ok = bw_expand_words(n->as.for_stmt.items, n->as.for_stmt.item_count, &h, &list, msg, sizeof(msg)) == BW_EXP_OK;
+        else for (size_t i = 0; i < sh->args.count && ok; ++i)
+            ok = bw_strlist_push(&list, sh->args.items[i], strlen(sh->args.items[i]));
+        if (!ok) r = bw_result(1);
+        else for (size_t i = 0; i < list.count; ++i) {
+            if (!bw_var_set(sh, n->as.for_stmt.var_name, list.items[i])) { r = bw_result(1); break; }
+            r = bw_shell_exec_node(sh, n->as.for_stmt.body, suppressed);
+            if (!loop_flow(&r, &stop) || stop) break;
+        }
+        bw_strlist_destroy(&list);
+    } else if (n->kind == BW_NODE_ARITH_FOR) {
+        int64_t v;
+        if (n->as.arith_for.init.len && !bw_arithmetic(sh, n->as.arith_for.init, &v)) r = bw_result(1);
+        else for (;;) {
+            if (n->as.arith_for.cond.len) {
+                if (!bw_arithmetic(sh, n->as.arith_for.cond, &v)) { r = bw_result(1); break; }
+                if (!v) break;
+            }
+            r = bw_shell_exec_node(sh, n->as.arith_for.body, suppressed);
+            if (!loop_flow(&r, &stop) || stop) break;
+            if (n->as.arith_for.step.len && !bw_arithmetic(sh, n->as.arith_for.step, &v)) { r = bw_result(1); break; }
+        }
+    } else for (;;) {
+        BwExecResult c = bw_shell_exec_node(sh, n->as.loop.cond, true);
+        if (c.flow != BW_FLOW_NORMAL) { r = c; if (!loop_flow(&r, &stop) || stop) break; continue; }
+        if ((c.status == 0) != (n->kind == BW_NODE_WHILE)) break;
+        r = bw_shell_exec_node(sh, n->as.loop.body, suppressed);
+        if (!loop_flow(&r, &stop) || stop) break;
+    }
+    --sh->loop_depth; return r;
+}
+BwExecResult bw_exec_inner(BwShell *sh, const BwNode *n, bool suppressed)
+{
+    BwExecResult r = bw_result(0);
+    switch (n->kind) {
+    case BW_NODE_SIMPLE: return simple(sh, n, suppressed);
+    case BW_NODE_PIPELINE: return bw_pipeline(sh, n, suppressed);
+    case BW_NODE_AND_OR:
+        r = bw_shell_exec_node(sh, n->as.and_or.left, true);
+        if (r.flow == BW_FLOW_NORMAL && ((r.status == 0) == (n->as.and_or.op == BW_AND)))
+            r = bw_shell_exec_node(sh, n->as.and_or.right, suppressed);
+        return r;
+    case BW_NODE_LIST:
+        for (size_t i = 0; i < n->as.list.item_count; ++i) {
+            BwListItem *item = &n->as.list.items[i];
+            r = item->async_bg ? bw_result(bw_start_background(sh, item->node) ? 0 : 1) :
+                bw_shell_exec_node(sh, item->node, suppressed);
+            sh->last_status = r.status;
+            if (r.flow != BW_FLOW_NORMAL) break;
+        }
+        return r;
+    case BW_NODE_SUBSHELL: {
+        BwShell *ch = bw_shell_clone_subshell(sh, true);
+        if (!ch) return bw_result(1);
+        r = bw_shell_exec_node(ch, n->as.group.body, suppressed);
+        bw_shell_run_exit_trap(ch); bw_shell_destroy(ch);
+        if (r.flow != BW_FLOW_CANCELLED) r.flow = BW_FLOW_NORMAL;
+        return r;
+    }
+    case BW_NODE_BRACE_GROUP: return bw_shell_exec_node(sh, n->as.group.body, suppressed);
+    case BW_NODE_IF:
+        for (size_t i = 0; i < n->as.if_stmt.branch_count; ++i) {
+            BwIfBranch *b = &n->as.if_stmt.branches[i];
+            r = bw_shell_exec_node(sh, b->cond, true);
+            if (r.flow != BW_FLOW_NORMAL) return r;
+            if (!r.status) return bw_shell_exec_node(sh, b->body, suppressed);
+        }
+        return bw_shell_exec_node(sh, n->as.if_stmt.else_body, suppressed);
+    case BW_NODE_FOR: case BW_NODE_ARITH_FOR: case BW_NODE_WHILE: case BW_NODE_UNTIL:
+        return loop_exec(sh, n, suppressed);
+    case BW_NODE_CASE: {
+        BwStrBuf value = {0}; bool falling = false;
+        if (!bw_word(sh, n->as.case_stmt.word, &value)) { bw_sb_destroy(&value); return bw_result(1); }
+        for (size_t i = 0; i < n->as.case_stmt.item_count; ++i) {
+            BwCaseItem *item = &n->as.case_stmt.items[i]; bool match = falling;
+            for (size_t j = 0; j < item->pattern_count && !match; ++j) {
+                BwStrBuf p = {0};
+                if (bw_pattern_word(sh, item->patterns[j], &p, false))
+                    match = bw_pattern_match(bw_text(&p), p.len, bw_text(&value), value.len, sh->opts.nocasematch);
+                bw_sb_destroy(&p);
+            }
+            if (match) {
+                r = bw_shell_exec_node(sh, item->body, suppressed);
+                if (r.flow != BW_FLOW_NORMAL || item->term == BW_CASE_BREAK) break;
+                falling = item->term == BW_CASE_FALLTHROUGH;
+            }
+        }
+        bw_sb_destroy(&value); return r;
+    }
+    case BW_NODE_FUNC_DEF: {
+        /* 解析器把函数尾部重定向放在定义节点；执行时随函数体生效。 */
+        BwNode body = *n->as.func_def.body;
+        if (n->redir_count) {
+            body.redirs = n->redirs;
+            body.redir_count = n->redir_count;
+        }
+        BwPersistentAst *ast = bw_ast_persist(&body);
+        bool ok = ast && bw_named_set(&sh->funcs, n->as.func_def.name, NULL, ast);
+        if (ast) bw_ast_release(ast);
+        return bw_result(ok ? 0 : 1);
+    }
+    case BW_NODE_COND: return bw_cond_eval(sh, n->as.cond.expr);
+    case BW_NODE_ARITH_CMD: {
+        int64_t v;
+        return bw_result(bw_arithmetic(sh, n->as.arith_cmd.expr, &v) && v ? 0 : 1);
+    }
+    }
+    return bw_result(2);
+}
+BwExecResult bw_exec_trap(BwShell *sh, const char *sig, BwExecResult saved)
+{
+    const char *action = bw_shell_get_trap(sh, sig);
+    if (!action || sh->in_trap) return saved;
+    char *copy = bw_dup(action, strlen(action));
+    if (!copy) return saved;
+    sh->in_trap = true; sh->last_status = saved.status;
+    BwExecResult r = bw_shell_eval(sh, copy, strlen(copy), sig);
+    sh->in_trap = false; free(copy);
+    sh->last_status = r.flow == BW_FLOW_NORMAL ? saved.status : r.status;
+    return r.flow == BW_FLOW_NORMAL ? saved : r;
+}
+BwExecResult bw_shell_exec_node(BwShell *sh, const BwNode *node, bool suppressed)
+{
+    if (!node) return bw_result(0);
+    suppressed |= sh->suppress;
+    if (bw_cancel_is_set(sh->cancel)) return (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+    bool registered = bw_cancel_register_thread(sh->cancel);
+    bool old_suppress = sh->suppress; sh->suppress = suppressed;
+    BwFd *saved[BW_MAX_FDS]; BwHere *writers = NULL;
+    bool redirect = node->redir_count && node->kind != BW_NODE_FUNC_DEF && node->kind != BW_NODE_SIMPLE;
+    if (redirect) for (int i = 0; i < BW_MAX_FDS; ++i) saved[i] = bw_fd_retain(sh->fds[i]);
+    sh->preserve_fds = false;
+    BwExecResult r;
+    if (redirect && !bw_apply_redirs(sh, node, &writers)) r = bw_result(1);
+    else {
+        r = node->kind == BW_NODE_SIMPLE ? bw_exec_trap(sh, "DEBUG", bw_result(sh->last_status)) : bw_result(0);
+        if (r.flow == BW_FLOW_NORMAL) r = bw_exec_inner(sh, node, suppressed);
+    }
+    if (redirect) {
+        bool keep = sh->preserve_fds;
+        if (keep) { bw_keep_here(sh, writers); writers = NULL; }
+        for (int i = 0; i < BW_MAX_FDS; ++i) {
+            if (!keep) bw_ctx_set_fd(sh, i, saved[i]);
+            bw_fd_release(saved[i]);
+        }
+    }
+    sh->preserve_fds = false; bw_finish_here(writers);
+    sh->suppress = old_suppress;
+    if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+    sh->last_status = r.status;
+    if (node->kind == BW_NODE_SIMPLE || node->kind == BW_NODE_COND || node->kind == BW_NODE_ARITH_CMD || node->kind == BW_NODE_SUBSHELL)
+        bw_record_pipeline(sh, &r.status, 1);
+    bool check = node->kind == BW_NODE_SIMPLE || node->kind == BW_NODE_COND || node->kind == BW_NODE_ARITH_CMD ||
+        node->kind == BW_NODE_SUBSHELL || (node->kind == BW_NODE_PIPELINE && !node->as.pipeline.negated && node->as.pipeline.cmd_count > 1);
+    if (r.flow == BW_FLOW_NORMAL && r.status && check && !suppressed && !sh->in_trap) {
+        r = bw_exec_trap(sh, "ERR", r);
+        if (r.flow == BW_FLOW_NORMAL && sh->opts.errexit) r.flow = BW_FLOW_EXIT_SHELL;
+    }
+    if (registered) bw_cancel_unregister_thread(sh->cancel);
+    return r;
+}
+static const char *alias(const char *s, size_t n, void *ud) { return bw_shell_get_alias(ud, s, n); }
+BwExecResult bw_shell_eval(BwShell *sh, const char *src, size_t len, const char *source_name)
+{
+    BwArena arena; bw_arena_init(&arena, 4096);
+    BwParseOpts opts = {alias, sh, true, 0};
+    BwParseResult p = bw_parse_script(&arena, src, len, &opts);
+    BwExecResult r = bw_result(0);
+    bool reg = bw_cancel_register_thread(sh->cancel);
+    if (p.status == BW_PARSE_OK) r = bw_shell_exec_node(sh, p.root, sh->suppress);
+    else if (p.status != BW_PARSE_EOF) {
+        bw_ctx_printf_fd(sh, 2, "%s:%u:%u: %s\n", source_name ? source_name : "bash", (unsigned)p.err_line, (unsigned)p.err_col, p.err_msg);
+        r = bw_result(2);
+    }
+    if (reg) bw_cancel_unregister_thread(sh->cancel);
+    bw_arena_destroy(&arena); sh->last_status = r.status;
+    if (r.flow == BW_FLOW_CANCELLED && reg && sh->own_job) {
+        bw_cancel_reset(sh->cancel);
+        r = bw_exec_trap(sh, "INT", r);
+    }
+    return r;
+}
+void bw_shell_run_exit_trap(BwShell *sh)
+{
+    if (!sh->exit_trap_done) {
+        sh->exit_trap_done = true;
+        (void)bw_exec_trap(sh, "EXIT", bw_result(sh->last_status));
+    }
+}
