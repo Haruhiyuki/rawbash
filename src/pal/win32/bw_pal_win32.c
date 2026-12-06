@@ -550,6 +550,181 @@ bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err)
     err(out_err, ok ? 0 : winerr(e));
     return ok != FALSE;
 }
+bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *out_err)
+{
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    wchar_t *p = wide_path(cwd, path, out_err);
+    if (!p) return false;
+    DWORD attr = GetFileAttributesW(p);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        free(p); err(out_err, winerr(e)); return false;
+    }
+    /* Junction 或目录符号链接仅移除重解析点自身，绝不跟随递归进入目标目录。 */
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            free(p); err(out_err, EISDIR); return false;
+        }
+        BOOL ok = RemoveDirectoryW(p);
+        DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+        free(p); err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
+    }
+    if (force_readonly && (attr & FILE_ATTRIBUTE_READONLY) != 0) {
+        (void)SetFileAttributesW(p, attr & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+    }
+    BOOL ok = DeleteFileW(p);
+    DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    free(p); err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
+}
+bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
+{
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    wchar_t *p = wide_path(cwd, path, out_err);
+    if (!p) return false;
+    BOOL ok = RemoveDirectoryW(p);
+    DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    free(p); err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
+}
+bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool replace, int *out_err)
+{
+    if (!src || !*src || !dst || !*dst) { err(out_err, EINVAL); return false; }
+    wchar_t *ws = wide_path(cwd, src, out_err);
+    if (!ws) return false;
+    wchar_t *wd = wide_path(cwd, dst, out_err);
+    if (!wd) { free(ws); return false; }
+    DWORD flags = MOVEFILE_COPY_ALLOWED | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    BOOL ok = MoveFileExW(ws, wd, flags);
+    DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    free(ws); free(wd);
+    err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
+}
+bool bw_pal_touch_time(const char *cwd, const char *path, int *out_err)
+{
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    wchar_t *p = wide_path(cwd, path, out_err);
+    if (!p) return false;
+    HANDLE h = CreateFileW(p, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(p);
+    if (!valid_handle(h)) { err(out_err, winerr(GetLastError())); return false; }
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    BOOL ok = SetFileTime(h, NULL, &ft, &ft);
+    DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(h);
+    err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
+}
+bool bw_pal_temp_dir(BwStrBuf *out)
+{
+    bw_sb_clear(out);
+    wchar_t buf[MAX_PATH + 2];
+    DWORD n = GetTempPathW(MAX_PATH + 2, buf);
+    if (!n || n >= MAX_PATH + 2) return false;
+    while (n > 3 && (buf[n - 1] == L'\\' || buf[n - 1] == L'/')) --n;
+    return utf8(buf, n, out);
+}
+bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err)
+{
+    if (!tmpl || !out_path) { err(out_err, EINVAL); return false; }
+    size_t tlen = strlen(tmpl), xcount = 0;
+    while (xcount < tlen && tmpl[tlen - 1 - xcount] == 'X') ++xcount;
+    if (xcount < 3) { err(out_err, EINVAL); return false; }
+    static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static volatile LONG seq;
+    BwStrBuf cand; bw_sb_init(&cand);
+    uint64_t seed = ((uint64_t)GetTickCount64() << 16) ^ (uint64_t)GetCurrentProcessId() ^
+                    ((uint64_t)(uintptr_t)&cand >> 3);
+    for (unsigned attempt = 0; attempt < 256; ++attempt) {
+        bw_sb_clear(&cand);
+        if (!bw_sb_append(&cand, tmpl, tlen - xcount)) { bw_sb_destroy(&cand); err(out_err, ENOMEM); return false; }
+        uint64_t r = seed ^ ((uint64_t)(uint32_t)InterlockedIncrement(&seq) * 0x9e3779b97f4a7c15ULL);
+        for (size_t i = 0; i < xcount; ++i) {
+            r ^= r >> 12; r ^= r << 25; r ^= r >> 27;
+            if (!bw_sb_push_char(&cand, alpha[(r * 0x2545f4914f6cdd1dULL) % (sizeof(alpha) - 1)])) {
+                bw_sb_destroy(&cand); err(out_err, ENOMEM); return false;
+            }
+        }
+        wchar_t *w = wide_path(cwd, cand.data, out_err);
+        if (!w) { bw_sb_destroy(&cand); return false; }
+        bool ok = false; DWORD e = ERROR_SUCCESS;
+        if (is_dir) {
+            ok = CreateDirectoryW(w, NULL) != FALSE;
+            if (!ok) e = GetLastError();
+        } else {
+            HANDLE h = CreateFileW(w, GENERIC_READ|GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (valid_handle(h)) { CloseHandle(h); ok = true; }
+            else e = GetLastError();
+        }
+        free(w);
+        if (ok) {
+            bw_sb_clear(out_path);
+            bool copied = bw_sb_append(out_path, cand.data, cand.len);
+            bw_sb_destroy(&cand);
+            err(out_err, copied ? 0 : ENOMEM);
+            return copied;
+        }
+        if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) {
+            bw_sb_destroy(&cand); err(out_err, winerr(e)); return false;
+        }
+    }
+    bw_sb_destroy(&cand); err(out_err, EEXIST); return false;
+}
+bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBuf *out_path, int *out_err)
+{
+    if (!path || !*path || !out_path) { err(out_err, EINVAL); return false; }
+    bw_sb_clear(out_path);
+    wchar_t *w = wide_path(cwd, path, out_err);
+    if (!w) return false;
+    HANDLE h = CreateFileW(w, FILE_READ_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (valid_handle(h)) {
+        DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, FILE_NAME_NORMALIZED);
+        bool ok = false;
+        if (need > 0) {
+            wchar_t *buf = malloc(((size_t)need + 1) * sizeof(*buf));
+            if (buf) {
+                DWORD got = GetFinalPathNameByHandleW(h, buf, need + 1, FILE_NAME_NORMALIZED);
+                if (got > 0 && got <= need) {
+                    const wchar_t *p = buf; size_t len = got;
+                    if (len >= 8 && !wcsncmp(p, L"\\\\?\\UNC\\", 8)) {
+                        ok = bw_sb_append_cstr(out_path, "\\\\") && utf8(p + 8, len - 8, out_path);
+                    } else if (len >= 6 && !wcsncmp(p, L"\\\\?\\", 4) && p[5] == L':') {
+                        ok = utf8(p + 4, len - 4, out_path);
+                    } else {
+                        ok = utf8(p, len, out_path);
+                    }
+                }
+                free(buf);
+            }
+        }
+        DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(h); free(w);
+        err(out_err, ok ? 0 : winerr(e)); return ok;
+    }
+    DWORD e = GetLastError();
+    free(w);
+    if (must_exist) { err(out_err, winerr(e)); return false; }
+    BwCodecStatus rc = bw_win_resolve_path(cwd, path, false, out_path);
+    err(out_err, rc == BW_CODEC_OK ? 0 : (rc == BW_CODEC_ERR_OOM ? ENOMEM : EINVAL));
+    return rc == BW_CODEC_OK;
+}
+bool bw_pal_sleep_ms(uint64_t ms, BwCancelToken *cancel)
+{
+    uint64_t start = GetTickCount64();
+    for (;;) {
+        if (bw_cancel_is_set(cancel)) return false;
+        uint64_t elapsed = GetTickCount64() - start;
+        if (elapsed >= ms) return true;
+        uint64_t rem = ms - elapsed;
+        DWORD slice = rem > 5000 ? 5000 : (DWORD)rem;
+        if (cancel && cancel->event) {
+            DWORD r = WaitForSingleObject(cancel->event, slice);
+            if (r == WAIT_OBJECT_0) return false;
+        } else {
+            Sleep(slice);
+        }
+    }
+}
 bool bw_pal_self_exe(BwStrBuf *out)
 {
     bw_sb_clear(out);

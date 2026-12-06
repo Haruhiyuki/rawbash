@@ -7,10 +7,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -415,6 +417,145 @@ bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err)
     int rc = mkdir(p.data, 0777);
     int e = rc == 0 ? 0 : errno;
     bw_sb_destroy(&p); err(out_err, e); return rc == 0;
+}
+bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *out_err)
+{
+    (void)force_readonly;
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    BwStrBuf p; bw_sb_init(&p);
+    if (!bw_pal_resolve_path(cwd, path, &p)) { bw_sb_destroy(&p); err(out_err, EINVAL); return false; }
+    int rc = unlink(p.data);
+    int e = rc == 0 ? 0 : errno;
+    bw_sb_destroy(&p); err(out_err, e); return rc == 0;
+}
+bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
+{
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    BwStrBuf p; bw_sb_init(&p);
+    if (!bw_pal_resolve_path(cwd, path, &p)) { bw_sb_destroy(&p); err(out_err, EINVAL); return false; }
+    int rc = rmdir(p.data);
+    int e = rc == 0 ? 0 : errno;
+    bw_sb_destroy(&p); err(out_err, e); return rc == 0;
+}
+bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool replace, int *out_err)
+{
+    if (!src || !*src || !dst || !*dst) { err(out_err, EINVAL); return false; }
+    BwStrBuf s, d; bw_sb_init(&s); bw_sb_init(&d);
+    if (!bw_pal_resolve_path(cwd, src, &s) || !bw_pal_resolve_path(cwd, dst, &d)) {
+        bw_sb_destroy(&s); bw_sb_destroy(&d); err(out_err, EINVAL); return false;
+    }
+    if (!replace) {
+        struct stat st;
+        if (lstat(d.data, &st) == 0) {
+            bw_sb_destroy(&s); bw_sb_destroy(&d); err(out_err, EEXIST); return false;
+        }
+    }
+    int rc = rename(s.data, d.data);
+    int e = rc == 0 ? 0 : errno;
+    bw_sb_destroy(&s); bw_sb_destroy(&d); err(out_err, e); return rc == 0;
+}
+bool bw_pal_touch_time(const char *cwd, const char *path, int *out_err)
+{
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    BwStrBuf p; bw_sb_init(&p);
+    if (!bw_pal_resolve_path(cwd, path, &p)) { bw_sb_destroy(&p); err(out_err, EINVAL); return false; }
+    int rc = utimensat(AT_FDCWD, p.data, NULL, 0);
+    int e = rc == 0 ? 0 : errno;
+    bw_sb_destroy(&p); err(out_err, e); return rc == 0;
+}
+bool bw_pal_temp_dir(BwStrBuf *out)
+{
+    bw_sb_clear(out);
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) t = "/tmp";
+    size_t n = strlen(t);
+    while (n > 1 && t[n - 1] == '/') --n;
+    return bw_sb_append(out, t, n);
+}
+bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err)
+{
+    if (!tmpl || !out_path) { err(out_err, EINVAL); return false; }
+    size_t tlen = strlen(tmpl), xcount = 0;
+    while (xcount < tlen && tmpl[tlen - 1 - xcount] == 'X') ++xcount;
+    if (xcount < 3) { err(out_err, EINVAL); return false; }
+    static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static atomic_uint seq;
+    BwStrBuf cand, full; bw_sb_init(&cand); bw_sb_init(&full);
+    struct timespec ts = {0};
+    (void)clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t seed = ((uint64_t)ts.tv_nsec << 16) ^ (uint64_t)getpid() ^ ((uint64_t)(uintptr_t)&cand >> 3);
+    for (unsigned attempt = 0; attempt < 256; ++attempt) {
+        bw_sb_clear(&cand); bw_sb_clear(&full);
+        if (!bw_sb_append(&cand, tmpl, tlen - xcount)) { bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, ENOMEM); return false; }
+        uint64_t r = seed ^ ((uint64_t)atomic_fetch_add(&seq, 1) * 0x9e3779b97f4a7c15ULL);
+        for (size_t i = 0; i < xcount; ++i) {
+            r ^= r >> 12; r ^= r << 25; r ^= r >> 27;
+            if (!bw_sb_push_char(&cand, alpha[(r * 0x2545f4914f6cdd1dULL) % (sizeof(alpha) - 1)])) {
+                bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, ENOMEM); return false;
+            }
+        }
+        if (!bw_pal_resolve_path(cwd, cand.data, &full)) {
+            bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, EINVAL); return false;
+        }
+        bool ok = false; int e = 0;
+        if (is_dir) {
+            ok = mkdir(full.data, 0700) == 0;
+            if (!ok) e = errno;
+        } else {
+            int fd = open(full.data, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+            if (fd >= 0) { close(fd); ok = true; }
+            else e = errno;
+        }
+        if (ok) {
+            bw_sb_clear(out_path);
+            bool copied = bw_sb_append(out_path, cand.data, cand.len);
+            bw_sb_destroy(&cand); bw_sb_destroy(&full);
+            err(out_err, copied ? 0 : ENOMEM); return copied;
+        }
+        if (e != EEXIST) { bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, e); return false; }
+    }
+    bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, EEXIST); return false;
+}
+bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBuf *out_path, int *out_err)
+{
+    if (!path || !*path || !out_path) { err(out_err, EINVAL); return false; }
+    bw_sb_clear(out_path);
+    BwStrBuf full; bw_sb_init(&full);
+    if (!bw_pal_resolve_path(cwd, path, &full)) { bw_sb_destroy(&full); err(out_err, EINVAL); return false; }
+    char *rp = realpath(full.data, NULL);
+    if (rp) {
+        bool ok = bw_sb_append_cstr(out_path, rp);
+        free(rp); bw_sb_destroy(&full);
+        err(out_err, ok ? 0 : ENOMEM); return ok;
+    }
+    int e = errno;
+    if (must_exist) { bw_sb_destroy(&full); err(out_err, e); return false; }
+    bool ok = bw_sb_append(out_path, full.data, full.len);
+    bw_sb_destroy(&full);
+    err(out_err, ok ? 0 : ENOMEM); return ok;
+}
+bool bw_pal_sleep_ms(uint64_t ms, BwCancelToken *cancel)
+{
+    struct timespec start = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        if (bw_cancel_is_set(cancel)) return false;
+        struct timespec now = {0};
+        (void)clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t elapsed = (uint64_t)(now.tv_sec - start.tv_sec) * 1000ULL +
+            (uint64_t)((now.tv_nsec - start.tv_nsec) / 1000000L);
+        if (elapsed >= ms) return true;
+        uint64_t rem = ms - elapsed;
+        int slice = rem > 5000 ? 5000 : (int)rem;
+        if (cancel && cancel->rd >= 0) {
+            struct pollfd p = { cancel->rd, POLLIN, 0 };
+            int rc = poll(&p, 1, slice);
+            if (rc > 0) return false;
+        } else {
+            struct timespec req = { (time_t)(slice / 1000), (long)(slice % 1000) * 1000000L };
+            (void)nanosleep(&req, NULL);
+        }
+    }
 }
 bool bw_pal_self_exe(BwStrBuf *out)
 {

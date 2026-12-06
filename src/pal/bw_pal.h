@@ -63,6 +63,14 @@ typedef struct {
 } BwStat;
 bool bw_pal_stat(const char *cwd, const char *path, bool follow_symlink, BwStat *out);
 bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err);
+bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *out_err);
+bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err);
+bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool replace, int *out_err);
+bool bw_pal_touch_time(const char *cwd, const char *path, int *out_err);
+bool bw_pal_temp_dir(BwStrBuf *out);
+bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err);
+bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBuf *out_path, int *out_err);
+bool bw_pal_sleep_ms(uint64_t ms, BwCancelToken *cancel);
 bool bw_pal_self_exe(BwStrBuf *out);
 /* 同卷优先硬链接，不支持时降级为复制；绝不覆盖已有目标。 */
 bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *out_copied, int *out_err);
