@@ -317,13 +317,26 @@ static void nest_char(Nest *n,char c,WordMode mode) {
     else if(!n->parens && !n->brackets && c=='?') ++n->ternary;
     else if(!n->parens && !n->brackets && c==':' && n->ternary) --n->ternary;
 }
+/* 与命令替换复用递归解析器，完整覆盖嵌套语法和 here-document。 */
+static bool procsub_start(const BwLex *l, WordMode mode) {
+    return (mode==WORD_NORMAL || mode==WORD_DELIM || mode==WORD_SUBSCRIPT || mode==WORD_OFFSET || mode==WORD_REGEX) &&
+        in(peek(l,0),"<>") && peek(l,1)=='(';
+}
 static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {
     Nest nest={0};
     BwWord *w=BW_NEW(l,BwWord);
     if (!w) return NULL;
-    while(l->pos<l->len && !stopped(l) && !word_stop(peek(l,0),stops,mode,nest)) {
+    while(l->pos<l->len && !stopped(l) && (!word_stop(peek(l,0),stops,mode,nest) || procsub_start(l,mode))) {
         char c=peek(l,0);
-        if(c=='\\') {
+        if(procsub_start(l,mode)) {
+            l->pos+=2;
+            size_t start=l->pos,end=start;
+            if(bw_parse_cmdsub(l,&end)) {
+                if(mode==WORD_DELIM)
+                    literal(l,w,BW_PART_LITERAL,l->src+start-2,l->pos-start+2);
+                else literal(l,w,c=='<'?BW_PART_PROCSUB_IN:BW_PART_PROCSUB_OUT,l->src+start,end-start);
+            }
+        } else if(c=='\\') {
             ++l->pos;
             if(l->pos==l->len) { incomplete(l,"unexpected EOF after backslash"); break; }
             char d=peek(l,0);
@@ -348,13 +361,13 @@ static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {
         else if(c=='`' && mode!=WORD_DELIM && mode!=WORD_DELIM_DOUBLE) backtick(l,w);
         else if(c=='~' && mode==WORD_NORMAL && !w->part_count) {
             size_t start=l->pos++;
-            while(l->pos<l->len && !in(peek(l,0),"/:$\"`'\\") && !in(peek(l,0),stops)) ++l->pos;
-            literal(l,w,BW_PART_TILDE,l->src+start,l->pos-start);
+            while(l->pos<l->len && !in(peek(l,0),"/:$\"`'\\") && !in(peek(l,0),stops) && !procsub_start(l,mode)) ++l->pos;
+            literal(l,w,procsub_start(l,mode)?BW_PART_LITERAL:BW_PART_TILDE,l->src+start,l->pos-start);
         } else {
             size_t start=l->pos++;
             nest_char(&nest,c,mode);
             while(l->pos<l->len && !word_stop(peek(l,0),stops,mode,nest) &&
-                  !in(peek(l,0),"$`\\") &&
+                  !procsub_start(l,mode) && !in(peek(l,0),"$`\\") &&
                   !(plain_mode(mode) && in(peek(l,0),"'"))) {
                 if ((plain_mode(mode) || mode==WORD_PARAM_DQ) && peek(l,0)=='"') break;
                 nest_char(&nest,peek(l,0),mode);
@@ -384,7 +397,8 @@ BwToken bw_lex_next(BwLex *l) {
     if(l->pos==l->len || stopped(l)) return t;
     size_t start=l->pos, p=start;
     while(p<l->len && digit(l->src[p])) ++p;
-    if(p>start && p<l->len && in(l->src[p],"<>") && !l->cond_mode) {
+    if(p>start && p<l->len && in(l->src[p],"<>") && !l->cond_mode &&
+        !(p+1<l->len && l->src[p+1]=='(')) {
         int fd=0;
         for(size_t i=start;i<p;++i) {
             int d=l->src[i]-'0';
@@ -407,7 +421,7 @@ BwToken bw_lex_next(BwLex *l) {
         {">>",BW_REDIR_APPEND},{">|",BW_REDIR_CLOBBER},{"<>",BW_REDIR_RDWR},
         {"<&",BW_REDIR_DUP_IN},{">&",BW_REDIR_DUP_OUT},{"<",BW_REDIR_IN},{">",BW_REDIR_OUT}
     };
-    if(!l->cond_mode) for(size_t i=0;i<sizeof(redirs)/sizeof(redirs[0]);++i) {
+    if(!l->cond_mode && !procsub_start(l,WORD_NORMAL)) for(size_t i=0;i<sizeof(redirs)/sizeof(redirs[0]);++i) {
         if(match(l,redirs[i].s)) {
             t.kind=TK_REDIR; t.redir=redirs[i].k; l->pos+=strlen(redirs[i].s); goto done;
         }
@@ -425,7 +439,7 @@ BwToken bw_lex_next(BwLex *l) {
         if(match(l,tokens[i].s)) { t.kind=tokens[i].k; l->pos+=strlen(tokens[i].s); goto done; }
     }
     t.kind=TK_WORD;
-    if(l->cond_mode && in(peek(l,0),"<>")) {
+    if(l->cond_mode && in(peek(l,0),"<>") && !procsub_start(l,WORD_NORMAL)) {
         t.word=BW_NEW(l,BwWord);
         literal(l,t.word,BW_PART_LITERAL,l->src+l->pos,1);
         ++l->pos; goto done;

@@ -25,6 +25,7 @@ typedef struct BwBackground BwBackground;
 typedef struct BwBackgroundTable BwBackgroundTable;
 typedef struct BwJobOwner BwJobOwner;
 typedef struct BwCancelOwner BwCancelOwner;
+typedef struct BwActiveProcSub BwActiveProcSub;
 struct BwShell {
     BwVar *vars;
     BwNamed *aliases, *funcs, *traps;
@@ -37,6 +38,7 @@ struct BwShell {
     BwCancelToken *cancel;
     BwJobOwner *job_owner;
     BwCancelOwner *cancel_owner;
+    BwActiveProcSub *procsubs;
     BwHistory *history;
     bool own_job, suppress, in_trap, exit_trap_done, preserve_fds;
     int last_status, cmdsub_status;
@@ -75,6 +77,7 @@ bool bw_named_remove(BwNamed **, const char *, size_t);
 void bw_named_free(BwNamed *);
 bool bw_named_clone(BwNamed **, BwNamed *);
 BwExpandHooks bw_hooks(BwShell *);
+void bw_procsub_cleanup(BwShell *, BwActiveProcSub *);
 bool bw_word(BwShell *, const BwWord *, BwStrBuf *);
 bool bw_arithmetic(BwShell *, BwSlice, int64_t *);
 BwExecResult bw_cond_eval(BwShell *, const BwCond *);

@@ -322,6 +322,19 @@ int main(int argc, char **argv)
     BwExecResult stopped = eval(sh, "block");
     assert(stopped.flow == BW_FLOW_CANCELLED && stopped.status == 130);
     bw_thread_join(cancel_thread);
+    /* 父取消必须穿透独立的 procsub 令牌，包括等待输出替换收尾的阶段。 */
+    cancel_thread = bw_thread_spawn(cancel_worker, &cancel);
+    assert(cancel_thread);
+    stopped = eval(sh, "copy < <(block)");
+    assert(stopped.flow == BW_FLOW_CANCELLED && stopped.status == 130);
+    bw_thread_join(cancel_thread);
+    bw_ctx_set_fd(sh, 4, bw_ctx_get_fd(sh, 0));
+    cancel_thread = bw_thread_spawn(cancel_worker, &cancel);
+    assert(cancel_thread);
+    stopped = eval(sh, "true > >(block <&4)");
+    assert(stopped.flow == BW_FLOW_CANCELLED && stopped.status == 130);
+    bw_thread_join(cancel_thread);
+    bw_ctx_set_fd(sh, 4, NULL);
     bw_ctx_set_fd(sh, 0, original); bw_fd_release(original); bw_ctx_set_fd(sh, 3, NULL);
     bw_fd_release(block_write); bw_fd_release(notify_read);
     value(sh, "interrupted", "yes");

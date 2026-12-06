@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-typedef struct { char i[32],x[128],ifs[32]; bool xset,ifsset; size_t argc; } Vars;
+typedef struct { char i[32],x[128],ifs[32]; bool xset,ifsset; size_t argc, procsubs; } Vars;
 static bool name_is(const char *s,size_t n,const char *v) { return strlen(v)==n&&!memcmp(s,v,n); }
 static bool get(const char *s,size_t n,const char *sub,BwStrBuf *out,bool *set,void *ud) {
     Vars *v=ud; const char *p=NULL;
@@ -40,6 +40,15 @@ static bool cmd(const char *s,size_t n,BwStrBuf *out,int *status,void *ud) {
     Vars *v=ud; *status=0;
     if(name_is(s,n,"i")) return bw_sb_appendf(out,"%s\n\n",v->i);
     return bw_sb_append_cstr(out,"cmd\n\n");
+}
+static bool proc(bool for_read,const char *s,size_t n,BwStrBuf *out,void *ud) {
+    Vars *v=ud;
+    if (v->procsubs++==0) {
+        assert(for_read && name_is(s,n,"echo one") && !strcmp(v->i,"1"));
+        return bw_sb_append_cstr(out,"/tmp/a b[*]?");
+    }
+    assert(!for_read && name_is(s,n,"echo two") && !strcmp(v->i,"2"));
+    return bw_sb_append_cstr(out,"\\\\.\\pipe\\a b[*]?");
 }
 static bool home(const char *u,BwStrBuf *out,void *ud) {
     (void)ud; return !*u&&bw_sb_append_cstr(out,"/home/user");
@@ -111,7 +120,7 @@ static void regex(void) {
 }
 int main(void) {
     arith(); patterns(); regex();
-    Vars v={.i="0"}; BwExpandHooks h={.get_var=get,.set_var=set,.get_array_all=arr,.run_cmdsub=cmd,.get_home=home,.userdata=&v,.braceexpand=true};
+    Vars v={.i="0"}; BwExpandHooks h={.get_var=get,.set_var=set,.get_array_all=arr,.run_cmdsub=cmd,.run_procsub=proc,.get_home=home,.userdata=&v,.braceexpand=true};
     CHECK("\"$((i+=1))${i}\"","11");
     CHECK("\"$((i++))$(i)$i\"","122");
     CHECK("$((arr[1]+1))","43");
@@ -187,6 +196,11 @@ int main(void) {
     CHECK("{~,x}","/home/user","x");
     CHECK("x{a,{b,c}}","xa","xb","xc");
     CHECK("$(x)","cmd");
+    strcpy(v.i,"0"); v.ifsset=false; h.nullglob=true;
+    CHECK("$((i+=1))--arg=<(echo one)$((i+=1))>(echo two)","1--arg=/tmp/a b[*]?2\\\\.\\pipe\\a b[*]?");
+    assert(v.procsubs==2);
+    CHECK("\"<(literal)\"","<(literal)");
+    assert(v.procsubs==2);
     BwArena a; bw_arena_init(&a,4096); BwStrBuf b={0};
     strcpy(v.x,"a b");
     assert(bw_expand_redir(parse(&a,"$x",false),&h,&b,NULL,0)==BW_EXP_ERR_AMBIGUOUS_REDIR);

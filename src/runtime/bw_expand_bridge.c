@@ -1,6 +1,7 @@
 #include "runtime/bw_internal.h"
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdatomic.h>
 
 static bool get_var(const char *name, size_t len, const char *sub, BwStrBuf *out, bool *set, void *ud)
 {
@@ -110,6 +111,89 @@ static bool cmdsub(const char *src, size_t len, BwStrBuf *out, int *status, void
     sh->had_cmdsub = true; sh->cmdsub_status = *status;
     return ok && n >= 0 && task.result.flow != BW_FLOW_CANCELLED;
 }
+struct BwActiveProcSub {
+    BwActiveProcSub *next;
+    BwProcSub *pipe;
+    BwThread *worker, *watcher;
+    BwShell *child;
+    BwCancelOwner *owner;
+    BwCancelToken *cancel, *parent_cancel;
+    char *src;
+    size_t len;
+    bool for_read;
+    atomic_bool finished;
+};
+static void procsub_eval(void *ud)
+{
+    BwActiveProcSub *p = ud;
+    bool reg = bw_cancel_register_thread(p->cancel);
+    (void)bw_shell_eval(p->child, p->src, p->len, "process substitution");
+    bw_shell_run_exit_trap(p->child);
+    if (reg) bw_cancel_unregister_thread(p->cancel);
+    bw_shell_destroy(p->child);
+}
+/* 子取消独立于父；父取消则必须同时唤醒子求值和通道泵。 */
+static void procsub_watch(void *ud)
+{
+    BwActiveProcSub *p = ud;
+    while (!atomic_load(&p->finished)) {
+        if (bw_cancel_is_set(p->parent_cancel)) {
+            bw_cancel_trigger(p->cancel);
+            break;
+        }
+        (void)bw_pal_sleep_ms(10, p->parent_cancel);
+    }
+}
+static bool procsub(bool for_read, const char *src, size_t len, BwStrBuf *out, void *ud)
+{
+    BwShell *sh = ud;
+    BwActiveProcSub *p = calloc(1, sizeof(*p));
+    if (!p) return false;
+    atomic_init(&p->finished, false);
+    p->for_read = for_read; p->len = len; p->parent_cancel = sh->cancel;
+    p->src = bw_dup(src, len);
+    p->child = bw_shell_clone_subshell(sh, true);
+    if (!p->src || !p->child) goto fail;
+    bw_shell_set_cancel_token(p->child, NULL);
+    if (p->child->cancel == sh->cancel) goto fail;
+    p->cancel = p->child->cancel;
+    p->owner = bw_cancel_owner_retain(p->child->cancel_owner);
+    BwFd *fd = NULL;
+    p->pipe = bw_pal_procsub_create(for_read, p->cancel, &fd, out, NULL);
+    if (!p->pipe) goto fail;
+    bw_ctx_set_fd(p->child, for_read ? 1 : 0, fd);
+    bw_fd_release(fd);
+    p->watcher = bw_thread_spawn(procsub_watch, p);
+    if (!p->watcher) goto fail;
+    p->worker = bw_thread_spawn(procsub_eval, p);
+    if (!p->worker) goto fail;
+    p->next = sh->procsubs; sh->procsubs = p;
+    return true;
+fail:
+    bw_pal_procsub_close(p->pipe);
+    atomic_store(&p->finished, true);
+    bw_thread_join(p->watcher);
+    bw_shell_destroy(p->child);
+    bw_cancel_owner_release(p->owner);
+    free(p->src); free(p);
+    return false;
+}
+void bw_procsub_cleanup(BwShell *sh, BwActiveProcSub *mark)
+{
+    while (sh->procsubs != mark) {
+        BwActiveProcSub *p = sh->procsubs;
+        sh->procsubs = p->next;
+        if (p->for_read) {
+            bw_pal_procsub_close(p->pipe);
+            bw_cancel_trigger(p->cancel);
+        } else bw_pal_procsub_finish(p->pipe, true);
+        bw_thread_join(p->worker);
+        atomic_store(&p->finished, true);
+        bw_thread_join(p->watcher);
+        bw_cancel_owner_release(p->owner);
+        free(p->src); free(p);
+    }
+}
 static const char *cwd(void *ud) { return ((BwShell *)ud)->cwd; }
 static bool home(const char *user, BwStrBuf *out, void *ud)
 {
@@ -120,7 +204,7 @@ BwExpandHooks bw_hooks(BwShell *sh)
 {
     BwExpandHooks h = {0};
     h.get_var = get_var; h.set_var = set_var; h.get_array_all = get_array; h.get_array_keys = get_keys; h.get_special = special;
-    h.run_cmdsub = cmdsub; h.get_cwd = cwd; h.get_home = home; h.userdata = sh;
+    h.run_cmdsub = cmdsub; h.run_procsub = procsub; h.get_cwd = cwd; h.get_home = home; h.userdata = sh;
     h.nounset = sh->opts.nounset; h.noglob = sh->opts.noglob; h.nullglob = sh->opts.nullglob;
     h.dotglob = sh->opts.dotglob; h.globstar = sh->opts.globstar;
     h.nocaseglob = sh->opts.nocaseglob; h.braceexpand = sh->opts.braceexpand;
@@ -154,7 +238,8 @@ bool bw_pattern_word(BwShell *sh, const BwWord *word, BwStrBuf *out, bool regex)
         BwWord single = {part, 1, false};
         BwStrBuf value = {0};
         bool quoted = part->kind == BW_PART_SQUOTE || part->kind == BW_PART_DQUOTE ||
-            part->kind == BW_PART_DOLLAR_SQUOTE || part->kind == BW_PART_ESCAPED;
+            part->kind == BW_PART_DOLLAR_SQUOTE || part->kind == BW_PART_ESCAPED ||
+            part->kind == BW_PART_PROCSUB_IN || part->kind == BW_PART_PROCSUB_OUT;
         bool ok = bw_word(sh, &single, &value);
         for (size_t j = 0; ok && j < value.len; ++j) {
             char c = value.data[j];

@@ -201,7 +201,8 @@ static bool may_substitute(const BwWord *w)
     if (!w) return false;
     for (size_t i = 0; i < w->part_count; ++i) {
         const BwWordPart *p = &w->parts[i];
-        if (p->kind == BW_PART_CMDSUB || p->kind == BW_PART_ARITH) return true;
+        if (p->kind == BW_PART_CMDSUB || p->kind == BW_PART_ARITH ||
+            p->kind == BW_PART_PROCSUB_IN || p->kind == BW_PART_PROCSUB_OUT) return true;
         if (p->kind == BW_PART_DQUOTE && may_substitute(p->quoted)) return true;
         if (p->kind == BW_PART_PARAM && (may_substitute(p->param.subscript) ||
             may_substitute(p->param.arg_word) || may_substitute(p->param.replacement) ||

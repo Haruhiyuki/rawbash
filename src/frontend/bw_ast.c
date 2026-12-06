@@ -185,7 +185,7 @@ static void dump_words(BwStrBuf *b,BwWord *const *ws,size_t count) {
 }
 static void dump_word(BwStrBuf *b,const BwWord *w) {
     if(!w) { out(b,"nil"); return; }
-    static const char *const parts[]={"literal","escaped","squote","dquote","dollar-squote","tilde","param","cmdsub","arith"};
+    static const char *const parts[]={"literal","escaped","squote","dquote","dollar-squote","tilde","param","cmdsub","arith","procsub-in","procsub-out"};
     out(b,w->has_quotes?"(word quoted":"(word");
     for(size_t i=0;i<w->part_count;++i) {
         const BwWordPart *p=&w->parts[i];

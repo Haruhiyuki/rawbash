@@ -19,6 +19,7 @@ typedef struct {
                            size_t *out_len, void *ud);
     bool (*get_special)(const char *name, BwStrBuf *out, void *ud);
     bool (*run_cmdsub)(const char *src, size_t len, BwStrBuf *out, int *out_status, void *ud);
+    bool (*run_procsub)(bool for_read, const char *src, size_t len, BwStrBuf *out_path, void *ud);
     const char *(*get_cwd)(void *ud);
     bool (*get_home)(const char *user, BwStrBuf *out, void *ud);
     void *userdata;

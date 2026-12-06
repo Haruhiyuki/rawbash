@@ -151,6 +151,35 @@ int main(int argc,char **argv)
     capture(sh,"eval 'echo eval'; set -- a b; shift; echo \"$1\"; shopt -s nullglob; shopt -q nullglob; builtin echo builtin","eval\nb\nbuiltin\n",0);
     capture(sh,"export BW_CLI_TEST=yes; readonly BW_CLI_READONLY=x; echo \"$BW_CLI_TEST\"; unset BW_CLI_TEST; alias xx='echo x'; unalias -a","yes\n",0);
     capture(sh,"read -r x <<EOF\nhello\nEOF\necho \"$x\"","hello\n",0);
+    capture(sh,"read -r x < <(echo hello); echo \"$x\"","hello\n",0);
+    capture(sh,"out=; while read -r line; do out+=\"$line,\"; done < <(printf 'a\\nb\\n'); echo \"$out\"","a,b,\n",0);
+    capture(sh,"\"$BW_JOB_PROBE\" --echo-stdin < <(printf 'hello procsub\\n')","hello procsub\n",0);
+    capture(sh,"proc_inputs() { read -r a < \"$1\"; read -r b < \"$2\"; echo \"$a,$b\"; }; proc_inputs <(echo one) <(echo two)","one,two\n",0);
+#ifndef _WIN32
+    capture(sh,"cat <(echo hello) <(echo world)","hello\nworld\n",0);
+    capture(sh,"proc_inner() { cat <(echo inner); }; cat <(proc_inner)","inner\n",0);
+    capture(sh,"printf 'hi\\n' | tee >(cat > procsub_out.tmp) >/dev/null; cat procsub_out.tmp","hi\n",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
+#endif
+    capture(sh,"printf 'payload\\n' > >(\"$BW_JOB_PROBE\" --echo-stdin > procsub_out.tmp); read -r x < procsub_out.tmp; echo \"$x\"","payload\n",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
+    capture(sh,"\"$BW_JOB_PROBE\" --write-bytes 200000 65 > >(\"$BW_JOB_PROBE\" --echo-stdin > procsub_out.tmp)","",0);
+    BwFd *proc_file=bw_fd_open(bw_shell_cwd(sh),"procsub_out.tmp",BW_OPEN_READ,NULL);
+    CHECK(proc_file);
+    char proc_buf[4096]; ptrdiff_t proc_n; size_t proc_size=0;
+    while((proc_n=bw_fd_read(proc_file,proc_buf,sizeof(proc_buf),NULL))>0) {
+        for(ptrdiff_t j=0;j<proc_n;++j) CHECK(proc_buf[j]=='A');
+        proc_size+=(size_t)proc_n;
+    }
+    CHECK(proc_n==0 && proc_size==200000); bw_fd_release(proc_file);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
+    capture(sh,"echo <(echo never_read) >/dev/null; echo >(\"$BW_JOB_PROBE\" --echo-stdin) >/dev/null; echo <(while true; do :; done) >/dev/null","",0);
+    capture(sh,"echo \"<(not_run)\" '<(not_run)'","<(not_run) <(not_run)\n",0);
+    capture(sh,"echo >(\"$BW_JOB_PROBE\" --echo-stdin > procsub_out.tmp) >/dev/null; test -f procsub_out.tmp","",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
+    capture_fd(sh,"exec 3> >(\"$BW_JOB_PROBE\" --echo-stdin)","exec: process substitution cannot persist file descriptors\n",1,2,false);
+    capture_fd(sh,"{ exec 3>&1; } > >(\"$BW_JOB_PROBE\" --echo-stdin)","exec: process substitution cannot persist file descriptors\n",1,2,false);
+    capture_fd(sh,": < <(echo ignored) > uxcd_missing_parent/file","uxcd_missing_parent/file: No such file or directory\n",1,2,false);
     const char *c5[]={argv[1],"-c","trap 'echo finish' EXIT; echo start; exit 7"};
     cli(sh,c5,3,NULL,"start\nfinish\n",7);
     BwFd *file=bw_fd_open(bw_shell_cwd(sh),"builtins_cli_fixture.sh",BW_OPEN_WRITE_TRUNC,NULL);CHECK(file);

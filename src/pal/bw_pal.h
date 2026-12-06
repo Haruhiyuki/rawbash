@@ -38,6 +38,10 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
                                 BwFd **out_shell_fd, BwStrBuf *out_path, int *out_err);
 /* 外部命令结束后取消未打开或堵塞的通道，并回收泵线程。 */
 void bw_pal_procsub_close(BwProcSub *ps);
+/* 写入方向：命令退出后确保已连接的泵自然读到 EOF；未打开则空连接唤醒。 */
+void bw_pal_procsub_finish(BwProcSub *ps, bool graceful_drain);
+/* 命令范围的外端 FD 不能被 exec 持久化，否则写入方向无法正常排空。 */
+bool bw_fd_is_procsub_peer(const BwFd *fd);
 
 typedef struct BwJob BwJob;
 BwJob *bw_job_create(void);

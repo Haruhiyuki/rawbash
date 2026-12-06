@@ -369,6 +369,13 @@ restore:
 done:
     if (redirected) {
         bool keep = sh->preserve_fds;
+        if (keep && sh->procsubs) for (int i = 0; i < BW_MAX_FDS; ++i) {
+            if (changed[i] && bw_fd_is_procsub_peer(sh->fds[i])) {
+                /* 包括嵌套命令复制外层替换端的情况，不能让持久 FD 阻塞排空。 */
+                bw_ctx_printf_fd(sh, 2, "exec: process substitution cannot persist file descriptors\n");
+                keep = false; r = bw_result(1); break;
+            }
+        }
         for (int i = 0; i < BW_MAX_FDS; ++i) if (changed[i]) {
             if (!keep) bw_ctx_set_fd(sh, i, saved[i]);
             bw_fd_release(saved[i]);
@@ -529,6 +536,7 @@ BwExecResult bw_shell_exec_node(BwShell *sh, const BwNode *node, bool suppressed
     if (bw_cancel_is_set(sh->cancel)) return (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
     if (sh->node_depth >= BW_MAX_NODE_DEPTH) return depth_error(sh);
     ++sh->node_depth;
+    BwActiveProcSub *procsub_mark = sh->procsubs;
     bool registered = bw_cancel_register_thread(sh->cancel);
     bool old_suppress = sh->suppress; sh->suppress = suppressed;
     BwFd *saved[BW_MAX_FDS] = {0}; bool changed[BW_MAX_FDS] = {0};
@@ -547,6 +555,7 @@ BwExecResult bw_shell_exec_node(BwShell *sh, const BwNode *node, bool suppressed
         }
     }
     sh->preserve_fds = false;
+    bw_procsub_cleanup(sh, procsub_mark);
     sh->suppress = old_suppress;
     if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
     if (sh->expansion_fatal) {

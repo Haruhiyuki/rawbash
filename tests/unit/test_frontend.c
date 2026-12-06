@@ -212,8 +212,30 @@ static void edge_test(BwArena *a) {
     const char *bad="[[ a == ]]";
     CHECK(bw_parse_script(a,bad,strlen(bad),NULL).status==BW_PARSE_ERROR);
 }
+static void procsub_test(BwArena *a) {
+    BwNode *n=item(parse(a,"echo <(echo hi) >(cat) --arg=<(echo hi) 2<(echo two) \"<(literal)\" '<(literal)'"),0);
+    CHECK(eq(part(arg(n,1),0,BW_PART_PROCSUB_IN)->text,"echo hi"));
+    CHECK(eq(part(arg(n,2),0,BW_PART_PROCSUB_OUT)->text,"cat"));
+    CHECK(eq(part(arg(n,3),0,BW_PART_LITERAL)->text,"--arg="));
+    CHECK(eq(part(arg(n,3),1,BW_PART_PROCSUB_IN)->text,"echo hi"));
+    CHECK(eq(part(arg(n,4),1,BW_PART_PROCSUB_IN)->text,"echo two"));
+    CHECK(eq(part(part(arg(n,5),0,BW_PART_DQUOTE)->quoted,0,BW_PART_LITERAL)->text,"<(literal)"));
+    CHECK(eq(part(arg(n,6),0,BW_PART_SQUOTE)->text,"<(literal)"));
+    n=item(parse(a,"read -r x < <(echo \"$(echo a)\" $((1+2)) <(echo b) # )\n)"),0);
+    CHECK(n->redir_count==1 && n->redirs[0].kind==BW_REDIR_IN);
+    CHECK(eq(part(n->redirs[0].target,0,BW_PART_PROCSUB_IN)->text,"echo \"$(echo a)\" $((1+2)) <(echo b) # )\n"));
+    n=item(parse(a,"cat << <(echo hi)\nbody\n<(echo hi)\n"),0);
+    CHECK(n->redir_count==1 && eq(part(n->redirs[0].target,0,BW_PART_LITERAL)->text,"<(echo hi)"));
+    CHECK(eq(part(n->redirs[0].heredoc_body,0,BW_PART_LITERAL)->text,"body\n"));
+    const char *incomplete[]={"echo <(unclosed","echo >((echo hi)","echo <(echo \"$(echo hi)\""};
+    for(size_t i=0;i<sizeof(incomplete)/sizeof(incomplete[0]);++i)
+        CHECK(bw_parse_script(a,incomplete[i],strlen(incomplete[i]),NULL).status==BW_PARSE_INCOMPLETE);
+    const char *invalid[]={"echo < (echo hi)","echo \\<(echo hi)"};
+    for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);++i)
+        CHECK(bw_parse_script(a,invalid[i],strlen(invalid[i]),NULL).status==BW_PARSE_ERROR);
+}
 static void persistence_test(BwArena *a) {
-    BwNode *n=parse(a,"function f { a=(x y); a[0]=${x:-\"$(echo hi)\"}; if [[ -n $x ]]; then cat <<EOF\n$x\nEOF\nelse for ((i=0;i<3;i++)); do :; done; fi; } >out");
+    BwNode *n=parse(a,"function f { a=(x y); a[0]=${x:-\"$(echo hi)\"}; if [[ -n $x ]]; then cat <(echo hi) >(cat) <<EOF\n$x\nEOF\nelse for ((i=0;i<3;i++)); do :; done; fi; } >out");
     BwStrBuf before,after; bw_sb_init(&before); bw_sb_init(&after);
     bw_ast_dump(n,&before);
     BwPersistentAst *p=bw_ast_persist(n);
@@ -227,7 +249,7 @@ static void persistence_test(BwArena *a) {
 }
 int main(void) {
     BwArena a; bw_arena_init(&a,4096);
-    words_test(&a); params_test(&a); redir_test(&a); cmdsub_test(&a);
+    words_test(&a); params_test(&a); redir_test(&a); cmdsub_test(&a); procsub_test(&a);
     compounds_test(&a); assignments_alias_test(&a); errors_test(&a); edge_test(&a); persistence_test(&a);
     bw_arena_destroy(&a);
     puts("前端单元测试全部通过");

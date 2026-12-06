@@ -363,6 +363,14 @@ static void word(Expand *e,const BwWord *w,Fields *f,bool q,bool tilde) {
             append(e,f,str(&b),b.len,q?QUOTED:SPLIT,q); bw_sb_destroy(&b);
             break;
         }
+        case BW_PART_PROCSUB_IN: case BW_PART_PROCSUB_OUT: {
+            BwStrBuf b={0};
+            if(!e->h->run_procsub || !e->h->run_procsub(p->kind==BW_PART_PROCSUB_IN,s,n,&b,e->h->userdata))
+                error(e,BW_EXP_ERR_CMDSUB,"process substitution failed");
+            append(e,f,str(&b),b.len,QUOTED,true);
+            bw_sb_destroy(&b);
+            break;
+        }
         case BW_PART_TILDE: {
             BwStrBuf user={0},home={0};
             if(tilde&&n&&checked(e,bw_sb_append(&user,s+1,n-1))&&e->h->get_home&&e->h->get_home(str(&user),&home,e->h->userdata))

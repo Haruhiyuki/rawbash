@@ -22,10 +22,18 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <sys/select.h>
 #endif
 
 extern char **environ;
-struct BwFd { int fd; atomic_uint refs; };
+struct BwFd {
+    int fd;
+    atomic_uint refs;
+    bool procsub_peer;
+#ifdef __APPLE__
+    bool fifo;
+#endif
+};
 struct BwCancelToken { int rd, wr; atomic_bool set; };
 struct BwJob { int unused; };
 struct BwProc { pid_t pid; bool waited; int code; };
@@ -47,7 +55,12 @@ static BwFd *wrap(int fd)
     if (fd < 0) return NULL;
     BwFd *f = malloc(sizeof(*f));
     if (!f) { close(fd); errno = ENOMEM; return NULL; }
-    f->fd = fd; atomic_init(&f->refs, 1); return f;
+    f->fd = fd; atomic_init(&f->refs, 1); f->procsub_peer = false;
+#ifdef __APPLE__
+    struct stat st;
+    f->fifo = !fstat(fd, &st) && S_ISFIFO(st.st_mode);
+#endif
+    return f;
 }
 BwFd *bw_fd_std(int i) { return i >= 0 && i <= 2 ? wrap(fcntl(i, F_DUPFD_CLOEXEC, 3)) : NULL; }
 BwFd *bw_fd_retain(BwFd *f) { if (f) atomic_fetch_add(&f->refs, 1); return f; }
@@ -120,6 +133,12 @@ static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool 
         }
     }
     BwFd *fd = wrap(raw);
+    static const char prefix[] = "/tmp/bash-win-procsub-";
+    if (fd && p.len == sizeof(prefix)-1 + 6 + sizeof("/fifo")-1 &&
+        !strncmp(p.data, prefix, sizeof(prefix)-1) && !strcmp(p.data + sizeof(prefix)-1+6, "/fifo")) {
+        struct stat st;
+        fd->procsub_peer = !fstat(raw, &st) && S_ISFIFO(st.st_mode);
+    }
     err(out_err, fd ? 0 : errno); bw_sb_destroy(&p); return fd;
 }
 BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
@@ -235,10 +254,37 @@ void bw_cancel_unregister_thread(BwCancelToken *t)
 {
     if (t && thread_cancel() == t) (void)pthread_setspecific(cancel_key, NULL);
 }
+#ifdef __APPLE__
+/* Darwin 的 poll 在 FIFO 写端关闭且数据已消费后可能永久不报告
+ * EOF；select 能可靠报告可读 EOF，同时保持外部子进程的阻塞句柄。
+ * Darwin 扩展 select 支持超出 FD_SETSIZE 的动态位图。 */
+static int fifo_read_ready(int fd, BwCancelToken *cancel)
+{
+    int max = fd > cancel->rd ? fd : cancel->rd;
+    uint32_t local[FD_SETSIZE / 32];
+    size_t words = (size_t)max / 32 + 1;
+    uint32_t *bits = words <= sizeof(local)/sizeof(*local) ? local : calloc(words, sizeof(*bits));
+    if (!bits) { errno = ENOMEM; return -1; }
+    int rc;
+    do {
+        if (bw_cancel_is_set(cancel)) { rc = -2; break; }
+        memset(bits, 0, words * sizeof(*bits));
+        bits[(size_t)fd / 32] |= UINT32_C(1) << (fd % 32);
+        bits[(size_t)cancel->rd / 32] |= UINT32_C(1) << (cancel->rd % 32);
+        rc = select(max + 1, (fd_set *)(void *)bits, NULL, NULL, NULL);
+    } while (rc < 0 && errno == EINTR);
+    if (bw_cancel_is_set(cancel)) rc = -2;
+    if (bits != local) free(bits);
+    return rc > 0 ? 1 : rc;
+}
+#endif
 static int ready(BwFd *f, short events)
 {
     BwCancelToken *current_cancel = thread_cancel();
     if (!current_cancel) return 1;
+#ifdef __APPLE__
+    if (f->fifo && events == POLLIN) return fifo_read_ready(f->fd, current_cancel);
+#endif
     for (;;) {
         if (bw_cancel_is_set(current_cancel)) return -2;
         struct pollfd p[2] = {{f->fd, events, 0}, {current_cancel->rd, POLLIN, 0}};
@@ -1028,24 +1074,29 @@ static void procsub_worker(void *ud)
     BwProcSub *ps = ud;
     int fifo = -1;
     /* 阻塞 open 保留 FIFO 首次连接的 EOF 语义；close 通过反向打开唤醒。 */
-    if (procsub_ready(ps, 0)) {
-        do { fifo = open(ps->path, (ps->for_read ? O_WRONLY : O_RDONLY)|O_CLOEXEC); }
-        while (fifo < 0 && errno == EINTR && procsub_ready(ps, 0));
-    }
+    /* 即使已取消也完成首次握手，避免外端正处于阻塞 open。 */
+    do { fifo = open(ps->path, (ps->for_read ? O_WRONLY : O_RDONLY)|O_CLOEXEC); }
+    while (fifo < 0 && errno == EINTR);
     if (fifo >= 0) {
         atomic_store(&ps->connected, true);
         int fifo_flags = fcntl(fifo, F_GETFL);
         if (fifo_flags < 0 || fcntl(fifo, F_SETFL, fifo_flags|O_NONBLOCK)) {
             close(fifo); goto done;
         }
+#ifdef F_SETNOSIGPIPE
+        (void)fcntl(fifo, F_SETNOSIGPIPE, 1);
+        (void)fcntl(ps->pump->fd, F_SETNOSIGPIPE, 1);
+#endif
         int in = ps->for_read ? ps->pump->fd : fifo;
         int out = ps->for_read ? fifo : ps->pump->fd;
         /* 仅泵端非阻塞，交给 shell 的另一端保持同步。 */
         int flags = fcntl(ps->pump->fd, F_GETFL);
-        sigset_t mask;
+        sigset_t mask, pending;
         sigemptyset(&mask); sigaddset(&mask, SIGPIPE);
         if (flags >= 0 && !fcntl(ps->pump->fd, F_SETFL, flags|O_NONBLOCK) &&
             !pthread_sigmask(SIG_BLOCK, &mask, NULL)) {
+            bool had = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+            bool got_epipe = false;
             char buf[8192];
             /* Darwin 对 FIFO/匿名管道的 poll 就绪通知存在 EOF 竞态。
              * 数据端始终非阻塞，先尝试 I/O，再在 EAGAIN 时等待控制管道。 */
@@ -1065,10 +1116,13 @@ static void procsub_worker(void *ud)
                         if (!procsub_ready(ps, 1)) break;
                         continue;
                     }
-                    if (k <= 0) break;
+                    if (k <= 0) { if (k < 0 && errno == EPIPE) got_epipe = true; break; }
                     pos += (size_t)k;
                 }
                 if (pos != (size_t)n) break;
+            }
+            if (got_epipe && !had && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
+                int sig_num; (void)sigwait(&mask, &sig_num);
             }
         }
         close(fifo);
@@ -1111,13 +1165,17 @@ fail:
     bw_pal_procsub_close(ps);
     err(out_err, e); return NULL;
 }
-void bw_pal_procsub_close(BwProcSub *ps)
+void bw_pal_procsub_finish(BwProcSub *ps, bool graceful_drain)
 {
     if (!ps) return;
     if (ps->thread) {
-        char c = 1;
-        ssize_t n;
-        do { n = write(ps->abort_fd[1], &c, 1); } while (n < 0 && errno == EINTR);
+        if (!graceful_drain || ps->for_read) {
+            char c = 1;
+            ssize_t n;
+            do { n = write(ps->abort_fd[1], &c, 1); } while (n < 0 && errno == EINTR);
+        }
+        /* 写入方向正常收尾时不发送 abort：若真实客户端刚退出但泵
+         * 尚未发布 connected，临时写端只延迟 EOF，不会丢弃缓冲数据。 */
         /* open 与取消并发时，反向端单次打开可能早于泵进入内核；重复至确认。 */
         int other = -1;
         while (!atomic_load(&ps->connected) && !atomic_load(&ps->finished)) {
@@ -1133,4 +1191,10 @@ void bw_pal_procsub_close(BwProcSub *ps)
     if (*ps->path) unlink(ps->path);
     if (*ps->dir) rmdir(ps->dir);
     free(ps);
+}
+
+bool bw_fd_is_procsub_peer(const BwFd *fd) { return fd && fd->procsub_peer; }
+void bw_pal_procsub_close(BwProcSub *ps)
+{
+    bw_pal_procsub_finish(ps, false);
 }

@@ -12,7 +12,7 @@
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
 #endif
 
-struct BwFd { HANDLE h; volatile LONG refs; };
+struct BwFd { HANDLE h; volatile LONG refs; bool procsub_peer; };
 typedef struct CancelEntry { HANDLE thread; BwCancelToken *token; struct CancelEntry *next; } CancelEntry;
 struct BwCancelToken { HANDLE event, stop, worker; CRITICAL_SECTION lock; CancelEntry *entries; };
 struct BwJob { HANDLE h; };
@@ -88,7 +88,7 @@ static BwFd *wrap(HANDLE h)
     if (!valid_handle(h)) return NULL;
     BwFd *f = malloc(sizeof(*f));
     if (!f) { CloseHandle(h); SetLastError(ERROR_OUTOFMEMORY); return NULL; }
-    f->h = h; f->refs = 1;
+    f->h = h; f->refs = 1; f->procsub_peer = false;
     return f;
 }
 static HANDLE duplicate(HANDLE h, BOOL inherit)
@@ -180,6 +180,7 @@ static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool 
     }
     free(p);
     BwFd *f = wrap(h);
+    if (f) f->procsub_peer = named_pipe;
     err(out_err, f ? 0 : winerr(valid_handle(h) ? GetLastError() : e)); return f;
 }
 BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
@@ -622,7 +623,7 @@ bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, 
         FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS, NULL);
     free(p);
     if (!valid_handle(h)) { err(out_err, winerr(GetLastError())); return false; }
-    BwFd view = {h, 1};
+    BwFd view = {h, 1, false};
     int e = 0;
     FILE_ATTRIBUTE_TAG_INFO info;
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
@@ -1306,7 +1307,7 @@ bool bw_pal_kill(uint32_t pid, BwSignal sig, int *out_err)
 }
 
 struct BwProcSub {
-    HANDLE pipe, abort_event;
+    HANDLE pipe, abort_event, finish_event;
     OVERLAPPED ov;
     BwCancelToken *cancel;
     BwFd *pump;
@@ -1329,6 +1330,20 @@ static bool procsub_complete(BwProcSub *ps, DWORD *n)
     }
     return GetOverlappedResult(ps->pipe, &ps->ov, n, FALSE) != 0;
 }
+/* finish 仅影响首次连接等待。取消 pending connect 后取实际完成结果，
+ * 即使真实客户已连接但工作线程尚未获调度，也不能误丢缓冲数据。 */
+static bool procsub_connect(BwProcSub *ps)
+{
+    if (!ps->pending) return true;
+    DWORD n;
+    HANDLE events[4] = {ps->abort_event, ps->ov.hEvent, ps->finish_event,
+        ps->cancel ? ps->cancel->event : NULL};
+    DWORD count = ps->cancel ? 4 : 3;
+    DWORD wait = WaitForMultipleObjects(count, events, FALSE, INFINITE);
+    if (wait != WAIT_OBJECT_0 + 1) (void)CancelIoEx(ps->pipe, &ps->ov);
+    bool connected = GetOverlappedResult(ps->pipe, &ps->ov, &n, TRUE) != 0;
+    return connected && !procsub_stopped(ps);
+}
 static bool procsub_transfer(BwProcSub *ps, void *buf, DWORD len, DWORD *n)
 {
     ResetEvent(ps->ov.hEvent);
@@ -1341,7 +1356,7 @@ static void procsub_worker(void *ud)
     BwProcSub *ps = ud;
     DWORD n;
     bool reg = bw_cancel_register_thread(ps->cancel);
-    bool connected = !ps->pending || procsub_complete(ps, &n);
+    bool connected = procsub_connect(ps);
     ps->pending = false;
     if (connected) {
         char buf[8192];
@@ -1390,8 +1405,9 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
         1, 65536, 65536, 0, NULL);
     if (!valid_handle(ps->pipe)) { e = winerr(GetLastError()); goto fail; }
     ps->abort_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ps->finish_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     ps->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!ps->abort_event || !ps->ov.hEvent) { e = winerr(GetLastError()); goto fail; }
+    if (!ps->abort_event || !ps->finish_event || !ps->ov.hEvent) { e = winerr(GetLastError()); goto fail; }
     if (!bw_fd_pipe(&r, &w, &e)) goto fail;
     ps->pump = for_read ? r : w;
     if (!utf8(name, wcslen(name), out_path)) { e = ENOMEM; goto fail; }
@@ -1410,15 +1426,20 @@ fail:
     bw_pal_procsub_close(ps);
     err(out_err, e); return NULL;
 }
-void bw_pal_procsub_close(BwProcSub *ps)
+void bw_pal_procsub_finish(BwProcSub *ps, bool graceful_drain)
 {
     if (!ps) return;
     if (ps->thread) {
-        SetEvent(ps->abort_event);
-        /* 重复取消同步 I/O，覆盖进入 ReadFile/WriteFile/FlushFileBuffers 的竞态。 */
-        do {
-            (void)CancelSynchronousIo(ps->thread->h);
-        } while (WaitForSingleObject(ps->thread->h, 10) == WAIT_TIMEOUT);
+        if (graceful_drain && !ps->for_read) {
+            /* 仅唤醒首次连接等待；若已连接，读写泵继续排空。 */
+            SetEvent(ps->finish_event);
+        } else {
+            SetEvent(ps->abort_event);
+            /* 重复取消同步 I/O，覆盖进入 ReadFile/WriteFile/FlushFileBuffers 的竞态。 */
+            do {
+                (void)CancelSynchronousIo(ps->thread->h);
+            } while (WaitForSingleObject(ps->thread->h, 10) == WAIT_TIMEOUT);
+        }
         bw_thread_join(ps->thread);
     } else if (ps->pending) {
         DWORD n;
@@ -1428,5 +1449,12 @@ void bw_pal_procsub_close(BwProcSub *ps)
     if (valid_handle(ps->pipe)) CloseHandle(ps->pipe);
     if (ps->ov.hEvent) CloseHandle(ps->ov.hEvent);
     if (ps->abort_event) CloseHandle(ps->abort_event);
+    if (ps->finish_event) CloseHandle(ps->finish_event);
     free(ps);
+}
+
+bool bw_fd_is_procsub_peer(const BwFd *fd) { return fd && fd->procsub_peer; }
+void bw_pal_procsub_close(BwProcSub *ps)
+{
+    bw_pal_procsub_finish(ps, false);
 }
