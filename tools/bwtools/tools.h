@@ -43,4 +43,9 @@ int tool_uniq(Tool *t, int argc, char **argv);
 int tool_seq(Tool *t, int argc, char **argv);
 int tool_sleep(Tool *t, int argc, char **argv);
 int tool_env(Tool *t, int argc, char **argv);
+int tool_grep(Tool *t, int argc, char **argv);
+int tool_find(Tool *t, int argc, char **argv);
+int tool_xargs(Tool *t, int argc, char **argv);
+int tool_sed(Tool *t, int argc, char **argv);
+int tool_diff(Tool *t, int argc, char **argv);
 #endif

@@ -64,13 +64,15 @@ ptrdiff_t read_input(Tool *t, BwFd *fd, const char *path, void *buf, size_t len)
 typedef int (*AppletFn)(Tool *, int, char **);
 static const struct { const char *name; AppletFn fn; } applets[] = {
     {"basename", tool_basename}, {"cat", tool_cat}, {"cp", tool_cp},
-    {"cut", tool_cut}, {"dirname", tool_dirname}, {"env", tool_env},
+    {"cut", tool_cut}, {"diff", tool_diff}, {"dirname", tool_dirname},
+    {"env", tool_env}, {"find", tool_find}, {"grep", tool_grep},
     {"head", tool_head}, {"ls", tool_ls}, {"mkdir", tool_mkdir},
     {"mktemp", tool_mktemp}, {"mv", tool_mv}, {"realpath", tool_realpath},
-    {"rm", tool_rm}, {"rmdir", tool_rmdir}, {"seq", tool_seq},
-    {"sleep", tool_sleep}, {"sort", tool_sort}, {"tail", tool_tail},
-    {"tee", tool_tee}, {"touch", tool_touch}, {"tr", tool_tr},
-    {"uniq", tool_uniq}, {"wc", tool_wc}
+    {"rm", tool_rm}, {"rmdir", tool_rmdir}, {"sed", tool_sed},
+    {"seq", tool_seq}, {"sleep", tool_sleep}, {"sort", tool_sort},
+    {"tail", tool_tail}, {"tee", tool_tee}, {"touch", tool_touch},
+    {"tr", tool_tr}, {"uniq", tool_uniq}, {"wc", tool_wc},
+    {"xargs", tool_xargs}
 };
 #define COUNT (sizeof(applets) / sizeof(applets[0]))
 

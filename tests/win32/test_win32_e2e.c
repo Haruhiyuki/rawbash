@@ -542,7 +542,7 @@ static void test_bwtools(void)
                L"test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 41; \"$p\" -- '中文 文件' >/dev/null || exit 42; "
                L"p=$(type -P cat); test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 43; "
                L"\"$p\" -- '中文 文件' >/dev/null || exit 44; "
-               L"for cmd in basename cat dirname head ls mkdir tail wc; do command -v \"$cmd\" >/dev/null || exit 45; done; "
+               L"for cmd in basename cat cp cut diff dirname env find grep head ls mkdir mktemp mv realpath rm rmdir sed seq sleep sort tail tee touch tr uniq wc xargs; do command -v \"$cmd\" >/dev/null || exit 45; done; "
                L"PATH=''; command -v cat || echo isolated; "
                L"unset PATH; command -v cat || echo isolated; command -p -v cat || echo default-isolated",
                0, "isolated\nisolated\ndefault-isolated\n", "");
@@ -563,8 +563,13 @@ static void test_bwtools(void)
          r.status != 0 && r.err.length != 0 && path_for(path, L"bad") &&
          GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
     report("bwtools 未知选项无副作用", ok);
-    const wchar_t *entries[] = {L"basename.exe", L"cat.exe", L"dirname.exe", L"head.exe",
-                                L"ls.exe", L"mkdir.exe", L"tail.exe", L"wc.exe"};
+    const wchar_t *entries[] = {
+        L"basename.exe", L"cat.exe", L"cp.exe", L"cut.exe", L"diff.exe", L"dirname.exe",
+        L"env.exe", L"find.exe", L"grep.exe", L"head.exe", L"ls.exe", L"mkdir.exe",
+        L"mktemp.exe", L"mv.exe", L"realpath.exe", L"rm.exe", L"rmdir.exe", L"sed.exe",
+        L"seq.exe", L"sleep.exe", L"sort.exe", L"tail.exe", L"tee.exe", L"touch.exe",
+        L"tr.exe", L"uniq.exe", L"wc.exe", L"xargs.exe"
+    };
     for (size_t i = 0; i < COUNT(entries); ++i) {
         wchar_t name[MAX_PATH];
         if (swprintf(name, COUNT(name), L"工具 bin\\%ls", entries[i]) > 0 && path_for(path, name))
