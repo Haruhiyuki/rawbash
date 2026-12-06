@@ -40,3 +40,8 @@ add_subdirectory(src/lineedit)
 add_subdirectory(src/runtime)
 add_subdirectory(src/builtins)
 add_subdirectory(src)
+
+if(BASHWIN_BUILD_TESTS)
+    add_subdirectory(tests/difftest)
+    add_subdirectory(tests/win32)
+endif()
