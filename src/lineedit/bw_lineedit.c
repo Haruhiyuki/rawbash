@@ -505,7 +505,8 @@ BwLineStatus bw_lineedit_run_keys(const BwKeyEvent *keys, size_t key_count, BwFd
     if (!out_line || (!keys && key_count)) return BW_LINE_ERROR;
     KeySequence s = {keys, key_count, 0};
     BwLineStatus status = run(sequence_key, &s, NULL, fd_out, prompt, hist, opts, out_line);
-    if (status == BW_LINE_OK && hist && !bw_history_add(hist, out_line->data, out_line->len)) {
+    if (status == BW_LINE_OK && hist && !(opts && opts->no_history_add) &&
+        !bw_history_add(hist, out_line->data, out_line->len)) {
         bw_sb_clear(out_line);
         status = BW_LINE_ERROR;
     }
@@ -544,7 +545,8 @@ BwLineStatus bw_lineedit_read_ex(BwConsole *console, BwFd *fd_in, BwFd *fd_out,
     if (status == BW_LINE_OK) {
         if (!(interactive && fd_out && bw_fd_is_tty(fd_out))) strip_newline(out_line);
         if (!bw_sb_reserve(out_line, 0) ||
-            (interactive && hist && !bw_history_add(hist, out_line->data, out_line->len)))
+            (interactive && hist && !(opts && opts->no_history_add) &&
+             !bw_history_add(hist, out_line->data, out_line->len)))
             status = BW_LINE_ERROR;
     }
     if (status != BW_LINE_OK) bw_sb_clear(out_line);

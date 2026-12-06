@@ -351,7 +351,7 @@ static void capture_keys(const BwKeyEvent *keys, size_t n, const char *prompt,
 static void test_completion(void)
 {
     CompletionTest t = {BW_COMP_COMMAND, 0, "ec"};
-    BwLineEditOpts opts = {complete, &t, NULL};
+    BwLineEditOpts opts = {complete, &t, NULL, false};
     const BwKeyEvent command[] = {C('e'), C('c'), K(TAB), K(ENTER)};
     key_expect(command, COUNT(command), NULL, &opts, "echo ");
     assert(t.calls == 1);
@@ -398,7 +398,7 @@ static void test_default_path(void)
     assert(fd);
     bw_fd_release(fd);
     assert(bw_pal_mkdir(dir.data, "folder", NULL));
-    BwLineEditOpts opts = {NULL, NULL, dir.data};
+    BwLineEditOpts opts = {NULL, NULL, dir.data, false};
     const BwKeyEvent k[] = {C('x'), C(' '), C(0x4e2d), K(TAB), K(ENTER)};
     key_expect(k, COUNT(k), NULL, &opts, "x 中文\\ name ");
     const BwKeyEvent folder[] = {C('.'), C('/'), C('f'), K(TAB), K(ENTER)};

@@ -1,6 +1,7 @@
 #include "builtins/bw_builtins.h"
 #include "base/bw_utf8.h"
 #include "frontend/bw_parser.h"
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -39,25 +40,162 @@ static int stream_script(BwShell *sh,BwFd *fd)
     }
     bw_sb_destroy(&src);return status;
 }
+typedef struct {
+    BwShell *sh;
+    const char *prefix;
+    size_t prefix_len;
+    BwCompAddFn add;
+    void *add_ctx;
+    const char *dir;
+    const char *pathext;
+    size_t seen;
+    size_t added;
+    bool ok;
+} ShellCompCtx;
+static bool comp_builtin_cb(const char *name, void *ud)
+{
+    ShellCompCtx *c = ud;
+    if (strncmp(name, c->prefix, c->prefix_len)) return true;
+    c->ok = c->add(name, false, c->add_ctx);
+    return c->ok;
+}
+static bool comp_named_cb(const char *name, const char *value, void *ud)
+{
+    (void)value;
+    return comp_builtin_cb(name, ud);
+}
+static bool comp_var_cb(const char *name, const BwVar *var, void *ud)
+{
+    (void)var;
+    return comp_builtin_cb(name, ud);
+}
+#ifdef _WIN32
+static bool comp_has_pathext(const char *suffix, const char *ext)
+{
+    if (!ext || !*ext) ext = ".COM;.EXE;.BAT;.CMD";
+    size_t n = strlen(suffix);
+    while (*ext) {
+        const char *end = strchr(ext, ';');
+        size_t m = end ? (size_t)(end - ext) : strlen(ext);
+        if (n == m) {
+            size_t i = 0;
+            while (i < n && tolower((unsigned char)suffix[i]) == tolower((unsigned char)ext[i])) ++i;
+            if (i == n) return true;
+        }
+        if (!end) break;
+        ext = end + 1;
+    }
+    return false;
+}
+#endif
+static bool comp_path_cmd_cb(const char *name, bool is_dir, void *ud)
+{
+    ShellCompCtx *c = ud;
+    if (!c->ok || ++c->seen > 2048 || c->added >= 512) return false;
+    if (is_dir || !strcmp(name, ".") || !strcmp(name, "..")) return true;
+#ifdef _WIN32
+    const char *dot = strrchr(name, '.');
+    if (!dot || !comp_has_pathext(dot, c->pathext)) return true;
+    size_t stem_len = (size_t)(dot - name);
+    if (stem_len >= c->prefix_len && !strncmp(name, c->prefix, c->prefix_len)) {
+        BwStrBuf stem = {0};
+        if (bw_sb_append(&stem, name, stem_len)) {
+            c->ok = c->add(text(&stem), false, c->add_ctx);
+            if (c->ok) ++c->added;
+        } else c->ok = false;
+        bw_sb_destroy(&stem);
+        if (!c->ok) return false;
+    }
+    if (memchr(c->prefix, '.', c->prefix_len) && !strncmp(name, c->prefix, c->prefix_len)) {
+        c->ok = c->add(name, false, c->add_ctx);
+        if (c->ok) ++c->added;
+    }
+    return c->ok;
+#else
+    if (strncmp(name, c->prefix, c->prefix_len)) return true;
+    BwStrBuf full = {0};
+    bool exec = false;
+    if (bw_sb_append_cstr(&full, c->dir) && bw_sb_push_char(&full, '/') &&
+        bw_sb_append_cstr(&full, name)) {
+        BwStat st;
+        if (bw_pal_stat(bw_shell_cwd(c->sh), text(&full), true, &st))
+            exec = !st.is_dir && st.executable;
+    }
+    bw_sb_destroy(&full);
+    if (exec) {
+        c->ok = c->add(name, false, c->add_ctx);
+        if (c->ok) ++c->added;
+    }
+    return c->ok;
+#endif
+}
+static void shell_complete_provider(BwCompKind kind, const char *prefix, size_t prefix_len,
+                                    BwCompAddFn add, void *add_ctx, void *userdata)
+{
+    BwShell *sh = userdata;
+    if (!sh || kind == BW_COMP_PATH) return;
+    ShellCompCtx c = {sh, prefix, prefix_len, add, add_ctx, NULL, NULL, 0, 0, true};
+    if (kind == BW_COMP_VAR) {
+        if (prefix_len && prefix[0] == '$') {
+            size_t skip = (prefix_len >= 2 && prefix[1] == '{') ? 2u : 1u;
+            c.prefix = prefix + skip;
+            c.prefix_len = prefix_len - skip;
+        }
+        bw_var_iter(sh, comp_var_cb, &c);
+        return;
+    }
+    static const char *const keywords[] = {
+        "if", "then", "else", "elif", "fi", "for", "while", "until",
+        "do", "done", "case", "esac", "in", "function", "time", "select"
+    };
+    bw_builtins_iter(comp_builtin_cb, &c);
+    for (size_t i = 0; c.ok && i < sizeof(keywords) / sizeof(keywords[0]); ++i)
+        (void)comp_builtin_cb(keywords[i], &c);
+    if (c.ok) bw_shell_iter_aliases(sh, comp_named_cb, &c);
+    if (c.ok) bw_shell_iter_funcs(sh, comp_named_cb, &c);
+    const char *path = bw_var_get(sh, "PATH");
+    if (!c.ok || !path) return;
+    c.pathext = bw_var_get(sh, "PATHEXT");
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    for (size_t dirs = 0; c.ok && c.added < 512 && dirs < 64; ++dirs) {
+        const char *end = strchr(path, sep);
+        size_t n = end ? (size_t)(end - path) : strlen(path);
+        BwStrBuf dir = {0};
+        if (n ? bw_sb_append(&dir, path, n) : bw_sb_append_cstr(&dir, ".")) {
+            c.dir = text(&dir);
+            c.seen = 0;
+            (void)bw_pal_readdir(bw_shell_cwd(sh), c.dir, comp_path_cmd_cb, &c);
+        }
+        bw_sb_destroy(&dir);
+        if (!end) break;
+        path = end + 1;
+    }
+}
 static int interactive(BwShell *sh, BwConsole *console)
 {
     BwCancelToken *cancel=bw_shell_get_cancel_token(sh);
     BwHistory *history=bw_history_create(0);
     bw_shell_set_history(sh,history);
     BwStrBuf src={0},line={0},prompt={0};
+    BwLineEditOpts le_opts={shell_complete_provider,sh,bw_shell_cwd(sh),true};
     int status=0;
     for(;;) {
         bw_reap_background(sh);
-        const char *ps=bw_var_get(sh,src.len?"PS2":"PS1");
-        if(!ps) ps=src.len?"> ":"\\w\\$ ";
         const char *user=bw_var_get(sh,"USER");if(!user) user=bw_var_get(sh,"USERNAME");
         const char *host=bw_var_get(sh,"HOSTNAME");if(!host) host=bw_var_get(sh,"COMPUTERNAME");
+        const char *ps=bw_var_get(sh,src.len?"PS2":"PS1");
+        if(!ps) ps=src.len?"> ":((user&&*user&&host&&*host)?"\\u@\\h:\\w\\$ ":"\\w\\$ ");
         BwPromptCtx pc={bw_shell_pwd(sh),user,host,status};
         if(!bw_prompt_render(ps,&pc,&prompt)) {status=1;break;}
+        le_opts.cwd=bw_shell_cwd(sh);
         if(console) bw_console_enter_edit(console);
         BwFd *in=bw_ctx_get_fd(sh,0),*out=bw_ctx_get_fd(sh,2);
         if(!console||!bw_fd_is_tty(in)) bw_ctx_write_fd(sh,2,text(&prompt),prompt.len);
-        BwLineStatus ls=bw_lineedit_read(console,in,out,text(&prompt),NULL,cancel,&line);
+        BwLineStatus ls=bw_lineedit_read_ex(console,in,out,text(&prompt),history,cancel,&le_opts,&line);
         if(ls==BW_LINE_INTERRUPTED) {
             bw_cancel_reset(cancel);bw_sb_clear(&src);status=130;bw_shell_set_last_status(sh,status);
             bw_ctx_write_fd(sh,2,"\n",1);continue;
@@ -65,7 +203,9 @@ static int interactive(BwShell *sh, BwConsole *console)
         if(ls!=BW_LINE_OK) {
             if(ls==BW_LINE_ERROR) status=1;
             else if(src.len) {
-                bw_ctx_printf_fd(sh,2,"bash: 意外的输入结束\n");status=2;
+                bw_ctx_printf_fd(sh,2,"bash: syntax error: unexpected end of file\n");status=2;
+            } else if(console&&bw_fd_is_tty(in)&&bw_fd_is_tty(out)) {
+                bw_ctx_write_fd(sh,2,"exit\n",5);
             }
             break;
         }
@@ -126,7 +266,14 @@ static int bw_main_utf8(int argc,char **argv)
         if(!strcmp(p,"--")) {++i;break;}
         if(!strcmp(p,"--version")) {bw_ctx_printf_fd(sh,1,"GNU bash, version 5.2 (bash-win 0.1.0)\n");goto done;}
         if(!strcmp(p,"--help")) {
-            bw_ctx_printf_fd(sh,1,"用法: bash [选项] [脚本 [参数...]]\n       bash [选项] -c 命令 [arg0 [参数...]]\n选项: -e -u -x -f -C -i -s -l -o 选项 +o 选项 --login --norc --noprofile --version --help --\n");
+            bw_ctx_printf_fd(sh,1,
+                "GNU bash, version 5.2 (bash-win 0.1.0)\n"
+                "Usage:\tbash [option ...] [script-file [arg ...]]\n"
+                "\tbash [option ...] -c command_string [command_name [arg ...]]\n"
+                "Options:\n"
+                "\t-e -u -x -f -C -i -s -l -o option +o option\n"
+                "\t--login --norc --noprofile --version --help --\n"
+                "Type `help' to see available shell builtins.\n");
             goto done;
         }
         if(!strcmp(p,"--login")) {login=true;continue;}
@@ -164,9 +311,9 @@ static int bw_main_utf8(int argc,char **argv)
         BwExecResult r=bw_shell_eval(sh,cmd,strlen(cmd),"-c");status=r.status;
     } else {
         BwStrBuf src={0};BwFd *fd=file?bw_fd_open(bw_shell_cwd(sh),file,BW_OPEN_READ,NULL):bw_fd_retain(bw_ctx_get_fd(sh,0));
-        if(!fd) {bw_ctx_printf_fd(sh,2,"bash: %s: 无法打开\n",file?file:"stdin");status=127;}
+        if(!fd) {bw_ctx_printf_fd(sh,2,"bash: %s: No such file or directory\n",file?file:"stdin");status=127;}
         else if(!file) status=stream_script(sh,fd);
-        else if(!read_all(fd,&src)) {bw_ctx_printf_fd(sh,2,"bash: 无法读取脚本\n");status=1;}
+        else if(!read_all(fd,&src)) {bw_ctx_printf_fd(sh,2,"bash: %s: cannot read script\n",file?file:"stdin");status=1;}
         else {BwExecResult r=bw_shell_eval(sh,text(&src),src.len,file?file:"stdin");status=r.status;}
         bw_fd_release(fd);bw_sb_destroy(&src);
     }
@@ -174,7 +321,7 @@ exit_trap:
     bw_shell_set_last_status(sh,status);bw_shell_run_exit_trap(sh);
     status=bw_shell_last_status(sh);goto done;
 invalid:
-    bw_ctx_printf_fd(sh,2,"bash: 无效命令行选项或缺少参数\n");status=2;
+    bw_ctx_printf_fd(sh,2,"bash: invalid option or missing option argument\n");status=2;
 done:
     bw_console_destroy(console);
     bw_shell_destroy(sh);return status;

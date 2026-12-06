@@ -42,6 +42,7 @@ typedef struct {
     BwCompProviderFn complete;
     void *complete_userdata;
     const char *cwd;
+    bool no_history_add;
 } BwLineEditOpts;
 /* 调用方负责编辑与前台模式的切换；非 TTY 输入不回显。 */
 BwLineStatus bw_lineedit_read_ex(BwConsole *console, BwFd *fd_in, BwFd *fd_out,
