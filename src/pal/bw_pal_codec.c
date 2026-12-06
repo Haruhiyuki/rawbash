@@ -81,7 +81,8 @@ static bool safe_batch(const char *s)
     if (!s || !valid_utf8(s, strlen(s))) return false;
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
-        if ((c < 32 && c != '\t') || c == 127 || strchr("\"%!^&|<>()", c)) return false;
+        /* 每个参数均加双引号，且 /v:off 禁用延迟展开。 */
+        if ((c < 32 && c != '\t') || c == 127 || strchr("\"%^&|<>", c)) return false;
     }
     return true;
 }

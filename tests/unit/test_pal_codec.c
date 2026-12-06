@@ -39,9 +39,15 @@ static void batch_tests(void)
     assert(bw_win_encode_cmd_batch("C:\\Windows\\System32\\cmd.exe", "C:\\a b.cmd", args, 5, &w, &n) == BW_CODEC_OK);
     eq_wide(w, n, "\"C:\\Windows\\System32\\cmd.exe\" /d /v:off /s /c \"\"C:\\a b.cmd\" \"\" \"hello world\" \"中文\" \"/F\" \"a\\b\"\"");
     free(w);
-    const char *bad[] = {"\r", "\n", "%", "!", "^", "&", "|", "<", ">", "(", ")", "\""};
+    const char *relaxed[] = {"foo (bar)", "hello!", "a\tb", "C:\\Program Files (x86)\\"};
+    assert(bw_win_encode_cmd_batch("cmd.exe", "C:\\Program Files (x86)\\tool\\npm.cmd",
+                                   relaxed, sizeof(relaxed)/sizeof(relaxed[0]), &w, &n) == BW_CODEC_OK);
+    eq_wide(w, n, "\"cmd.exe\" /d /v:off /s /c \"\"C:\\Program Files (x86)\\tool\\npm.cmd\" \"foo (bar)\" \"hello!\" \"a\tb\" \"C:\\Program Files (x86)\\\"\"");
+    free(w);
+    const char *bad[] = {"\r", "\n", "%", "^", "&", "|", "<", ">", "\"", "\x01", "\x7f", "\xff"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
         assert(bw_win_encode_cmd_batch("cmd.exe", "a.cmd", &bad[i], 1, &w, &n) == BW_CODEC_ERR_UNSAFE_BATCH_CHAR);
+        assert(bw_win_encode_cmd_batch("cmd.exe", bad[i], NULL, 0, &w, &n) == BW_CODEC_ERR_UNSAFE_BATCH_CHAR);
     }
     char longarg[8192]; memset(longarg, 'a', sizeof(longarg)-1); longarg[sizeof(longarg)-1] = 0;
     const char *large[] = {longarg};

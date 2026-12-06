@@ -71,6 +71,17 @@ static bool comp_var_cb(const char *name, const BwVar *var, void *ud)
     return comp_builtin_cb(name, ud);
 }
 #ifdef _WIN32
+static bool comp_fs_prefix_matches(const char *name, const char *prefix, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        unsigned char a = (unsigned char)name[i], b = (unsigned char)prefix[i];
+        if (!a) return false;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+        if (a != b) return false;
+    }
+    return true;
+}
 static bool comp_has_pathext(const char *suffix, const char *ext)
 {
     if (!ext || !*ext) ext = ".COM;.EXE;.BAT;.CMD";
@@ -97,8 +108,9 @@ static bool comp_path_cmd_cb(const char *name, bool is_dir, void *ud)
 #ifdef _WIN32
     const char *dot = strrchr(name, '.');
     if (!dot || !comp_has_pathext(dot, c->pathext)) return true;
+    if (!comp_fs_prefix_matches(name, c->prefix, c->prefix_len)) return true;
     size_t stem_len = (size_t)(dot - name);
-    if (stem_len >= c->prefix_len && !strncmp(name, c->prefix, c->prefix_len)) {
+    if (stem_len >= c->prefix_len) {
         BwStrBuf stem = {0};
         if (bw_sb_append(&stem, name, stem_len)) {
             c->ok = c->add(text(&stem), false, c->add_ctx);
@@ -107,7 +119,7 @@ static bool comp_path_cmd_cb(const char *name, bool is_dir, void *ud)
         bw_sb_destroy(&stem);
         if (!c->ok) return false;
     }
-    if (memchr(c->prefix, '.', c->prefix_len) && !strncmp(name, c->prefix, c->prefix_len)) {
+    if (memchr(c->prefix, '.', c->prefix_len)) {
         c->ok = c->add(name, false, c->add_ctx);
         if (c->ok) ++c->added;
     }
@@ -182,7 +194,13 @@ static int interactive(BwShell *sh, BwConsole *console)
     BwHistory *history=bw_history_create(0);
     bw_shell_set_history(sh,history);
     BwStrBuf src={0},line={0},prompt={0};
-    BwLineEditOpts le_opts={shell_complete_provider,sh,bw_shell_cwd(sh),true};
+    BwLineEditOpts le_opts={shell_complete_provider,sh,bw_shell_cwd(sh),true,
+#ifdef _WIN32
+        true
+#else
+        false
+#endif
+    };
     int status=0;
     for(;;) {
         bw_reap_background(sh);

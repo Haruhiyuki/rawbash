@@ -10,10 +10,31 @@ typedef struct {
     size_t len, cap;
     const char *prefix;
     size_t prefix_len, var_marker;
-    bool failed;
+    bool failed, icase;
 } Candidates;
 
 static const char *str(const BwStrBuf *b) { return b->data ? b->data : ""; }
+static unsigned char fold_ascii(unsigned char ch)
+{
+    return ch >= 'A' && ch <= 'Z' ? (unsigned char)(ch + ('a' - 'A')) : ch;
+}
+static bool char_matches(unsigned char a, unsigned char b, bool icase)
+{
+    return icase ? fold_ascii(a) == fold_ascii(b) : a == b;
+}
+static bool prefix_matches(const char *text, const char *prefix, size_t len, bool icase)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (!text[i] || !char_matches(text[i], prefix[i], icase)) return false;
+    }
+    return true;
+}
+static size_t common_prefix_len(const char *a, const char *b, bool icase)
+{
+    size_t n = 0;
+    while (a[n] && b[n] && char_matches(a[n], b[n], icase)) n++;
+    return n;
+}
 static bool valid_var_name(const char *s, size_t n)
 {
     if (!n || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
@@ -50,7 +71,7 @@ static bool add(const char *text, bool dir, void *ud)
             return true;
         }
     }
-    if (strncmp(text, c->prefix, c->prefix_len)) {
+    if (!prefix_matches(text, c->prefix, c->prefix_len, c->icase)) {
         bw_sb_destroy(&normalized);
         return true;
     }
@@ -84,7 +105,8 @@ static bool path_entry(const char *name, bool dir, void *ud)
     if (++p->seen > 2048) return false;
     if (!strcmp(name, ".") || !strcmp(name, "..")) return true;
     if (name[0] == '.' && p->c->prefix[p->dir_len] != '.') return true;
-    if (strncmp(name, p->c->prefix + p->dir_len, p->c->prefix_len - p->dir_len)) return true;
+    if (!prefix_matches(name, p->c->prefix + p->dir_len,
+                        p->c->prefix_len - p->dir_len, p->c->icase)) return true;
     BwStrBuf full = {0};
     bool ok = bw_sb_append(&full, p->c->prefix, p->dir_len) && bw_sb_append_cstr(&full, name);
     if (ok) {
@@ -167,6 +189,7 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
         kind = BW_COMP_VAR;
         c.var_marker = c.prefix[1] == '{' ? 2 : 1;
     } else if (command && !strchr(c.prefix, '/') && !strchr(c.prefix, '\\')) kind = BW_COMP_COMMAND;
+    c.icase = kind != BW_COMP_VAR && opts && opts->case_insensitive_fs;
     if (opts && opts->complete)
         opts->complete(kind, c.prefix, c.prefix_len, add, &c, opts->complete_userdata);
     if (!c.len && kind != BW_COMP_VAR) default_path(&c, opts);
@@ -183,13 +206,13 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
     c.len = count;
     size_t common = strlen(c.items[0].text);
     for (size_t i = 1; i < count; i++) {
-        size_t j = 0;
-        while (j < common && c.items[0].text[j] == c.items[i].text[j]) j++;
-        common = j;
+        size_t n = common_prefix_len(c.items[0].text, c.items[i].text, c.icase);
+        if (n < common) common = n;
     }
     /* 公共前缀不得截断多字节字符。 */
     while (common && ((unsigned char)c.items[0].text[common] & 0xc0) == 0x80) common--;
-    if (count == 1 || common > prefix.len) {
+    if (count == 1 || common > prefix.len ||
+        (c.icase && common == prefix.len && memcmp(c.items[0].text, c.prefix, common))) {
         if (!escaped_append(&replacement, c.items[0].text, common, kind == BW_COMP_VAR)) goto done;
         if (count == 1) {
             if (c.items[0].dir) {

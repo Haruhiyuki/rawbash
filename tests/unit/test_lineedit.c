@@ -358,7 +358,7 @@ static void capture_keys(const BwKeyEvent *keys, size_t n, const char *prompt,
 static void test_completion(void)
 {
     CompletionTest t = {BW_COMP_COMMAND, 0, "ec"};
-    BwLineEditOpts opts = {complete, &t, NULL, false};
+    BwLineEditOpts opts = {complete, &t, NULL, false, false};
     const BwKeyEvent command[] = {C('e'), C('c'), K(TAB), K(ENTER)};
     key_expect(command, COUNT(command), NULL, &opts, "echo ");
     assert(t.calls == 1);
@@ -403,6 +403,33 @@ static void test_completion(void)
     key_expect(dir, COUNT(dir), NULL, &opts, "x dir/");
     bw_sb_destroy(&render);
 }
+static void complete_mixed_case(BwCompKind kind, const char *prefix, size_t n,
+                                BwCompAddFn add, void *ctx, void *userdata)
+{
+    (void)prefix; (void)n; (void)userdata;
+    if (kind == BW_COMP_COMMAND) {
+        assert(add("MyTool", false, ctx));
+        assert(add("ProgA", false, ctx));
+        assert(add("progB", false, ctx));
+    } else if (kind == BW_COMP_VAR) {
+        assert(add("HOME", false, ctx));
+    }
+}
+static void test_case_insensitive_completion(void)
+{
+    BwLineEditOpts opts = {complete_mixed_case, NULL, NULL, false, true};
+    const BwKeyEvent command[] = {C('m'), C('y'), C('t'), K(TAB), K(ENTER)};
+    key_expect(command, COUNT(command), NULL, &opts, "MyTool ");
+    const BwKeyEvent command_multi[] = {C('p'), C('r'), K(TAB), K(TAB), K(ENTER)};
+    BwStrBuf render = {0};
+    capture_keys(command_multi, COUNT(command_multi), "$ ", NULL, &opts, "Prog", &render);
+    assert(strstr(render.data, "ProgA  progB"));
+    bw_sb_destroy(&render);
+    const BwKeyEvent variable[] = {C('$'), C('h'), C('o'), K(TAB), K(ENTER)};
+    key_expect(variable, COUNT(variable), NULL, &opts, "$ho");
+    const BwKeyEvent upper_variable[] = {C('$'), C('H'), C('O'), K(TAB), K(ENTER)};
+    key_expect(upper_variable, COUNT(upper_variable), NULL, &opts, "$HOME ");
+}
 static void test_default_path(void)
 {
     BwStrBuf dir = {0}, cwd = {0}, name = {0};
@@ -414,11 +441,30 @@ static void test_default_path(void)
     assert(fd);
     bw_fd_release(fd);
     assert(bw_pal_mkdir(dir.data, "folder", NULL));
-    BwLineEditOpts opts = {NULL, NULL, dir.data, false};
+    BwLineEditOpts opts = {NULL, NULL, dir.data, false, false};
     const BwKeyEvent k[] = {C('x'), C(' '), C(0x4e2d), K(TAB), K(ENTER)};
     key_expect(k, COUNT(k), NULL, &opts, "x 中文\\ name ");
     const BwKeyEvent folder[] = {C('.'), C('/'), C('f'), K(TAB), K(ENTER)};
     key_expect(folder, COUNT(folder), NULL, &opts, "./folder/");
+    assert(bw_pal_mkdir(dir.data, "Documents", NULL));
+    fd = bw_fd_open_raw(dir.data, "MyAlpha", BW_OPEN_WRITE_EXCL, NULL);
+    assert(fd);
+    bw_fd_release(fd);
+    fd = bw_fd_open_raw(dir.data, "myBeta", BW_OPEN_WRITE_EXCL, NULL);
+    assert(fd);
+    bw_fd_release(fd);
+    const BwKeyEvent doc[] = {C('d'), C('o'), C('c'), K(TAB), K(ENTER)};
+    key_expect(doc, COUNT(doc), NULL, &opts, "doc");
+    opts.case_insensitive_fs = true;
+    key_expect(doc, COUNT(doc), NULL, &opts, "Documents/");
+    const BwKeyEvent path_multi[] = {C('x'), C(' '), C('m'), C('y'), K(TAB), K(TAB), K(ENTER)};
+    BwStrBuf render = {0};
+    capture_keys(path_multi, COUNT(path_multi), "$ ", NULL, &opts, "x My", &render);
+    assert(strstr(render.data, "MyAlpha  myBeta"));
+    bw_sb_destroy(&render);
+    assert(bw_pal_unlink(dir.data, "MyAlpha", false, NULL));
+    assert(bw_pal_unlink(dir.data, "myBeta", false, NULL));
+    assert(bw_pal_rmdir(dir.data, "Documents", NULL));
     assert(bw_pal_unlink(dir.data, "中文 name", false, NULL));
     assert(bw_pal_rmdir(dir.data, "folder", NULL));
     assert(bw_pal_rmdir(cwd.data, dir.data, NULL));
@@ -460,6 +506,7 @@ int main(void)
     test_emacs();
     test_history_keys();
     test_completion();
+    test_case_insensitive_completion();
     test_default_path();
     test_render();
     return 0;
