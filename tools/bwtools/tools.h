@@ -35,4 +35,12 @@ int tool_touch(Tool *t, int argc, char **argv);
 int tool_rmdir(Tool *t, int argc, char **argv);
 int tool_realpath(Tool *t, int argc, char **argv);
 int tool_mktemp(Tool *t, int argc, char **argv);
+int tool_tee(Tool *t, int argc, char **argv);
+int tool_tr(Tool *t, int argc, char **argv);
+int tool_cut(Tool *t, int argc, char **argv);
+int tool_sort(Tool *t, int argc, char **argv);
+int tool_uniq(Tool *t, int argc, char **argv);
+int tool_seq(Tool *t, int argc, char **argv);
+int tool_sleep(Tool *t, int argc, char **argv);
+int tool_env(Tool *t, int argc, char **argv);
 #endif

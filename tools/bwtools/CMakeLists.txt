@@ -1,4 +1,4 @@
-add_executable(bwtools main.c stream.c paths.c list.c fs_ops.c)
+add_executable(bwtools main.c stream.c paths.c list.c fs_ops.c text_ops.c proc_ops.c)
 # PAL 已公开传递 base，避免重复链接静态库。
 target_link_libraries(bwtools PRIVATE bashwin_pal)
 if(MINGW)
@@ -16,4 +16,10 @@ if(BASHWIN_BUILD_TESTS AND NOT WIN32)
     target_link_libraries(test_bwtools_fs PRIVATE bashwin_pal)
     add_test(NAME test_bwtools_fs COMMAND test_bwtools_fs)
     set_tests_properties(test_bwtools_fs PROPERTIES TIMEOUT 60)
+
+    add_executable(test_bwtools_text "${PROJECT_SOURCE_DIR}/tests/unit/test_bwtools_text.c" text_ops.c proc_ops.c)
+    target_include_directories(test_bwtools_text PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_bwtools_text PRIVATE bashwin_pal)
+    add_test(NAME test_bwtools_text COMMAND test_bwtools_text)
+    set_tests_properties(test_bwtools_text PROPERTIES TIMEOUT 60)
 endif()
