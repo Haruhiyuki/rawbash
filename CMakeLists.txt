@@ -31,3 +31,5 @@ if(BASHWIN_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests/probe)
 endif()
+
+add_subdirectory(src/base)
