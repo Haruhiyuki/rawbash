@@ -99,9 +99,8 @@ const char *bw_var_value(const BwVar *v)
 unsigned bw_var_attrs(const BwVar *v) { return v ? v->attrs : 0; }
 const char *bw_var_get(const BwShell *sh, const char *name) { return bw_var_value(bw_find_var(sh, name)); }
 unsigned bw_var_get_attr(const BwShell *sh, const char *name) { return bw_var_attrs(bw_find_var(sh, name)); }
-bool bw_var_set_attr(BwShell *sh, const char *name, unsigned attr, bool enabled)
+static bool set_attr(BwVar *v, unsigned attr, bool enabled)
 {
-    BwVar *v = ensure(sh, name);
     if (!v || (!enabled && (attr & BW_VAR_READONLY) && (v->attrs & BW_VAR_READONLY))) return false;
     if (enabled) {
         unsigned array = attr & (BW_VAR_INDEXED_ARRAY | BW_VAR_ASSOC_ARRAY);
@@ -121,6 +120,10 @@ bool bw_var_set_attr(BwShell *sh, const char *name, unsigned attr, bool enabled)
         v->attrs &= ~attr;
     }
     return true;
+}
+bool bw_var_set_attr(BwShell *sh, const char *name, unsigned attr, bool enabled)
+{
+    return set_attr(ensure(sh, name), attr, enabled);
 }
 bool bw_var_unset(BwShell *sh, const char *name)
 {
@@ -156,6 +159,25 @@ static bool normalize_key(BwShell *sh, BwVar *v, const char *key, char buf[32], 
     snprintf(buf, 32, "%" PRId64, idx);
     *out = buf; return true;
 }
+bool bw_var_array_unset(BwShell *sh, const char *name, const char *key)
+{
+    BwVar *v = bw_find_var(sh, name);
+    if (!v) return true;
+    if (v->attrs & BW_VAR_READONLY) return false;
+    char buf[32]; const char *k;
+    if (!normalize_key(sh, v, key, buf, &k)) return false;
+    if (!(v->attrs & (BW_VAR_INDEXED_ARRAY | BW_VAR_ASSOC_ARRAY)))
+        return strcmp(k, "0") != 0 || bw_var_unset(sh, name);
+    BwArrayItem **slot = &v->items;
+    while (*slot) {
+        if (!strcmp((*slot)->key, k)) {
+            BwArrayItem *it = *slot; *slot = it->next;
+            it->next = NULL; free_items(it); break;
+        }
+        slot = &(*slot)->next;
+    }
+    return true;
+}
 static bool set_value(BwShell *sh, BwVar *v, char **slot, const char *value)
 {
     if (v->attrs & BW_VAR_READONLY) return false;
@@ -174,6 +196,38 @@ bool bw_var_set(BwShell *sh, const char *name, const char *value)
     if (v->attrs & (BW_VAR_INDEXED_ARRAY | BW_VAR_ASSOC_ARRAY))
         return bw_var_array_set(sh, name, "0", value);
     return set_value(sh, v, &v->value, value);
+}
+bool bw_var_declare_global(BwShell *sh, const char *name, const char *value, unsigned add, unsigned remove)
+{
+    BwVar *v = sh->vars;
+    while (v && (v->scope || strcmp(v->name, name))) v = v->next;
+    if (!v) {
+        /* 新全局变量放在各局部变量之后，不改变可见的遮蔽关系。 */
+        v = new_var(sh, name, 0);
+        if (!v) return false;
+        sh->vars = v->next;
+        BwVar **tail = &sh->vars;
+        while (*tail) tail = &(*tail)->next;
+        *tail = v; v->next = NULL;
+    }
+    if (remove && !set_attr(v, remove, false)) return false;
+    if (!set_attr(v, add & ~(unsigned)BW_VAR_READONLY, true)) return false;
+    if (value) {
+        if (v->attrs & (BW_VAR_INDEXED_ARRAY | BW_VAR_ASSOC_ARRAY)) {
+            if (v->attrs & BW_VAR_READONLY) return false;
+            BwArrayItem **slot = &v->items;
+            while (*slot && strcmp((*slot)->key, "0")) slot = &(*slot)->next;
+            if (!*slot) {
+                BwArrayItem *it = calloc(1, sizeof(*it));
+                if (!it) return false;
+                it->key = bw_dup("0", 1);
+                if (!it->key) { free(it); return false; }
+                it->next = v->items; v->items = it; slot = &v->items;
+            }
+            if (!set_value(sh, v, &(*slot)->value, value)) return false;
+        } else if (!set_value(sh, v, &v->value, value)) return false;
+    }
+    return set_attr(v, add & BW_VAR_READONLY, true);
 }
 bool bw_var_array_clear(BwShell *sh, const char *name, unsigned attr)
 {

@@ -41,7 +41,7 @@ struct BwShell {
     bool own_job, suppress, in_trap, exit_trap_done, preserve_fds;
     int last_status, cmdsub_status;
     bool had_cmdsub;
-    size_t scope, in_func_depth, loop_depth, subshell_depth;
+    size_t scope, source_depth, in_func_depth, loop_depth, subshell_depth;
     uint32_t last_bg_pid;
     BwBackground *background;
     BwHere *persistent_here;

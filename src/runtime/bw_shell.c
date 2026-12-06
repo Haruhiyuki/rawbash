@@ -175,7 +175,7 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
     sh->job = p->job; sh->cancel = p->cancel;
     sh->job_owner = p->job_owner; sh->cancel_owner = bw_cancel_owner_retain(p->cancel_owner);
     if (sh->job_owner) atomic_fetch_add_explicit(&sh->job_owner->refs, 1, memory_order_relaxed);
-    sh->scope = p->scope; sh->in_func_depth = p->in_func_depth; sh->loop_depth = p->loop_depth;
+    sh->scope = p->scope; sh->source_depth = p->source_depth; sh->in_func_depth = p->in_func_depth; sh->loop_depth = p->loop_depth;
     sh->subshell_depth = p->subshell_depth + (bump ? 1u : 0u);
     sh->last_status = p->last_status; sh->last_bg_pid = p->last_bg_pid;
     sh->suppress = p->suppress; sh->in_trap = p->in_trap;

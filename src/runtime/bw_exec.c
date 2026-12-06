@@ -380,6 +380,28 @@ BwExecResult bw_shell_eval(BwShell *sh, const char *src, size_t len, const char 
     }
     return r;
 }
+void bw_shell_preserve_fds(BwShell *sh) { sh->preserve_fds = true; }
+BwExecResult bw_shell_source(BwShell *sh, const char *src, size_t len,
+                             const char *name, const char *const *args, size_t argc)
+{
+    BwStrList old = sh->args;
+    if (argc) {
+        bw_strlist_init(&sh->args);
+        for (size_t i = 0; i < argc; ++i) {
+            if (!bw_strlist_push(&sh->args, args[i], strlen(args[i]))) {
+                bw_strlist_destroy(&sh->args); sh->args = old;
+                return bw_result(1);
+            }
+        }
+    }
+    ++sh->source_depth;
+    BwExecResult r = bw_shell_eval(sh, src, len, name);
+    --sh->source_depth;
+    if (argc) { bw_strlist_destroy(&sh->args); sh->args = old; }
+    if (r.flow == BW_FLOW_RETURN) r.flow = BW_FLOW_NORMAL;
+    return r;
+}
+bool bw_shell_can_return(const BwShell *sh) { return sh->source_depth || sh->in_func_depth; }
 void bw_shell_run_exit_trap(BwShell *sh)
 {
     if (!sh->exit_trap_done) {
