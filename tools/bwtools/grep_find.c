@@ -225,7 +225,8 @@ static void grep_file(Tool *t, Grep *g, const char *path, bool prefix)
         bool selected=hits<g->max && ((found!=0)!=g->invert);
         if (selected) {
             ++hits; g->matched=true;
-            if (g->quiet || g->list || g->unlist) break;
+            if (g->list || g->unlist) break;
+            if (g->quiet) continue;
             if (g->count) continue;
             if (g->only) {
                 if (!g->invert) {
@@ -297,7 +298,7 @@ static bool directory(Tool *t, const char *path, Directory *d)
 
 static void grep_walk(Tool *t, Grep *g, const char *path, bool prefix, unsigned depth)
 {
-    if (g->quiet && g->matched) return;
+
     BwStat st;
     if (!strcmp(path,"-")) { grep_file(t,g,path,prefix); return; }
     if (!bw_pal_stat(t->cwd,path,false,&st)) { diagnostic(t,path,"无法读取属性",0); return; }
@@ -316,7 +317,7 @@ static void grep_walk(Tool *t, Grep *g, const char *path, bool prefix, unsigned 
         if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"内存不足",ENOMEM);
         else grep_walk(t,g,child.data,g->prefix>=0,depth+1);
         bw_sb_destroy(&child);
-        if (g->quiet && g->matched) break;
+
     }
     bw_strlist_destroy(&d.names);
 }
@@ -385,9 +386,9 @@ int tool_grep(Tool *t, int argc, char **argv)
     if (!files) { char *p=g.recursive?".":"-"; grep_walk(t,&g,p,g.prefix>0,0); }
     else for (int i=0;i<files;++i) {
         grep_walk(t,&g,argv[i],g.prefix>0 || (g.prefix==0 && files>1),0);
-        if (g.quiet && g.matched) break;
+
     }
-    result=g.quiet && g.matched ? 0 : t->failed ? 2 : g.matched ? 0 : 1;
+    result=t->failed ? 2 : g.matched ? 0 : 1;
     goto done;
 syntax: diagnostic(t,NULL,"选项、参数或正则语法错误",0); goto done;
 oom: diagnostic(t,NULL,"内存不足",ENOMEM);
@@ -412,9 +413,18 @@ static void env_add(const char *k,size_t kn,const char *v,size_t vn,void *ud)
     if (!key || !val) { free(key); free(val); e->failed=true; return; }
     p[e->n++]=(BwEnvKV){key,kn,val,vn};
 }
+static bool env_key_equal(const char *a, const char *b)
+{
+#ifdef _WIN32
+    while (*a && *b && tolower((unsigned char)*a)==tolower((unsigned char)*b)) { ++a; ++b; }
+    return !*a && !*b;
+#else
+    return !strcmp(a,b);
+#endif
+}
 static const char *env_get(Environment *e,const char *key)
 {
-    for (size_t i=0;i<e->n;++i) if (!strcmp(e->items[i].name,key)) return e->items[i].value;
+    for (size_t i=0;i<e->n;++i) if (env_key_equal(e->items[i].name,key)) return e->items[i].value;
     return NULL;
 }
 static void env_destroy(Environment *e)
@@ -470,6 +480,16 @@ static int execute(Tool *t,char **a,size_t n,bool echo_fallback,bool empty_stdin
         } else { diagnostic(t,a[0],"无法解析可执行程序",err); rc=err==ENOENT?127:126; }
         goto done;
     }
+    if (kind==BW_EXE_BATCH) {
+        /* cmd 前缀、外层引号和每个参数的成对引号均计费。 */
+        size_t cost=exe.len+128;
+        for (size_t i=1;i<n && cost<=7000;++i) {
+            size_t len=strlen(a[i]);
+            if (len>7000-cost || 3>7000-cost-len) cost=7001;
+            else cost+=len+3;
+        }
+        if (cost>7000) { rc=-2; goto done; }
+    }
     if (empty_stdin) {
         empty=bw_fd_temp_readonly("",0,&err);
         if (!empty) { diagnostic(t,a[0],"无法创建空输入",err); goto done; }
@@ -494,10 +514,10 @@ static int execute(Tool *t,char **a,size_t n,bool echo_fallback,bool empty_stdin
             BwProc *p=bw_pal_spawn(&o,&err);
             if (p) {
                 if (!bw_pal_wait(p,NULL,&rc,&err)) { rc=126; diagnostic(t,a[0],"等待进程失败",err); }
-                else rc=rc?1:0;
+                else rc=rc==255?124:rc?123:0;
                 bw_pal_proc_destroy(p);
             }
-            else diagnostic(t,a[0],"启动失败",err);
+            else { rc=err==E2BIG?-2:err==ENOENT?127:126; if (rc!=-2) diagnostic(t,a[0],"启动失败",err); }
         } else diagnostic(t,a[0],"内存不足",ENOMEM);
         bw_sb_destroy(&ip); bw_sb_destroy(&ii); bw_sb_destroy(&ia); goto done;
     }
@@ -505,10 +525,10 @@ static int execute(Tool *t,char **a,size_t n,bool echo_fallback,bool empty_stdin
     {
         BwSpawnOpts o={exe.data,(const char *const *)a,n,t->cwd,env.items,env.n,empty?empty:t->in,t->out,t->err,NULL,kind==BW_EXE_BATCH};
         BwProc *p=bw_pal_spawn(&o,&err);
-        if (!p) diagnostic(t,a[0],"启动失败",err);
+        if (!p) { rc=err==E2BIG?-2:err==ENOENT?127:126; if (rc!=-2) diagnostic(t,a[0],"启动失败",err); }
         else {
             if (!bw_pal_wait(p,NULL,&rc,&err)) { rc=126; diagnostic(t,a[0],"等待进程失败",err); }
-            else rc=rc?1:0;
+            else rc=rc==255?124:rc?123:0;
             bw_pal_proc_destroy(p);
         }
     }
@@ -517,13 +537,26 @@ done:
     bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg); env_destroy(&env);
     return rc;
 }
-static bool replace_all(BwStrBuf *b,const char *s,const char *needle,const char *value)
+static int execute_batch(Tool *t, char **a, size_t fixed, size_t count, bool echo_fallback, bool empty_stdin)
+{
+    int rc=execute(t,a,fixed+count,echo_fallback,empty_stdin);
+    if (rc!=-2) return rc;
+    if (count<=1) { diagnostic(t,a[0],"单项命令参数超限",E2BIG); return 126; }
+    size_t half=count/2;
+    rc=execute_batch(t,a,fixed,half,echo_fallback,empty_stdin);
+    if (rc==124 || rc==126 || rc==127) return rc;
+    memmove(a+fixed,a+fixed+half,(count-half)*sizeof(*a));
+    int rest=execute_batch(t,a,fixed,count-half,echo_fallback,empty_stdin);
+    return rest?rest:rc;
+}
+static bool replace_all(BwStrBuf *b,const char *s,const char *needle,const char *value,size_t budget)
 {
     size_t n=strlen(needle);
     while (*s) {
         const char *p=strstr(s,needle);
-        if (!p) return bw_sb_append_cstr(b,s);
-        if (!bw_sb_append(b,s,(size_t)(p-s)) || !bw_sb_append_cstr(b,value)) return false;
+        if (!p) return strlen(s)<=budget-b->len && bw_sb_append_cstr(b,s);
+        if ((size_t)(p-s)>budget-b->len || strlen(value)>budget-b->len-(size_t)(p-s) ||
+            !bw_sb_append(b,s,(size_t)(p-s)) || !bw_sb_append_cstr(b,value)) return false;
         s=p+n;
     }
     return bw_sb_reserve(b,0);
@@ -679,7 +712,7 @@ static bool batch_flush(Tool *t,FindNode *n)
     if (a) {
         memcpy(a,n->cmd,n->nc*sizeof(*a));
         memcpy(a+n->nc,n->pending.items,n->pending.count*sizeof(*a));
-        ok=execute(t,a,cnt,false,false)==0; free(a);
+        ok=execute_batch(t,a,n->nc,n->pending.count,false,false)==0; free(a);
     }
     if (!ok) diagnostic(t,NULL,"批量命令执行失败",0);
     bw_strlist_destroy(&n->pending); n->cost=args_cost(n->cmd,n->nc);
@@ -726,13 +759,17 @@ static bool eval_find(Tool *t,FindNode *n,const char *path,const char *base,cons
             return say(t,path) && emit(t,n->kind==FN_PRINT?"\n":"",1);
         case FN_EXEC: {
             BwStrList a={0}; bool ok=true;
-            for (size_t i=0;i<n->nc && ok;++i) {
+            for (size_t i=0;i<n->nc && ok && args_cost(a.items,a.count)<=ARG_LIMIT;++i) {
                 BwStrBuf b={0};
-                ok=replace_all(&b,n->cmd[i],"{}",path) && bw_strlist_push(&a,b.data,b.len);
+                ok=replace_all(&b,n->cmd[i],"{}",path,ARG_LIMIT-args_cost(a.items,a.count)) && bw_strlist_push(&a,b.data,b.len);
                 bw_sb_destroy(&b);
             }
             if (!ok || args_cost(a.items,a.count)>ARG_LIMIT) { diagnostic(t,path,"命令参数超限或内存不足",0); ok=false; }
-            else ok=execute(t,a.items,a.count,false,false)==0;
+            else {
+                int rc=execute(t,a.items,a.count,false,false);
+                if (rc==-2) diagnostic(t,path,"命令参数超限",E2BIG);
+                ok=rc==0;
+            }
             bw_strlist_destroy(&a); return ok;
         }
         case FN_BATCH: {
@@ -787,8 +824,21 @@ int tool_find(Tool *t,int argc,char **argv)
     free_node(n); return t->failed?1:0;
 }
 
-static bool add_token(BwStrList *tokens,BwStrBuf *b)
+/* 容量增长、每项分配开销及执行工作区统一纳入内存预算。 */
+bool bwtools_xargs_token_budget(size_t count, size_t capacity, size_t bytes, size_t len)
 {
+    const size_t budget=DATA_LIMIT-ARG_LIMIT*(sizeof(char *)+2u);
+    if (count>capacity || capacity>budget/sizeof(char *) ||
+        count>=budget/(sizeof(char *)+16u)) return false;
+    if (count==capacity) capacity=capacity?capacity*2:8;
+    if (capacity>budget/sizeof(char *) || bytes>budget-capacity*sizeof(char *)) return false;
+    size_t remaining=budget-capacity*sizeof(char *)-bytes;
+    return remaining>=17 && len<=remaining-17;
+}
+static bool add_token(BwStrList *tokens,BwStrBuf *b,size_t *bytes)
+{
+    if (!bwtools_xargs_token_budget(tokens->count,tokens->cap,*bytes,b->len)) return false;
+    *bytes+=b->len+17;
     bool ok=bw_strlist_push(tokens,b->data?b->data:"",b->len);
     bw_sb_clear(b); return ok;
 }
@@ -831,7 +881,7 @@ int tool_xargs(Tool *t,int argc,char **argv)
     BwStrList tokens={0}; BwStrBuf token={0};
     unsigned char buf[8192]; char quote=0;
     bool escape=false, active=false;
-    size_t total=0;
+    size_t total=0, token_bytes=0;
     ptrdiff_t count;
     while ((count=read_input(t,t->in,"-",buf,sizeof(buf)))>0) {
         if ((size_t)count>DATA_LIMIT-total) goto input_error;
@@ -839,34 +889,34 @@ int tool_xargs(Tool *t,int argc,char **argv)
         for (ptrdiff_t k=0;k<count;++k) {
             unsigned char c=buf[k];
             if (delimiter>=0) {
-                if (c==delimiter) { if (!add_token(&tokens,&token)) goto input_error; active=false; continue; }
+                if (c==delimiter) { if (!add_token(&tokens,&token,&token_bytes)) goto input_error; active=false; continue; }
             } else {
                 if (escape) escape=false;
                 else if (quote) { if (c==(unsigned char)quote) { quote=0; continue; } }
                 else if (c=='\\') { escape=true; active=true; continue; }
                 else if (c=='\'' || c=='"') { quote=(char)c; active=true; continue; }
-                else if (isspace(c)) { if (active && !add_token(&tokens,&token)) goto input_error; active=false; continue; }
+                else if (isspace(c)) { if (active && !add_token(&tokens,&token,&token_bytes)) goto input_error; active=false; continue; }
             }
             if (!c || token.len>=ARG_LIMIT || !bw_sb_push_char(&token,(char)c)) goto input_error;
             active=true;
         }
     }
     if (count<0 || quote || escape) goto input_error;
-    if (active && !add_token(&tokens,&token)) goto input_error;
+    if (active && !add_token(&tokens,&token,&token_bytes)) goto input_error;
     if (!tokens.count && noempty) goto done_x;
     if (repl) {
         for (size_t k=0;k<tokens.count;++k) {
             BwStrList a={0}; bool ok=true;
-            for (size_t j=0;j<nc && ok;++j) {
+            for (size_t j=0;j<nc && ok && args_cost(a.items,a.count)<=limit;++j) {
                 BwStrBuf b={0};
-                ok=replace_all(&b,cmd[j],repl,tokens.items[k]) && bw_strlist_push(&a,b.data,b.len);
+                ok=replace_all(&b,cmd[j],repl,tokens.items[k],limit-args_cost(a.items,a.count)) && bw_strlist_push(&a,b.data,b.len);
                 bw_sb_destroy(&b);
             }
             int rc=1;
             if (!ok || args_cost(a.items,a.count)>limit) diagnostic(t,NULL,"替换后参数超限或内存不足",0);
-            else rc=execute(t,a.items,a.count,i==argc,true);
+            else { rc=execute(t,a.items,a.count,i==argc,true); if (rc==-2) { diagnostic(t,NULL,"命令参数超限",E2BIG); rc=126; } }
             bw_strlist_destroy(&a);
-            if (rc==126 || rc==127) { result=rc; break; }
+            if (rc==124 || rc==126 || rc==127) { result=rc; break; }
             if (rc) result=123;
         }
     } else {
@@ -884,8 +934,8 @@ int tool_xargs(Tool *t,int argc,char **argv)
             if (!a) { diagnostic(t,NULL,"内存不足",ENOMEM); result=1; break; }
             memcpy(a,cmd,nc*sizeof(*a));
             if (end>k) memcpy(a+nc,tokens.items+k,(end-k)*sizeof(*a));
-            int rc=execute(t,a,n,i==argc,true); free(a);
-            if (rc==126 || rc==127) { result=rc; break; }
+            int rc=execute_batch(t,a,nc,end-k,i==argc,true); free(a);
+            if (rc==124 || rc==126 || rc==127) { result=rc; break; }
             if (rc) result=123;
             k=end;
         } while (k<tokens.count);

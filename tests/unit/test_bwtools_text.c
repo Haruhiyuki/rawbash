@@ -265,6 +265,15 @@ static void test_uniq(void)
     FILE_IS("copy", "a\nb\n");
     assert(RUN(tool_uniq, "", "中文", "中文") == 1 && errors.len);
     FILE_IS("中文", "a\na\nb\n");
+    BwStrBuf original={0}, alias={0};
+    bool copied=true;
+    assert(bw_pal_resolve_path(dir.data,"中文",&original) &&
+           bw_pal_resolve_path(dir.data,"hard-alias",&alias));
+    assert(bw_pal_hardlink_or_copy(original.data,alias.data,&copied,NULL) && !copied);
+    assert(RUN(tool_uniq, "", "中文", "hard-alias") == 1 && errors.len);
+    FILE_IS("中文", "a\na\nb\n");
+    FILE_IS("hard-alias", "a\na\nb\n");
+    remove_file("hard-alias"); bw_sb_destroy(&original); bw_sb_destroy(&alias);
     remove_file("中文"); remove_file("copy");
     FAIL(tool_uniq, 1, "-X");
     FAIL(tool_uniq, 1, "-s-1");

@@ -66,7 +66,7 @@ typedef struct {
     size_t nth, jump;
     BwStrBuf pat,rep;
 } SedCmd;
-typedef struct { SedCmd *cmd; size_t n,cap; bool ere, quiet, stop; } Sed;
+typedef struct { SedCmd *cmd; size_t n,cap; bool ere, quiet, stop; const BwStrBuf *last_re; bool last_nc; } Sed;
 static void sed_free(Sed *s)
 {
     for (size_t i=0;i<s->n;++i) {
@@ -96,6 +96,7 @@ static bool regex_field(Sed *s,const char **p,char delim,BwStrBuf *b)
 }
 static bool compile_re(Sed *s,BwStrBuf *b)
 {
+    if (!b->len) return true;
     if (!s->ere) {
         BwStrBuf translated={0};
         if (!bwtools_bre(b->data,&translated)) { bw_sb_destroy(&translated); return false; }
@@ -145,9 +146,9 @@ static size_t groups(const char *p)
     }
     return n;
 }
-static bool replacement_valid(SedCmd *c)
+static bool replacement_valid(SedCmd *c, const BwStrBuf *pattern)
 {
-    size_t ng=groups(c->pat.data);
+    size_t ng=pattern->len ? groups(pattern->data) : 9;
     for (const char *p=c->rep.data;*p;++p) if (*p=='\\') {
         if (!*++p) return false;
         if (*p>='1' && *p<='9' && (size_t)(*p-'0')>ng) return false;
@@ -186,7 +187,7 @@ static bool compile_block(Sed *s,const char **p,unsigned depth)
             if (!(c->op=='s'?regex_field(s,p,d,&c->pat):field(p,d,false,&c->pat)) ||
                 !field(p,d,c->op=='s' && d=='&',&c->rep)) return false;
             if (c->op=='s') {
-                if (!compile_re(s,&c->pat) || !replacement_valid(c)) return false;
+                if (!compile_re(s,&c->pat) || !replacement_valid(c,&c->pat)) return false;
                 while (**p && **p!=';' && **p!='\n' && **p!='}' && **p!=' ' && **p!='\t') {
                     char f=**p;
                     if (f=='g' && !c->global) { c->global=true; ++*p; }
@@ -211,34 +212,43 @@ static bool compile_block(Sed *s,const char **p,unsigned depth)
         if (**p && **p!=';' && **p!='\n' && **p!='}') return false;
     }
 }
-static bool rx_test(Tool *t,const BwStrBuf *p,const BwStrBuf *line)
+/* 只记录实际执行过的模式，而非解析顺序。 */
+static const BwStrBuf *effective_re(Tool *t, Sed *s, const BwStrBuf *p, bool nc)
 {
-    BwRegexStatus st=bw_regex_ere_match(p->data,p->len,line->data,line->len,false,NULL,0,NULL);
+    if (p->len) { s->last_re=p; s->last_nc=nc; }
+    if (!s->last_re) diagnostic(t,NULL,"没有可复用的前一个正则",0);
+    return s->last_re;
+}
+static bool rx_test(Tool *t,Sed *s,const BwStrBuf *p,const BwStrBuf *line)
+{
+    p=effective_re(t,s,p,false);
+    if (!p) return false;
+    BwRegexStatus st=bw_regex_ere_match(p->data,p->len,line->data,line->len,s->last_nc,NULL,0,NULL);
     if (st>=BW_REGEX_ERR_SYNTAX) diagnostic(t,NULL,"正则匹配超限或语法错误",0);
     return st==BW_REGEX_MATCH;
 }
-static bool addr_test(Tool *t,Address *a,const BwStrBuf *line,size_t n,bool last)
+static bool addr_test(Tool *t,Sed *s,Address *a,const BwStrBuf *line,size_t n,bool last)
 {
     switch (a->kind) {
         case SA_NONE: return true;
         case SA_NUM: return a->num==n;
         case SA_LAST: return last;
-        case SA_RE: return rx_test(t,&a->re,line);
+        case SA_RE: return rx_test(t,s,&a->re,line);
     }
     return false;
 }
-static bool selected(Tool *t,SedCmd *c,const BwStrBuf *line,size_t n,bool last)
+static bool selected(Tool *t,Sed *s,SedCmd *c,const BwStrBuf *line,size_t n,bool last)
 {
     bool yes;
     c->ended=false;
-    if (c->b.kind==SA_NONE) yes=addr_test(t,&c->a,line,n,last);
+    if (c->b.kind==SA_NONE) yes=addr_test(t,s,&c->a,line,n,last);
     else if (c->active) {
         yes=true;
-        if ((c->b.kind==SA_NUM && n>=c->b.num) || addr_test(t,&c->b,line,n,last)) {
+        if ((c->b.kind==SA_NUM && n>=c->b.num) || addr_test(t,s,&c->b,line,n,last)) {
             c->active=false; c->ended=true;
         }
     } else {
-        yes=addr_test(t,&c->a,line,n,last);
+        yes=addr_test(t,s,&c->a,line,n,last);
         if (yes) {
             c->ended=(c->b.kind==SA_NUM && n>=c->b.num) || (c->b.kind==SA_LAST && last);
             c->active=!c->ended;
@@ -264,15 +274,20 @@ static bool append_replacement(BwStrBuf *b,SedCmd *c,const BwStrBuf *line,BwRege
     }
     return true;
 }
-static bool substitute(Tool *t,SedCmd *c,BwStrBuf *line,bool *changed)
+static bool substitute(Tool *t,Sed *s,SedCmd *c,BwStrBuf *line,bool *changed)
 {
+    const BwStrBuf *pattern=effective_re(t,s,&c->pat,c->nc);
+    if (!pattern || !replacement_valid(c,pattern)) {
+        if (!t->failed) diagnostic(t,NULL,"替换引用无效",0);
+        return false;
+    }
     BwStrBuf b={0};
     size_t off=0, copied=0, nth=0, previous_end=SIZE_MAX;
     bool ok=true;
     *changed=false;
     while (off<=line->len) {
         BwRegexGroup g[10];
-        BwRegexStatus st=bwtools_regex_at(c->pat.data,line->data,line->len,off,c->nc,g,10);
+        BwRegexStatus st=bwtools_regex_at(pattern->data,line->data,line->len,off,s->last_nc,g,10);
         if (st==BW_REGEX_NOMATCH) break;
         if (st!=BW_REGEX_MATCH) { diagnostic(t,NULL,"正则匹配超限或语法错误",0); ok=false; break; }
         size_t start=g[0].start,end=g[0].end;
@@ -315,7 +330,9 @@ static bool sed_run(Tool *t,Sed *s,const Text *x,size_t *line_no,bool final)
         bool ok=bw_sb_append(&line,a.data,a.len-(size_t)nl);
         for (size_t j=0;ok && j<s->n && !deleted && !s->stop && !t->failed;++j) {
             SedCmd *c=&s->cmd[j];
-            if (!selected(t,c,&line,*line_no,final && i+1==x->n)) {
+            bool select=selected(t,s,c,&line,*line_no,final && i+1==x->n);
+            if (t->failed) break;
+            if (!select) {
                 if (c->op=='{') j=c->jump-1;
                 continue;
             }
@@ -329,7 +346,7 @@ static bool sed_run(Tool *t,Sed *s,const Text *x,size_t *line_no,bool final)
                 }
                 case 's': {
                     bool change;
-                    ok=substitute(t,c,&line,&change);
+                    ok=substitute(t,s,c,&line,&change);
                     if (ok && change && c->print) ok=sed_output(t,&line,nl);
                     break;
                 }
@@ -357,10 +374,10 @@ static void reset_ranges(Sed *s)
 {
     for (size_t i=0;i<s->n;++i) s->cmd[i].active=s->cmd[i].ended=false;
 }
-static bool temp_for(Tool *t,const char *path,BwStrBuf *temp)
+static BwFd *temp_for(Tool *t,const char *path,BwStrBuf *temp)
 {
     BwStrBuf tmpl={0}; int err=0;
-    bool ok=bw_sb_appendf(&tmpl,"%s.bwtools.XXXXXX",path) && bw_pal_mktemp(t->cwd,tmpl.data,false,temp,&err);
+    BwFd *ok=bw_sb_appendf(&tmpl,"%s.bwtools.XXXXXX",path) ? bw_pal_mktemp_open(t->cwd,tmpl.data,temp,&err) : NULL;
     if (!ok) diagnostic(t,path,"创建同目录临时文件失败",err);
     bw_sb_destroy(&tmpl); return ok;
 }
@@ -371,36 +388,29 @@ static void remove_temp(Tool *t,BwStrBuf *temp)
 }
 static bool sed_inplace(Tool *t,Sed *s,const char *path,const char *suffix)
 {
-    Text x={0}; BwStrBuf temp={0}, backup={0}, btemp={0};
+    Text x={0}; BwStrBuf temp={0}, backup={0};
     BwStat stat;
     bool ok=false; int err=0;
     if (!strcmp(path,"-") || !bw_pal_stat(t->cwd,path,false,&stat) || !stat.is_regular || stat.is_symlink) {
         diagnostic(t,path,"原位编辑仅支持普通非链接文件",0); goto done;
     }
-    if (!text_read(t,path,&x) || !temp_for(t,path,&temp)) goto done;
+    if (!text_read(t,path,&x)) goto done;
     Tool local=*t;
-    local.out=bw_fd_open_raw(t->cwd,temp.data,BW_OPEN_WRITE_TRUNC,&err);
+    local.out=temp_for(t,path,&temp);
     if (!local.out) { diagnostic(t,path,"打开临时文件失败",err); goto done; }
     reset_ranges(s);
     size_t no=0;
     bool wrote=sed_run(&local,s,&x,&no,true);
     bw_fd_release(local.out);
     if (!wrote) { t->failed=true; goto done; }
-    if (*suffix) {
-        if (!bw_sb_appendf(&backup,"%s%s",path,suffix) || !temp_for(t,path,&btemp)) goto done;
-        local.out=bw_fd_open_raw(t->cwd,btemp.data,BW_OPEN_WRITE_TRUNC,&err);
-        if (!local.out) { diagnostic(t,path,"打开备份临时文件失败",err); goto done; }
-        wrote=emit(&local,x.bytes.data,x.bytes.len);
-        bw_fd_release(local.out);
-        if (!wrote) { t->failed=true; goto done; }
-        if (!bw_pal_rename(t->cwd,btemp.data,backup.data,true,&err)) { diagnostic(t,path,"备份失败",err); goto done; }
-        bw_sb_clear(&btemp);
+    if (*suffix && !bw_sb_appendf(&backup,"%s%s",path,suffix)) goto done;
+    if (!bw_pal_replace_file(t->cwd,path,temp.data,*suffix?backup.data:NULL,&err)) {
+        diagnostic(t,path,"原子替换失败",err); goto done;
     }
-    if (!bw_pal_rename(t->cwd,temp.data,path,true,&err)) { diagnostic(t,path,"原子替换失败",err); goto done; }
     bw_sb_clear(&temp); ok=true;
 done:
     if (!ok && !t->failed) diagnostic(t,path,"原位编辑失败",0);
-    remove_temp(t,&temp); remove_temp(t,&btemp); bw_sb_destroy(&backup); text_free(&x);
+    remove_temp(t,&temp); bw_sb_destroy(&backup); text_free(&x);
     return ok;
 }
 int tool_sed(Tool *t,int argc,char **argv)
@@ -637,6 +647,22 @@ static int compare_path(Tool *t,const Diff *d,const char *a,const char *b,unsign
             }
         }
         bw_strlist_destroy(&ad.names); bw_strlist_destroy(&bd.names); return rc;
+    }
+    if (!depth && ((sa.is_dir && sb.is_regular) || (sb.is_dir && sa.is_regular))) {
+        const char *file=sa.is_dir?b:a, *base=file;
+        for (const char *p=file;*p;++p) {
+#ifdef _WIN32
+            if (separator(*p)) base=p+1;
+#else
+            if (*p=='/') base=p+1;
+#endif
+        }
+        BwStrBuf joined={0};
+        int rc=2;
+        if (join_path(&joined,sa.is_dir?a:b,base))
+            rc=sa.is_dir?compare_path(t,d,joined.data,b,1):compare_path(t,d,a,joined.data,1);
+        else diagnostic(t,NULL,"内存不足",ENOMEM);
+        bw_sb_destroy(&joined); return rc;
     }
     if (sa.is_dir || sb.is_dir) {
         diff_message(t,"File ",a," and ",b," are of different types\n"); return 1;

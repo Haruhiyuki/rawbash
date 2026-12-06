@@ -290,10 +290,12 @@ BwCodecStatus bw_win_resolve_path(const char *cwd, const char *path, bool prefix
     size_t wn = 0;
     if (!bw_utf8_to_utf16(norm.data, norm.len, &wide, &wn)) goto done;
     free(wide);
-    size_t added = prefix && wn >= 240 ? (norm.data[0] == '\\' ? 6u : 4u) : 0;
+    bool extended = prefix && (wn >= 240 ||
+        (slash(path[0]) && slash(path[1]) && path[2] == '?' && slash(path[3])));
+    size_t added = extended ? (norm.data[0] == '\\' ? 6u : 4u) : 0;
     if (wn >= 32767u - added) { rc = BW_CODEC_ERR_TOO_LONG; goto done; }
     bw_sb_clear(out);
-    if (prefix && wn >= 240) {
+    if (extended) {
         if (norm.data[0] == '\\') {
             if (!bw_sb_append_cstr(out, "\\\\?\\UNC\\") || !bw_sb_append_cstr(out, norm.data+2)) goto done;
         } else if (!bw_sb_append_cstr(out, "\\\\?\\") || !bw_sb_append_cstr(out, norm.data)) goto done;

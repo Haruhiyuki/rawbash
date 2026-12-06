@@ -54,6 +54,7 @@ static int winerr(DWORD e)
         case ERROR_FILENAME_EXCED_RANGE: return ENAMETOOLONG;
         case ERROR_INVALID_HANDLE: return EBADF;
         case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return EEXIST;
+        case ERROR_NOT_SAME_DEVICE: return EXDEV;
         case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
         case ERROR_INVALID_PARAMETER: case ERROR_INVALID_NAME: return EINVAL;
         case ERROR_DISK_FULL: return ENOSPC;
@@ -341,6 +342,13 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
     err(out_err, 0); return (ptrdiff_t)n;
 }
 bool bw_fd_is_tty(const BwFd *f) { DWORD m; return f && GetConsoleMode(f->h, &m); }
+bool bw_fd_truncate(BwFd *f, int *out_err)
+{
+    if (!f) { err(out_err, EINVAL); return false; }
+    LARGE_INTEGER zero = {0};
+    bool ok = SetFilePointerEx(f->h, zero, NULL, FILE_BEGIN) && SetEndOfFile(f->h);
+    err(out_err, ok ? 0 : winerr(GetLastError())); return ok;
+}
 bool bw_fd_same_file(const BwFd *a, const BwFd *b)
 {
     if (!a || !b) return false;
@@ -577,6 +585,37 @@ bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *
     DWORD e = ok ? ERROR_SUCCESS : GetLastError();
     free(p); err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
 }
+bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, bool force_readonly, int *out_err)
+{
+    if (!expected || !path || !*path) { err(out_err, EINVAL); return false; }
+    wchar_t *p = wide_path(cwd, path, out_err);
+    if (!p) return false;
+    HANDLE h = CreateFileW(p, DELETE|FILE_READ_ATTRIBUTES|(force_readonly ? FILE_WRITE_ATTRIBUTES : 0),
+        FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(p);
+    if (!valid_handle(h)) { err(out_err, winerr(GetLastError())); return false; }
+    BwFd view = {h, 1};
+    int e = 0;
+    FILE_ATTRIBUTE_TAG_INFO info;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
+    else if ((info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
+             !bw_fd_same_file(expected, &view)) e = EAGAIN;
+    else if (force_readonly && (info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+        FILE_BASIC_INFO basic;
+        if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
+        else {
+            basic.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+            if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
+        }
+    }
+    if (!e) {
+        FILE_DISPOSITION_INFO disposition = {TRUE};
+        if (!SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) e = winerr(GetLastError());
+    }
+    CloseHandle(h);
+    err(out_err, e); return e == 0;
+}
 bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
 {
     if (!path || !*path) { err(out_err, EINVAL); return false; }
@@ -586,6 +625,115 @@ bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
     DWORD e = ok ? ERROR_SUCCESS : GetLastError();
     free(p); err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
 }
+/* 持有不共享删除及写入的目录句柄，直至所有子项处理完毕。 */
+static bool remove_locked(const char *, const char *, const char *, bool, unsigned, BwRemovedCallback, void *, int *);
+
+/* 从实际锁定的目录对象枚举，不用 FindFirstFile 按名称重新打开。 */
+static int remove_locked_children(HANDLE locked, const char *cwd, const char *display, bool force,
+                                  unsigned depth, BwRemovedCallback cb, void *ud)
+{
+    HANDLE list = ReOpenFile(locked, FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
+    if (!valid_handle(list)) return winerr(GetLastError());
+    DWORD need = GetFinalPathNameByHandleW(locked, NULL, 0, FILE_NAME_NORMALIZED);
+    wchar_t *wide_parent = need ? malloc((size_t)need*sizeof(*wide_parent)) : NULL;
+    BwStrBuf parent = {0};
+    int e = 0;
+    if (!need) e = winerr(GetLastError());
+    else if (!wide_parent) e = ENOMEM;
+    else {
+        DWORD got = GetFinalPathNameByHandleW(locked, wide_parent, need, FILE_NAME_NORMALIZED);
+        if (!got || got >= need) e = EIO;
+        else if (!utf8(wide_parent, got, &parent)) e = ENOMEM;
+    }
+    free(wide_parent);
+    const DWORD capacity = 65536;
+    unsigned char *buffer = e ? NULL : malloc(capacity);
+    if (!e && !buffer) e = ENOMEM;
+    while (!e) {
+        if (!GetFileInformationByHandleEx(list, FileIdBothDirectoryInfo, buffer, capacity)) {
+            DWORD last = GetLastError();
+            if (last != ERROR_NO_MORE_FILES) e = winerr(last);
+            break;
+        }
+        size_t offset = 0;
+        for (;;) {
+            FILE_ID_BOTH_DIR_INFO *item = (FILE_ID_BOTH_DIR_INFO *)(buffer+offset);
+            size_t count = item->FileNameLength/sizeof(wchar_t);
+            if (item->FileNameLength > capacity-offset-FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) ||
+                item->FileNameLength % sizeof(wchar_t)) { e = EIO; break; }
+            if (!(count == 1 && item->FileName[0] == L'.') &&
+                !(count == 2 && item->FileName[0] == L'.' && item->FileName[1] == L'.')) {
+                BwStrBuf name = {0}, path = {0}, shown = {0};
+                if (!utf8(item->FileName, count, &name) ||
+                    !bw_sb_appendf(&path, "%s\\%s", parent.data, name.data) ||
+                    !bw_sb_appendf(&shown, "%s\\%s", display, name.data)) e = ENOMEM;
+                else if (!remove_locked(cwd, path.data, shown.data, force, depth+1, cb, ud, &e) && !e) e = EIO;
+                bw_sb_destroy(&name); bw_sb_destroy(&path); bw_sb_destroy(&shown);
+            }
+            if (e || !item->NextEntryOffset) break;
+            if (item->NextEntryOffset < FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) ||
+                item->NextEntryOffset > capacity-offset-FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName)) { e = EIO; break; }
+            offset += item->NextEntryOffset;
+        }
+    }
+    free(buffer);
+    bw_sb_destroy(&parent);
+    CloseHandle(list);
+    return e;
+}
+static bool remove_locked(const char *cwd, const char *path, const char *display, bool force, unsigned depth,
+                          BwRemovedCallback cb, void *ud, int *out_err)
+{
+    if (depth >= 64 || !path || !*path) { err(out_err, EINVAL); return false; }
+    wchar_t *p = wide_path(cwd, path, out_err);
+    if (!p) return false;
+    HANDLE h = CreateFileW(p, DELETE|FILE_READ_ATTRIBUTES|(force ? FILE_WRITE_ATTRIBUTES : 0),
+        FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(p);
+    if (!valid_handle(h)) {
+        int e = winerr(GetLastError());
+        err(out_err, force && e == ENOENT ? 0 : e); return force && e == ENOENT;
+    }
+    FILE_ATTRIBUTE_TAG_INFO info;
+    int e = 0;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
+    else if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        e = remove_locked_children(h, cwd, display, force, depth, cb, ud);
+    } else if (force && (info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+        FILE_BASIC_INFO basic;
+        if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
+        else {
+            basic.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+            if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
+        }
+    }
+    if (!e) {
+        FILE_DISPOSITION_INFO disposition = {TRUE};
+        if (!SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) e = winerr(GetLastError());
+    }
+    CloseHandle(h);
+    if (!e && cb) cb(display, ud);
+    err(out_err, e); return e == 0;
+}
+bool bw_pal_remove_tree(const char *cwd, const char *path, bool force, BwRemovedCallback cb, void *ud, int *out_err)
+{
+    return remove_locked(cwd, path, path, force, 0, cb, ud, out_err);
+}
+bool bw_pal_replace_file(const char *cwd, const char *target, const char *replacement, const char *backup, int *out_err)
+{
+    wchar_t *t = wide_path(cwd, target, out_err);
+    if (!t) return false;
+    wchar_t *r = wide_path(cwd, replacement, out_err);
+    wchar_t *b = backup ? wide_path(cwd, backup, out_err) : NULL;
+    bool ok = r && (!backup || b);
+    if (ok) {
+        ok = ReplaceFileW(t, r, b, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL) != FALSE;
+        err(out_err, ok ? 0 : winerr(GetLastError()));
+    }
+    free(t); free(r); free(b); return ok;
+}
 bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool replace, int *out_err)
 {
     if (!src || !*src || !dst || !*dst) { err(out_err, EINVAL); return false; }
@@ -593,7 +741,7 @@ bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool repla
     if (!ws) return false;
     wchar_t *wd = wide_path(cwd, dst, out_err);
     if (!wd) { free(ws); return false; }
-    DWORD flags = MOVEFILE_COPY_ALLOWED | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    DWORD flags = replace ? MOVEFILE_REPLACE_EXISTING : 0;
     BOOL ok = MoveFileExW(ws, wd, flags);
     DWORD e = ok ? ERROR_SUCCESS : GetLastError();
     free(ws); free(wd);
@@ -624,7 +772,7 @@ bool bw_pal_temp_dir(BwStrBuf *out)
     while (n > 3 && (buf[n - 1] == L'\\' || buf[n - 1] == L'/')) --n;
     return utf8(buf, n, out);
 }
-bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err)
+static bool mktemp_impl(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, BwFd **opened, int *out_err)
 {
     if (!tmpl || !out_path) { err(out_err, EINVAL); return false; }
     size_t tlen = strlen(tmpl), xcount = 0;
@@ -647,28 +795,44 @@ bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out
         }
         wchar_t *w = wide_path(cwd, cand.data, out_err);
         if (!w) { bw_sb_destroy(&cand); return false; }
-        bool ok = false; DWORD e = ERROR_SUCCESS;
+        bool ok = false; DWORD e = ERROR_SUCCESS; HANDLE h = INVALID_HANDLE_VALUE;
         if (is_dir) {
             ok = CreateDirectoryW(w, NULL) != FALSE;
             if (!ok) e = GetLastError();
         } else {
-            HANDLE h = CreateFileW(w, GENERIC_READ|GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (valid_handle(h)) { CloseHandle(h); ok = true; }
+            h = CreateFileW(w, GENERIC_READ|GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (valid_handle(h)) ok = true;
             else e = GetLastError();
         }
-        free(w);
         if (ok) {
             bw_sb_clear(out_path);
             bool copied = bw_sb_append(out_path, cand.data, cand.len);
+            if (valid_handle(h)) {
+                if (opened && copied) { *opened = wrap(h); copied = *opened != NULL; }
+                else CloseHandle(h);
+            }
+            if (!copied) { if (is_dir) RemoveDirectoryW(w); else DeleteFileW(w); bw_sb_clear(out_path); }
+            free(w);
             bw_sb_destroy(&cand);
             err(out_err, copied ? 0 : ENOMEM);
             return copied;
         }
+        free(w);
         if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) {
             bw_sb_destroy(&cand); err(out_err, winerr(e)); return false;
         }
     }
     bw_sb_destroy(&cand); err(out_err, EEXIST); return false;
+}
+bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err)
+{
+    return mktemp_impl(cwd, tmpl, is_dir, out_path, NULL, out_err);
+}
+BwFd *bw_pal_mktemp_open(const char *cwd, const char *tmpl, BwStrBuf *out_path, int *out_err)
+{
+    BwFd *fd = NULL;
+    (void)mktemp_impl(cwd, tmpl, false, out_path, &fd, out_err);
+    return fd;
 }
 bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBuf *out_path, int *out_err)
 {

@@ -82,8 +82,9 @@ static void path_tests(void)
     path_eq(&s, "C:\\a", "//srv/share/../../x", "\\\\srv\\share\\x");
     path_eq(&s, "\\\\srv\\share\\a", "\\foo", "\\\\srv\\share\\foo");
     path_eq(&s, "C:\\a", "C:foo", "C:\\a\\foo");
-    path_eq(&s, "C:\\a", "\\\\?\\C:\\x", "C:\\x");
-    path_eq(&s, "C:\\a", "//?/unc/srv/share/x/../y", "\\\\srv\\share\\y");
+    path_eq(&s, "C:\\a", "\\\\?\\C:\\x", "\\\\?\\C:\\x");
+    path_eq(&s, "C:\\a", "\\\\?\\C:\\x.", "\\\\?\\C:\\x.");
+    path_eq(&s, "C:\\a", "//?/unc/srv/share/x/../y", "\\\\?\\UNC\\srv\\share\\y");
     assert(bw_win_resolve_path("C:\\a", "D:relative", true, &s) == BW_CODEC_ERR_INVALID);
     assert(bw_win_resolve_path("C:\\a", "\\\\?\\", true, &s) == BW_CODEC_ERR_INVALID);
     assert(bw_win_resolve_path("C:\\a", "\\\\?\\UNC\\", true, &s) == BW_CODEC_ERR_INVALID);

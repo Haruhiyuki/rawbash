@@ -46,6 +46,7 @@ int tool_env(Tool *t, int argc, char **argv);
 int tool_grep(Tool *t, int argc, char **argv);
 int tool_find(Tool *t, int argc, char **argv);
 int tool_xargs(Tool *t, int argc, char **argv);
+bool bwtools_xargs_token_budget(size_t count, size_t capacity, size_t bytes, size_t len);
 int tool_sed(Tool *t, int argc, char **argv);
 int tool_diff(Tool *t, int argc, char **argv);
 #endif

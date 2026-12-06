@@ -4,7 +4,7 @@
 
 typedef struct {
     bool force, recursive, empty_dir, verbose, no_clobber;
-    bool parents, no_create, missing, quiet, zero, temp_dir, exclusive;
+    bool parents, no_create, missing, quiet, zero, temp_dir, exclusive, moving;
     const char *target;
 } FsOptions;
 
@@ -179,17 +179,9 @@ typedef struct {
     bool ok;
 } Walk;
 
-static bool remove_child(const char *name, bool is_dir, void *userdata)
+static void removed_path(const char *path, void *ud)
 {
-    (void)is_dir; /* 不信任枚举给出的目录类型，逐项重新检查且不跟随链接。 */
-    Walk *w = userdata;
-    BwStrBuf p = {0};
-    bool ok = child_path(&p, w->src, name);
-    if (!ok) diagnostic(w->t, w->src, "内存不足", ENOMEM);
-    else ok = remove_one(w->t, p.data, w->options, w->depth + 1);
-    bw_sb_destroy(&p);
-    if (!ok) w->ok = false;
-    return true;
+    show_path(ud, path, false);
 }
 
 static bool remove_one(Tool *t, const char *path, const FsOptions *o, unsigned depth)
@@ -197,6 +189,11 @@ static bool remove_one(Tool *t, const char *path, const FsOptions *o, unsigned d
     BwStat st;
     int e = 0;
     bool ok;
+    if (o->recursive) {
+        ok = bw_pal_remove_tree(t->cwd, path, o->force, o->verbose ? removed_path : NULL, t, &e);
+        if (!ok) diagnostic(t, path, "递归删除失败", e);
+        return ok;
+    }
     if (depth >= FS_MAX_DEPTH) {
         diagnostic(t, path, "超出递归深度限制", EINVAL);
         return false;
@@ -210,14 +207,6 @@ static bool remove_one(Tool *t, const char *path, const FsOptions *o, unsigned d
         if (!o->recursive && !o->empty_dir) {
             diagnostic(t, path, "是目录，需要 -r 或 -d", EISDIR);
             return false;
-        }
-        if (o->recursive) {
-            Walk w = {t, o, path, NULL, depth, true};
-            if (!bw_pal_readdir(t->cwd, path, remove_child, &w)) {
-                diagnostic(t, path, "读取目录失败", 0);
-                return false;
-            }
-            if (!w.ok) return false;
         }
         ok = bw_pal_rmdir(t->cwd, path, &e);
     }
@@ -321,6 +310,41 @@ static bool copy_child(const char *name, bool is_dir, void *userdata)
     return true;
 }
 
+typedef struct MoveEntry {
+    struct MoveEntry *next;
+    char name[];
+} MoveEntry;
+typedef struct { MoveEntry *first, *last; bool ok; } MoveEntries;
+static bool collect_move_entry(const char *name, bool dir, void *ud)
+{
+    (void)dir;
+    MoveEntries *entries = ud;
+    size_t n = strlen(name);
+    MoveEntry *entry = malloc(sizeof(*entry)+n+1);
+    if (!entry) { entries->ok = false; return false; }
+    entry->next = NULL;
+    memcpy(entry->name, name, n+1);
+    if (entries->last) entries->last->next = entry;
+    else entries->first = entry;
+    entries->last = entry;
+    return true;
+}
+static bool move_children(Tool *t, Walk *w)
+{
+    MoveEntries entries = {NULL, NULL, true};
+    bool ok = bw_pal_readdir(t->cwd, w->src, collect_move_entry, &entries) && entries.ok;
+    if (ok) {
+        for (MoveEntry *entry = entries.first; entry; entry = entry->next)
+            (void)copy_child(entry->name, false, w);
+    }
+    while (entries.first) {
+        MoveEntry *entry = entries.first;
+        entries.first = entry->next;
+        free(entry);
+    }
+    return ok;
+}
+
 static bool copy_file(Tool *t, const char *src, const char *dst, bool exists, const FsOptions *o)
 {
     int e = 0;
@@ -328,27 +352,28 @@ static bool copy_file(Tool *t, const char *src, const char *dst, bool exists, co
     BwFd *out = NULL;
     bool ok = false;
     if (!in) { diagnostic(t, src, "打开源失败", e); goto done; }
-    if (exists) {
-        BwFd *check = bw_fd_open_raw(t->cwd, dst, BW_OPEN_READ, &e);
-        if (!check) {
-            if (o->no_clobber) { ok = true; goto done; }
-            diagnostic(t, dst, "无法安全检查目标文件", e);
-            goto done;
-        }
-        bool same = bw_fd_same_file(in, check);
+    if (exists && o->no_clobber) {
+        BwFd *check = bw_fd_open_raw(t->cwd, dst, BW_OPEN_READ, NULL);
+        bool same = check && bw_fd_same_file(in, check);
         bw_fd_release(check);
-        if (same) { diagnostic(t, dst, "源与目标是同一文件", EINVAL); goto done; }
-        if (o->no_clobber) { ok = true; goto done; }
+        if (same) diagnostic(t, dst, "源与目标是同一文件", EINVAL);
+        else ok = true;
+        goto done;
     }
-    out = bw_fd_open_raw(t->cwd, dst, exists ? BW_OPEN_WRITE_TRUNC : BW_OPEN_WRITE_EXCL, &e);
-    if (!out && !exists && o->no_clobber && e == EEXIST) { ok = true; goto done; }
-    if (!out && exists && o->force) {
-        BwStat st;
-        if (bw_pal_stat(t->cwd, dst, false, &st) && st.is_regular && !st.is_symlink &&
-            bw_pal_unlink(t->cwd, dst, true, &e))
-            out = bw_fd_open_raw(t->cwd, dst, BW_OPEN_WRITE_EXCL, &e);
+    out = bw_fd_open_raw(t->cwd, dst, (o->no_clobber || o->exclusive) && !exists ? BW_OPEN_WRITE_EXCL : BW_OPEN_RDWR, &e);
+    if (!out && o->no_clobber && e == EEXIST) { ok = true; goto done; }
+    if (!out && exists && o->force && !o->no_clobber) {
+        /* 强制重建前也须确认旧目标不是源文件；无法读取身份时保守失败。 */
+        BwFd *check = bw_fd_open_raw(t->cwd, dst, BW_OPEN_READ, NULL);
+        bool distinct = check && !bw_fd_same_file(in, check);
+        bool removed = distinct && bw_pal_unlink_same_file(t->cwd, dst, check, true, &e);
+        bw_fd_release(check);
+        if (!distinct) { diagnostic(t, dst, "无法确认目标与源不同", EINVAL); goto done; }
+        if (removed) out = bw_fd_open_raw(t->cwd, dst, BW_OPEN_WRITE_EXCL, &e);
     }
     if (!out) { diagnostic(t, dst, "打开目标失败", e); goto done; }
+    if (bw_fd_same_file(in, out)) { diagnostic(t, dst, "源与目标是同一文件", EINVAL); goto done; }
+    if (!bw_fd_truncate(out, &e)) { diagnostic(t, dst, "截断目标失败", e); goto done; }
     unsigned char buf[16384];
     for (;;) {
         ptrdiff_t n = bw_fd_read(in, buf, sizeof(buf), &e);
@@ -359,6 +384,12 @@ static bool copy_file(Tool *t, const char *src, const char *dst, bool exists, co
             ptrdiff_t written = bw_fd_write(out, buf + pos, (size_t)n - pos, &e);
             if (written <= 0) { diagnostic(t, dst, "写入失败", e); goto done; }
             pos += (size_t)written;
+        }
+    }
+    if (o->moving) {
+        bw_fd_release(out); out = NULL;
+        if (!bw_pal_unlink_same_file(t->cwd, src, in, false, &e)) {
+            diagnostic(t, src, "源身份变化或删除失败，保留剩余源项", e); goto done;
         }
     }
     ok = true;
@@ -408,9 +439,13 @@ static bool copy_one(Tool *t, const char *src, const char *dst, const FsOptions 
         if (o->verbose) show_pair(t, src, dst);
     }
     Walk w = {t, o, src, dst, depth, true};
-    if (!bw_pal_readdir(t->cwd, src, copy_child, &w)) {
+    if (!(o->moving ? move_children(t, &w) : bw_pal_readdir(t->cwd, src, copy_child, &w))) {
         diagnostic(t, src, "读取目录失败", 0);
         return false;
+    }
+    if (w.ok && o->moving) {
+        int e = 0;
+        if (!bw_pal_rmdir(t->cwd, src, &e)) { diagnostic(t, src, "源目录非空或删除失败，保留剩余项", e); return false; }
     }
     return w.ok;
 }
@@ -472,20 +507,18 @@ static bool move_one(Tool *t, const char *src, const char *dst, const FsOptions 
     int e = 0;
     if (!bw_pal_rename(t->cwd, src, dst, !o->no_clobber, &e)) {
         if (o->no_clobber && e == EEXIST) return true;
-#ifndef _WIN32
         if (e == EXDEV) {
-            /* 跨卷复制全部成功后才删除源；不支持链接复制时保留原项。 */
+            /* 逐项复制成功才移除源，目录仅执行非递归删除。 */
             FsOptions copy = *o;
             copy.recursive = true;
+            copy.moving = true;
             copy.verbose = false;
             /* 不允许将跳过的文件或已存在的目录视为成功复制，随后误删源。 */
             copy.exclusive = o->no_clobber || s.is_dir;
             copy.no_clobber = false;
             copy.force = !o->no_clobber;
             if (!copy_one(t, src, dst, &copy, 0)) return false;
-            if (!remove_one(t, src, &copy, 0)) return false;
         } else
-#endif
         {
             diagnostic(t, src, "移动失败", e);
             return false;

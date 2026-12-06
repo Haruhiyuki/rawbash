@@ -15,6 +15,7 @@ bool bw_fd_pipe(BwFd **out_read, BwFd **out_write, int *out_err);
 ptrdiff_t bw_fd_read(BwFd *fd, void *buf, size_t len, int *out_err);
 ptrdiff_t bw_fd_write(BwFd *fd, const void *buf, size_t len, int *out_err);
 bool bw_fd_is_tty(const BwFd *fd);
+bool bw_fd_truncate(BwFd *fd, int *out_err);
 bool bw_fd_same_file(const BwFd *a, const BwFd *b);
 
 typedef struct BwCancelToken BwCancelToken;
@@ -64,10 +65,16 @@ typedef struct {
 bool bw_pal_stat(const char *cwd, const char *path, bool follow_symlink, BwStat *out);
 bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err);
 bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *out_err);
+/* 仅删除与已打开普通文件身份相符的目录项。 */
+bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, bool force_readonly, int *out_err);
 bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err);
 bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool replace, int *out_err);
 bool bw_pal_touch_time(const char *cwd, const char *path, int *out_err);
 bool bw_pal_temp_dir(BwStrBuf *out);
+typedef void (*BwRemovedCallback)(const char *path, void *ud);
+bool bw_pal_remove_tree(const char *cwd, const char *path, bool force, BwRemovedCallback cb, void *ud, int *out_err);
+BwFd *bw_pal_mktemp_open(const char *cwd, const char *tmpl, BwStrBuf *out_path, int *out_err);
+bool bw_pal_replace_file(const char *cwd, const char *target, const char *replacement, const char *backup, int *out_err);
 bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err);
 bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBuf *out_path, int *out_err);
 bool bw_pal_sleep_ms(uint64_t ms, BwCancelToken *cancel);

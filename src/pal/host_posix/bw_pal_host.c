@@ -1,3 +1,4 @@
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "pal/bw_pal.h"
 #include <dirent.h>
@@ -281,6 +282,12 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
     pthread_sigmask(SIG_SETMASK, &old, NULL); err(out_err, e); return result;
 }
 bool bw_fd_is_tty(const BwFd *f) { return f && isatty(f->fd); }
+bool bw_fd_truncate(BwFd *f, int *out_err)
+{
+    if (!f) { err(out_err, EINVAL); return false; }
+    bool ok = ftruncate(f->fd, 0) == 0 && lseek(f->fd, 0, SEEK_SET) == 0;
+    err(out_err, ok ? 0 : errno); return ok;
+}
 bool bw_fd_same_file(const BwFd *a, const BwFd *b)
 {
     if (!a || !b) return false;
@@ -428,6 +435,27 @@ bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *
     int e = rc == 0 ? 0 : errno;
     bw_sb_destroy(&p); err(out_err, e); return rc == 0;
 }
+bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, bool force_readonly, int *out_err)
+{
+    (void)force_readonly;
+    BwStrBuf full = {0};
+    struct stat old, current;
+    int e = EINVAL;
+    if (!expected || !path || !*path || !bw_pal_resolve_path(cwd, path, &full) || full.len <= 1) goto done;
+    if (fstat(expected->fd, &old) != 0) { e = errno; goto done; }
+    if (!S_ISREG(old.st_mode)) goto done;
+    char *name = strrchr(full.data, '/');
+    *name++ = 0;
+    int parent = open(*full.data ? full.data : "/", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if (parent < 0) { e = errno; goto done; }
+    if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) != 0) e = errno;
+    else if (!S_ISREG(current.st_mode) || old.st_dev != current.st_dev || old.st_ino != current.st_ino) e = EAGAIN;
+    else e = unlinkat(parent, name, 0) == 0 ? 0 : errno;
+    close(parent);
+done:
+    bw_sb_destroy(&full);
+    err(out_err, e); return e == 0;
+}
 bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
 {
     if (!path || !*path) { err(out_err, EINVAL); return false; }
@@ -436,6 +464,65 @@ bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
     int rc = rmdir(p.data);
     int e = rc == 0 ? 0 : errno;
     bw_sb_destroy(&p); err(out_err, e); return rc == 0;
+}
+/* 目录遍历始终相对于已打开的父目录，不跟随链接。 */
+static bool remove_at(int parent, const char *name, const char *display, unsigned depth,
+                      bool force, BwRemovedCallback cb, void *ud, int *out_err)
+{
+    struct stat st, opened, current;
+    int e = 0;
+    if (depth >= 64) { err(out_err, EINVAL); return false; }
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW) != 0) goto error;
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlinkat(parent, name, 0) != 0) goto error;
+    } else {
+        int fd = openat(parent, name, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if (fd < 0) goto error;
+        if (fstat(fd, &opened) != 0 || opened.st_dev != st.st_dev || opened.st_ino != st.st_ino) {
+            close(fd); err(out_err, EAGAIN); return false;
+        }
+        DIR *dir = fdopendir(fd);
+        if (!dir) { e = errno; close(fd); err(out_err, e); return false; }
+        for (;;) {
+            errno = 0;
+            struct dirent *de = readdir(dir);
+            if (!de) { e = errno; break; }
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            BwStrBuf child = {0};
+            if (!bw_sb_appendf(&child, "%s/%s", display, de->d_name)) e = ENOMEM;
+            else if (!remove_at(fd, de->d_name, child.data, depth+1, force, cb, ud, &e)) {
+                if (!e) e = EIO;
+            }
+            bw_sb_destroy(&child);
+            if (e) break;
+        }
+        if (!e && (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+                   current.st_dev != opened.st_dev || current.st_ino != opened.st_ino)) e = EAGAIN;
+        if (!e && unlinkat(parent, name, AT_REMOVEDIR) != 0) e = errno;
+        closedir(dir);
+        if (e) goto finish;
+    }
+    if (cb) cb(display, ud);
+    err(out_err, 0); return true;
+error:
+    e = errno;
+finish:
+    if (force && e == ENOENT) { err(out_err, 0); return true; }
+    err(out_err, e); return false;
+}
+bool bw_pal_remove_tree(const char *cwd, const char *path, bool force, BwRemovedCallback cb, void *ud, int *out_err)
+{
+    BwStrBuf p = {0};
+    if (!path || !*path || !bw_pal_resolve_path(cwd, path, &p) || p.len <= 1) {
+        bw_sb_destroy(&p); err(out_err, EINVAL); return false;
+    }
+    char *name = strrchr(p.data, '/');
+    *name++ = 0;
+    int fd = open(*p.data ? p.data : "/", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    bool ok;
+    if (fd < 0) { int e = errno; ok = force && e == ENOENT; err(out_err, ok ? 0 : e); }
+    else { ok = remove_at(fd, name, path, 0, force, cb, ud, out_err); close(fd); }
+    bw_sb_destroy(&p); return ok;
 }
 bool bw_pal_rename(const char *cwd, const char *src, const char *dst, bool replace, int *out_err)
 {
@@ -472,7 +559,7 @@ bool bw_pal_temp_dir(BwStrBuf *out)
     while (n > 1 && t[n - 1] == '/') --n;
     return bw_sb_append(out, t, n);
 }
-bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err)
+static bool mktemp_impl(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, BwFd **opened, int *out_err)
 {
     if (!tmpl || !out_path) { err(out_err, EINVAL); return false; }
     size_t tlen = strlen(tmpl), xcount = 0;
@@ -497,24 +584,83 @@ bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out
         if (!bw_pal_resolve_path(cwd, cand.data, &full)) {
             bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, EINVAL); return false;
         }
-        bool ok = false; int e = 0;
+        bool ok = false; int e = 0; int fd = -1;
         if (is_dir) {
             ok = mkdir(full.data, 0700) == 0;
             if (!ok) e = errno;
         } else {
-            int fd = open(full.data, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
-            if (fd >= 0) { close(fd); ok = true; }
+            fd = open(full.data, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+            if (fd >= 0) ok = true;
             else e = errno;
         }
         if (ok) {
             bw_sb_clear(out_path);
             bool copied = bw_sb_append(out_path, cand.data, cand.len);
+            if (fd >= 0) {
+                if (opened && copied) { *opened = wrap(fd); copied = *opened != NULL; }
+                else close(fd);
+            }
+            if (!copied) { if (is_dir) rmdir(full.data); else unlink(full.data); bw_sb_clear(out_path); }
             bw_sb_destroy(&cand); bw_sb_destroy(&full);
             err(out_err, copied ? 0 : ENOMEM); return copied;
         }
         if (e != EEXIST) { bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, e); return false; }
     }
     bw_sb_destroy(&cand); bw_sb_destroy(&full); err(out_err, EEXIST); return false;
+}
+bool bw_pal_mktemp(const char *cwd, const char *tmpl, bool is_dir, BwStrBuf *out_path, int *out_err)
+{
+    return mktemp_impl(cwd, tmpl, is_dir, out_path, NULL, out_err);
+}
+BwFd *bw_pal_mktemp_open(const char *cwd, const char *tmpl, BwStrBuf *out_path, int *out_err)
+{
+    BwFd *fd = NULL;
+    (void)mktemp_impl(cwd, tmpl, false, out_path, &fd, out_err);
+    return fd;
+}
+bool bw_pal_replace_file(const char *cwd, const char *target, const char *replacement, const char *backup, int *out_err)
+{
+    BwStrBuf t = {0}, r = {0}, b = {0}, saved = {0};
+    struct stat st;
+    int e = EINVAL;
+    bool ok = false, saved_old = false, linked = false;
+    if (!bw_pal_resolve_path(cwd, target, &t) || !bw_pal_resolve_path(cwd, replacement, &r) ||
+        (backup && !bw_pal_resolve_path(cwd, backup, &b))) goto done;
+    if (lstat(t.data, &st) != 0) { e = errno; goto done; }
+    if (!S_ISREG(st.st_mode)) goto done;
+    int fd = open(r.data, O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if (fd < 0) { e = errno; goto done; }
+    struct stat replacement_stat;
+    if (fstat(fd, &replacement_stat) != 0) e = errno;
+    else if (!S_ISREG(replacement_stat.st_mode)) e = EINVAL;
+    else if (fchmod(fd, st.st_mode & 07777) != 0) e = errno;
+    else e = 0;
+    close(fd);
+    if (e) goto done;
+    if (backup) {
+        struct stat old;
+        if (lstat(b.data, &old) == 0) {
+            if (S_ISDIR(old.st_mode)) { e = EISDIR; goto done; }
+            if (!bw_sb_appendf(&saved, "%s.bwtools.XXXXXX", b.data)) { e = ENOMEM; goto done; }
+            int fd = mkstemp(saved.data);
+            if (fd < 0) { e = errno; goto done; }
+            close(fd);
+            if (rename(b.data, saved.data) != 0) { e = errno; unlink(saved.data); goto done; }
+            saved_old = true;
+        } else if (errno != ENOENT) { e = errno; goto done; }
+        if (link(t.data, b.data) != 0) { e = errno; goto done; }
+        linked = true;
+    }
+    if (rename(r.data, t.data) != 0) { e = errno; goto done; }
+    ok = true; e = 0;
+done:
+    if (!ok && linked) (void)unlink(b.data);
+    if (saved_old) {
+        if (ok) (void)unlink(saved.data);
+        else if (rename(saved.data, b.data) != 0) e = errno;
+    }
+    bw_sb_destroy(&t); bw_sb_destroy(&r); bw_sb_destroy(&b); bw_sb_destroy(&saved);
+    err(out_err, e); return ok;
 }
 bool bw_pal_realpath(const char *cwd, const char *path, bool must_exist, BwStrBuf *out_path, int *out_err)
 {

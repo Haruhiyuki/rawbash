@@ -739,16 +739,11 @@ int tool_uniq(Tool *t, int argc, char **argv)
     if (!fd) return 1;
     if (strcmp(output, "-")) {
         int e = 0;
-        /* 先检查已存在的同一文件，避免打开输出时截断输入。 */
-        BwFd *probe = bw_fd_open_raw(t->cwd, output, BW_OPEN_READ, NULL);
-        bool same = probe && bw_fd_same_file(fd, probe);
-        if (probe) bw_fd_release(probe);
-        if (same) {
-            diagnostic(t, output, "输入文件与输出文件相同", 0);
-            bw_fd_release(fd); return 1;
+        dst = bw_fd_open_raw(t->cwd, output, BW_OPEN_RDWR, &e);
+        if (!dst || bw_fd_same_file(fd, dst) || !bw_fd_truncate(dst, &e)) {
+            diagnostic(t, output, "输出文件打开、身份检查或截断失败", e);
+            bw_fd_release(dst); bw_fd_release(fd); return 1;
         }
-        dst = bw_fd_open_raw(t->cwd, output, BW_OPEN_WRITE_TRUNC, &e);
-        if (!dst) { diagnostic(t, output, "打开失败", e); bw_fd_release(fd); return 1; }
     }
     BwStrBuf previous = {0}, line = {0};
     Reader r = {.t=t, .fd=fd, .path=path, .sep='\n'};

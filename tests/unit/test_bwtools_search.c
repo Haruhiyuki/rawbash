@@ -1,6 +1,7 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
 #undef NDEBUG
 #include <assert.h>
@@ -165,6 +166,12 @@ static void find_tests(const char *cwd,char *self)
 static void xargs_tests(const char *cwd,char *self)
 {
     CHECK(tool_xargs,0,"a\0b c\0d\0","[a][b c]\n[d]\n","-0","-n2",self,"--probe");
+    CHECK(tool_xargs,0,"\0a\0\0","[][a]\n[]\n","-0","-n2",self,"--probe");
+    assert(bwtools_xargs_token_budget(0,0,0,0));
+    assert(bwtools_xargs_token_budget(8,8,8*17,0));
+    /* 只用整数检查容量和字节边界，无需分配大块内存。 */
+    assert(!bwtools_xargs_token_budget(0,0,32u*1024u*1024u,0));
+    assert(!bwtools_xargs_token_budget(0,(32u*1024u*1024u)/sizeof(char *),0,0));
     CHECK(tool_xargs,0,"a 'b c' \"d e\" f\\ g","[a][b c][d e][f g]\n",self,"--probe");
     CHECK(tool_xargs,0,"a,b c,","[a][b c]\n","-d",",",self,"--probe");
     CHECK(tool_xargs,0,"a b\nc\n","[x=a b]\n[x=c]\n","-I","{}",self,"--probe","x={}");
@@ -174,6 +181,7 @@ static void xargs_tests(const char *cwd,char *self)
     CHECK(tool_xargs,127,"x","","bwtools-command-does-not-exist");
     CHECK(tool_xargs,123,"x","",self,"--fail");
     CHECK(tool_xargs,123,"x","",self,"--fail127");
+    CHECK(tool_xargs,124,"x y","[x]\n","-n1",self,"--stop255");
 #ifndef _WIN32
     CHECK(tool_xargs,126,"x","","./tree/a.txt");
 #endif
@@ -201,9 +209,32 @@ static void sed_tests(const char *cwd)
     CHECK(tool_sed,1,"a\n","","-e","p","-e","z");
     CHECK(tool_sed,1,"a\n","","-Z","p");
     CHECK(tool_sed,1,"a\n","","s/a/\\1/");
+    CHECK(tool_sed,0,"a\nb\n","X\nb\n","/a/s//X/");
+    CHECK(tool_sed,0,"a\nb\n","a\na\n","-n","/a/p;//p");
+    CHECK(tool_sed,1,"a\n","","s//X/");
+    CHECK(tool_sed,1,"a\n","","-n","//p");
+    CHECK(tool_sed,1,"a\n","","-n","//!p");
+    CHECK(tool_sed,1,"a\n","","2s/a/b/;s//X/");
     file_write(cwd,"edit.txt","hello\n",6);
+#ifndef _WIN32
+    BwStrBuf mode_path={0};
+    assert(join_path(&mode_path,cwd,"edit.txt") && chmod(mode_path.data,0640)==0);
+#endif
     CHECK(tool_sed,0,"","","-i.bak","s/hello/world/","edit.txt");
     assert_file(cwd,"edit.txt","world\n"); assert_file(cwd,"edit.txt.bak","hello\n");
+#ifndef _WIN32
+    struct stat mode;
+    assert(stat(mode_path.data,&mode)==0 && (mode.st_mode&0777)==0640);
+    bw_sb_destroy(&mode_path);
+#endif
+    CHECK(tool_sed,1,"","","-i.bak","s//bad/","edit.txt");
+    assert_file(cwd,"edit.txt","world\n"); assert_file(cwd,"edit.txt.bak","hello\n");
+    CHECK(tool_sed,0,"","","-i.bak","s/world/world/","edit.txt");
+    assert_file(cwd,"edit.txt.bak","world\n");
+    assert(bw_pal_mkdir(cwd,"edit.txt.block",NULL));
+    CHECK(tool_sed,1,"","","-i.block","s/world/blocked/","edit.txt");
+    assert_file(cwd,"edit.txt","world\n");
+    assert(bw_pal_rmdir(cwd,"edit.txt.block",NULL));
     CHECK(tool_sed,1,"","","-i","s/world/bad/;z","edit.txt");
     assert_file(cwd,"edit.txt","world\n");
     CHECK(tool_sed,0,"","","-i","s/world/good/","edit.txt");
@@ -213,6 +244,11 @@ static void diff_tests(const char *cwd)
 {
     file_write(cwd,"left","a\nb\nc\n",6); file_write(cwd,"right","a\nB\nd\n",6);
     CHECK(tool_diff,0,"","","left","left");
+    file_write(cwd,"a.txt","needle\n",7);
+    CHECK(tool_diff,0,"","","tree","a.txt");
+    CHECK(tool_diff,0,"","","a.txt","tree");
+    CHECK(tool_diff,2,"","","tree","left");
+    assert(bw_pal_unlink(cwd,"a.txt",false,NULL));
     CHECK(tool_diff,1,"","--- left\n+++ right\n@@ -1,3 +1,3 @@\n a\n-b\n-c\n+B\n+d\n","-u","left","right");
     CHECK(tool_diff,1,"","Files left and right differ\n","-q","left","right");
     CHECK(tool_diff,2,"","","left","missing");
@@ -241,6 +277,10 @@ int main(int argc,char **argv)
     if (argc>1 && !strcmp(argv[1],"--probe")) {
         for (int i=2;i<argc;++i) printf("[%s]",argv[i]);
         puts(""); return 0;
+    }
+    if (argc>1 && !strcmp(argv[1],"--stop255")) {
+        for (int i=2;i<argc;++i) printf("[%s]",argv[i]);
+        puts(""); return 255;
     }
     if (argc>1 && !strcmp(argv[1],"--fail")) return 7;
     if (argc>1 && !strcmp(argv[1],"--fail127")) return 127;

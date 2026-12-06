@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static void read_all(BwFd *r, BwStrBuf *s)
@@ -113,6 +114,19 @@ int main(int argc, char **argv)
     f = bw_fd_open(cwd.data, filename, BW_OPEN_WRITE_EXCL, &e); assert(f);
     bw_fd_release(f); assert(unlink(filename) == 0);
     f = bw_fd_open(cwd.data, "/dev/null", BW_OPEN_WRITE_EXCL, &e); assert(f); bw_fd_release(f);
+    /* 独占临时文件直接返回原句柄，且默认权限严格。 */
+    BwStrBuf temp_path = {0};
+    f = bw_pal_mktemp_open("/tmp", "/tmp/bash-win-pal-open.XXXXXX", &temp_path, &e);
+    assert(f && bw_fd_write(f, "before", 6, &e) == 6);
+    struct stat st;
+    assert(stat(temp_path.data, &st) == 0 && (st.st_mode & 0777) == 0600);
+    assert(bw_fd_truncate(f, &e) && bw_fd_write(f, "after", 5, &e) == 5);
+    bw_fd_release(f);
+    f = bw_fd_open_raw("/tmp", temp_path.data, BW_OPEN_READ, &e);
+    assert(f); bw_sb_clear(&data); read_all(f, &data); bw_fd_release(f);
+    assert(data.len == 5 && !memcmp(data.data,"after",5));
+    assert(bw_pal_unlink("/tmp", temp_path.data, false, &e));
+    bw_sb_destroy(&temp_path);
     /* 临时读流兼顾短内容和超过管道容量的内容，均可直接读取至 EOF。 */
     f = bw_fd_temp_readonly(bytes, sizeof(bytes), &e); assert(f);
     bw_sb_clear(&data); read_all(f, &data); bw_fd_release(f);
