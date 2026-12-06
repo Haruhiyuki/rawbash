@@ -2,6 +2,7 @@
 #include "base/bw_utf8.h"
 #include "frontend/bw_parser.h"
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -302,7 +303,8 @@ static int bw_main_utf8(int argc,char **argv)
     } else if(!stdin_mode&&i<argc) file=argv[i++];
     const char *arg0=file?file:cmd&&i<argc?argv[i++]:argv[0];
     bw_shell_set_args(sh,arg0,(const char *const *)(argv+i),(size_t)(argc-i));
-    bool interactive_loop=!cmd&&!file&&(bw_shell_opts(sh)->interactive||bw_fd_is_tty(bw_ctx_get_fd(sh,0)));
+    bool interactive_loop=!cmd&&!file&&(bw_shell_opts(sh)->interactive||
+        (bw_fd_is_tty(bw_ctx_get_fd(sh,0))&&bw_fd_is_tty(bw_ctx_get_fd(sh,2))));
     if(interactive_loop) bw_shell_opts(sh)->interactive=true;
     BwExecResult init=startup(sh,login,norc,noprofile);
     if(init.flow==BW_FLOW_EXIT_SHELL) {status=init.status;goto exit_trap;}
@@ -310,8 +312,13 @@ static int bw_main_utf8(int argc,char **argv)
     if(cmd) {
         BwExecResult r=bw_shell_eval(sh,cmd,strlen(cmd),"-c");status=r.status;
     } else {
-        BwStrBuf src={0};BwFd *fd=file?bw_fd_open(bw_shell_cwd(sh),file,BW_OPEN_READ,NULL):bw_fd_retain(bw_ctx_get_fd(sh,0));
-        if(!fd) {bw_ctx_printf_fd(sh,2,"bash: %s: No such file or directory\n",file?file:"stdin");status=127;}
+        BwStrBuf src={0};int open_err=0;
+        BwFd *fd=file?bw_fd_open(bw_shell_cwd(sh),file,BW_OPEN_READ,&open_err):bw_fd_retain(bw_ctx_get_fd(sh,0));
+        if(!fd) {
+            const char *msg=open_err==EACCES?"Permission denied":open_err==EISDIR?"Is a directory":"No such file or directory";
+            bw_ctx_printf_fd(sh,2,"bash: %s: %s\n",file?file:"stdin",msg);
+            status=(open_err==EACCES||open_err==EISDIR)?126:127;
+        }
         else if(!file) status=stream_script(sh,fd);
         else if(!read_all(fd,&src)) {bw_ctx_printf_fd(sh,2,"bash: %s: cannot read script\n",file?file:"stdin");status=1;}
         else {BwExecResult r=bw_shell_eval(sh,text(&src),src.len,file?file:"stdin");status=r.status;}

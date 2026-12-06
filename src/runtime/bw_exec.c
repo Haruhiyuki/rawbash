@@ -38,6 +38,7 @@ static BwFd *closed_stream(int fd)
 enum { SPELL_LEN = 256, SPELL_COUNT = 3, SPELL_DIR_LIMIT = 512 };
 typedef struct {
     const char *word, *cwd, *dir, *ext;
+    BwCancelToken *cancel;
     char names[SPELL_COUNT][SPELL_LEN];
     unsigned scores[SPELL_COUNT];
     size_t seen, count;
@@ -50,12 +51,15 @@ static unsigned edit_distance(const char *a, const char *b)
     for (size_t j=0; j<=nb; ++j) row[j]=(unsigned)j;
     for (size_t i=1; i<=na; ++i) {
         unsigned diagonal=row[0]; row[0]=(unsigned)i;
+        unsigned row_min=row[0];
         for (size_t j=1; j<=nb; ++j) {
             unsigned old=row[j], score=diagonal+(a[i-1]!=b[j-1]);
             if (row[j-1]+1<score) score=row[j-1]+1;
             if (old+1<score) score=old+1;
             row[j]=score; diagonal=old;
+            if (score<row_min) row_min=score;
         }
+        if (row_min>2) return 3;
     }
     return row[nb];
 }
@@ -105,7 +109,7 @@ static bool spell_ext(const char *suffix, const char *ext)
 static bool spell_file(const char *name, bool is_dir, void *ud)
 {
     Spell *s=ud;
-    if (++s->seen>SPELL_DIR_LIMIT) return false;
+    if (++s->seen>SPELL_DIR_LIMIT || bw_cancel_is_set(s->cancel)) return false;
     if (is_dir || strlen(name)>=SPELL_LEN) return true;
     char stem[SPELL_LEN];
     strcpy(stem,name);
@@ -113,13 +117,14 @@ static bool spell_file(const char *name, bool is_dir, void *ud)
     char *dot=strrchr(stem,'.');
     if (dot && spell_ext(dot,s->ext)) *dot=0;
 #endif
-    if (edit_distance(s->word,stem)<=2 || edit_distance(s->word,name)<=2) {
+    bool same=!strcmp(stem,name);
+    if (edit_distance(s->word,stem)<=2 || (!same && edit_distance(s->word,name)<=2)) {
         BwStrBuf full={0}, exe={0}, interp={0}, arg={0};
         if (bw_sb_append_cstr(&full,s->dir) && bw_sb_push_char(&full,'/') &&
             bw_sb_append_cstr(&full,name) &&
             bw_pal_find_exe(s->cwd,full.data,NULL,s->ext,&exe,&interp,&arg,NULL)!=BW_EXE_NONE) {
             spell_add(s,stem);
-            if (strcmp(stem,name)) spell_add(s,name);
+            if (!same) spell_add(s,name);
         }
         bw_sb_destroy(&full); bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg);
     }
@@ -128,7 +133,7 @@ static bool spell_file(const char *name, bool is_dir, void *ud)
 static void suggest_command(BwShell *sh, const char *word, const char *path, const char *ext)
 {
     if (!*word || strlen(word)>=SPELL_LEN || strpbrk(word,"/\\:")) return;
-    Spell s={.word=word,.cwd=sh->cwd,.ext=ext};
+    Spell s={.word=word,.cwd=sh->cwd,.ext=ext,.cancel=bw_shell_get_cancel_token(sh)};
 #define SPELL_BUILTIN(name, fn, usage, summary, details) if (bw_shell_lookup_builtin(sh,name)) spell_add(&s,name);
     BW_BUILTIN_TABLE(SPELL_BUILTIN)
 #undef SPELL_BUILTIN

@@ -14,6 +14,15 @@ typedef struct {
 } Candidates;
 
 static const char *str(const BwStrBuf *b) { return b->data ? b->data : ""; }
+static bool valid_var_name(const char *s, size_t n)
+{
+    if (!n || !(isalpha((unsigned char)s[0]) || s[0] == '_')) return false;
+    for (size_t i = 1; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!(isalnum(ch) || ch == '_')) return false;
+    }
+    return true;
+}
 static bool add(const char *text, bool dir, void *ud)
 {
     Candidates *c = ud;
@@ -27,6 +36,7 @@ static bool add(const char *text, bool dir, void *ud)
         if (braced) name++;
         size_t n = strlen(name);
         if (braced && n && name[n-1] == '}') n--;
+        if (!valid_var_name(name, n)) return true;
         if (!bw_sb_append(&normalized, c->prefix, c->var_marker) ||
             !bw_sb_append(&normalized, name, n)) goto fail;
         text = normalized.data;
@@ -67,18 +77,21 @@ static int compare(const void *a, const void *b)
 {
     return strcmp(((const Candidate *)a)->text, ((const Candidate *)b)->text);
 }
-typedef struct { Candidates *c; const char *cwd; size_t dir_len; } PathSearch;
+typedef struct { Candidates *c; const char *cwd; size_t dir_len, seen; } PathSearch;
 static bool path_entry(const char *name, bool dir, void *ud)
 {
     PathSearch *p = ud;
+    if (++p->seen > 2048) return false;
     if (!strcmp(name, ".") || !strcmp(name, "..")) return true;
     if (name[0] == '.' && p->c->prefix[p->dir_len] != '.') return true;
     if (strncmp(name, p->c->prefix + p->dir_len, p->c->prefix_len - p->dir_len)) return true;
     BwStrBuf full = {0};
     bool ok = bw_sb_append(&full, p->c->prefix, p->dir_len) && bw_sb_append_cstr(&full, name);
     if (ok) {
-        BwStat st;
-        if (bw_pal_stat(p->cwd, full.data, true, &st)) dir = st.is_dir;
+        if (!dir) {
+            BwStat st;
+            if (bw_pal_stat(p->cwd, full.data, true, &st)) dir = st.is_dir;
+        }
         ok = add(full.data, dir, p->c);
     }
     if (!ok) p->c->failed = true;
@@ -94,7 +107,7 @@ static void default_path(Candidates *c, const BwLineEditOpts *opts)
     if (!base && bw_pal_getcwd(&cwd)) base = cwd.data;
     if (base) {
         if (n ? bw_sb_append(&dir, c->prefix, n) : bw_sb_append_cstr(&dir, "."))
-            (void)bw_pal_readdir(base, dir.data, path_entry, &(PathSearch){c, base, n});
+            (void)bw_pal_readdir(base, dir.data, path_entry, &(PathSearch){c, base, n, 0});
         else c->failed = true;
     }
     bw_sb_destroy(&dir); bw_sb_destroy(&cwd);

@@ -191,7 +191,11 @@ static int dispatch(int argc, char **argv)
             say(&t, "bwtools 0.1.0 (bash-win)\n");
         } else if (argc == 3 && !strcmp(argv[1], "--install") && argv[2][0]) {
             install(&t, argv[2]);
-        } else diagnostic(&t, NULL, " --version | --install DIR | COMMAND [ARGS]|Usage: bwtools --list | --version | --install DIR | COMMAND [ARGS]| --version | --install DIR | COMMAND [ARGS]", 0);
+        } else if (argc > 1) {
+            diagnostic(&t, argv[1], "unknown command; try 'bwtools --help' for more information", 0);
+        } else {
+            diagnostic(&t, NULL, "Usage: bwtools COMMAND [ARGS] | --list | --version | --install DIR | --help", 0);
+        }
     }
     bw_fd_release(t.in); bw_fd_release(t.out); bw_fd_release(t.err);
     bw_sb_destroy(&cwd);

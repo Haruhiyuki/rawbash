@@ -81,6 +81,10 @@ static void test_prompt(void)
     assert(bw_prompt_render("\\q\\", &ctx, &out) && !strcmp(out.data, "\\q\\"));
     assert(bw_prompt_render("\\\\", &ctx, &out) && !strcmp(out.data, "\\"));
     assert(bw_prompt_render("\\[\\]", &ctx, &out) && !strcmp(out.data, ""));
+    /* 动态字段中的终端控制码必须脱敏，避免目录名或用户名注入 CSI。 */
+    BwPromptCtx dirty = {"/tmp/\x1b[2Jdir", "u\x1b[31m", "h\x07.local", 0};
+    assert(bw_prompt_render("\\[\x1b[32m\\]\\u@\\h:\\w\\[\x1b[0m\\]\\$ ", &dirty, &out));
+    assert(!strcmp(out.data, "\x1b[32mu?[31m@h?:/tmp/?[2Jdir\x1b[0m$ "));
     bw_sb_destroy(&out);
 }
 
@@ -324,10 +328,13 @@ static void complete(BwCompKind kind, const char *prefix, size_t n,
     } else if (kind == BW_COMP_VAR) {
         assert(add("HOME", false, ctx));
         assert(add("HOST", false, ctx));
+        assert(add("HACK;rm", false, ctx));
+        assert(add("HACK(x86)", false, ctx));
     } else {
         assert(add("dir", true, ctx));
         assert(add("file name", false, ctx));
         assert(add("file note", false, ctx));
+        assert(add("bad\x80\x80\x80\x80\x80", false, ctx));
     }
 }
 static void capture_keys(const BwKeyEvent *keys, size_t n, const char *prompt,
@@ -374,11 +381,20 @@ static void test_completion(void)
     t.last_prefix = NULL;
     capture_keys(var_multi, COUNT(var_multi), "$ ", NULL, &opts, "$HO", &render);
     assert(strstr(render.data, "$HOME  $HOST"));
+    assert(!strstr(render.data, "HACK"));
+    const BwKeyEvent var_reject[] = {C('$'), C('H'), C('A'), K(TAB), K(ENTER)};
+    key_expect(var_reject, COUNT(var_reject), NULL, &opts, "$HA");
     t.expected = BW_COMP_PATH;
     const BwKeyEvent path[] = {
         C('x'), C(' '), C('f'), C('i'), C('l'), C('e'), C(0x5c), C(' '), C('n'), C('a'), K(TAB), K(ENTER)
     };
     key_expect(path, COUNT(path), NULL, &opts, "x file\\ name ");
+    const BwKeyEvent bad_utf8_transpose[] = {
+        C('x'), C(' '), C('b'), C('a'), C('d'), K(TAB), K(CTRL_T), K(ENTER)
+    };
+    BwStrBuf tmp_out = {0};
+    assert(bw_lineedit_run_keys(bad_utf8_transpose, COUNT(bad_utf8_transpose), NULL, "$ ", NULL, &opts, &tmp_out) == BW_LINE_OK);
+    bw_sb_destroy(&tmp_out);
     const BwKeyEvent path_multi[] = {C('x'), C(' '), C('f'), K(TAB), K(TAB), K(ENTER)};
     bw_sb_clear(&render);
     capture_keys(path_multi, COUNT(path_multi), "$ ", NULL, &opts, "x file\\ n", &render);
@@ -420,6 +436,10 @@ static void test_render(void)
     const BwKeyEvent search[] = {K(CTRL_R), C('l'), K(ENTER)};
     capture_keys(search, COUNT(search), "$ ", h, NULL, "ls", &render);
     assert(strstr(render.data, "(reverse-i-search)'l': ls"));
+    bw_sb_clear(&render);
+    const BwKeyEvent search_fail[] = {K(CTRL_R), C('z'), C('z'), C('z'), K(CTRL_G), K(ENTER)};
+    capture_keys(search_fail, COUNT(search_fail), "$ ", h, NULL, "", &render);
+    assert(strstr(render.data, "(failed reverse-i-search)'zzz': "));
     bw_history_destroy(h);
     bw_sb_clear(&render);
     char long_prompt[79];

@@ -838,6 +838,8 @@ BwConsole *bw_console_init(BwCancelToken *t)
 void bw_console_enter_edit(BwConsole *c)
 {
     if (!c || !c->valid || c->editing) return;
+    struct termios cur;
+    if (tcgetattr(STDIN_FILENO, &cur) == 0) c->saved = cur;
     struct termios raw = c->saved;
     raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | ICRNL | INLCR | IGNCR | INPCK | ISTRIP | IXON | IXOFF | IXANY | PARMRK);
     raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | IEXTEN | ISIG);
@@ -868,19 +870,25 @@ int bw_console_width(const BwConsole *c)
 /* 返回字节或负值：EOF、取消、错误、短暂超时。 */
 static int console_byte(BwConsole *c, int timeout)
 {
-    BwCancelToken *t = c->token ? c->token : thread_cancel();
-    if (bw_cancel_is_set(t)) return -2;
+    BwCancelToken *t1 = c->token;
+    BwCancelToken *t2 = thread_cancel();
+    if (t2 == t1) t2 = NULL;
+    if (bw_cancel_is_set(t1) || bw_cancel_is_set(t2)) return -2;
     if (c->pending >= 0) {
         int b = c->pending;
         c->pending = -1;
         return b;
     }
-    struct pollfd p[2] = {{STDIN_FILENO, POLLIN, 0}, {t ? t->rd : -1, POLLIN, 0}};
+    struct pollfd p[3] = {
+        {STDIN_FILENO, POLLIN, 0},
+        {t1 ? t1->rd : -1, POLLIN, 0},
+        {t2 ? t2->rd : -1, POLLIN, 0}
+    };
     for (;;) {
-        int rc = poll(p, 2, timeout);
+        int rc = poll(p, 3, timeout);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) return -3;
-        if (bw_cancel_is_set(t) || p[1].revents) return -2;
+        if (bw_cancel_is_set(t1) || bw_cancel_is_set(t2) || p[1].revents || p[2].revents) return -2;
         if (!rc) return -4;
         unsigned char b;
         ssize_t n = read(STDIN_FILENO, &b, 1);

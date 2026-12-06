@@ -18,11 +18,14 @@ struct BwCancelToken { HANDLE event, stop, worker; CRITICAL_SECTION lock; Cancel
 struct BwJob { HANDLE h; };
 struct BwProc { HANDLE h; DWORD pid; BwJob *task_job; };
 struct BwThread { HANDLE h; BwThreadFn fn; void *arg; };
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
 struct BwConsole {
     HANDLE in, outputs[2];
     DWORD saved_mode, output_modes[2];
     BwCancelToken *token;
-    bool mode_valid, editing, output_valid[2], cr;
+    bool mode_valid, editing, output_valid[2], output_dirty[2], cr;
     KEY_EVENT_RECORD pending;
     WORD repeats;
     uint16_t surrogate;
@@ -1059,9 +1062,22 @@ BwConsole *bw_console_init(BwCancelToken *t)
     }
     return c;
 }
+static bool is_pure_modifier_vk(WORD vk)
+{
+    switch (vk) {
+    case VK_SHIFT: case VK_CONTROL: case VK_MENU:
+    case VK_LSHIFT: case VK_RSHIFT: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_LMENU: case VK_RMENU: case VK_CAPITAL: case VK_NUMLOCK: case VK_SCROLL:
+        return true;
+    default:
+        return false;
+    }
+}
 void bw_console_enter_edit(BwConsole *c)
 {
     if (!c || !c->mode_valid || c->editing) return;
+    DWORD cur;
+    if (GetConsoleMode(c->in, &cur)) c->saved_mode = cur;
     /* Ctrl+C/G 作为编辑按键读取；前台任务仍使用原始控制信号模式。 */
     DWORD mode = c->saved_mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
                                   ENABLE_PROCESSED_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT |
@@ -1069,18 +1085,27 @@ void bw_console_enter_edit(BwConsole *c)
     mode |= ENABLE_EXTENDED_FLAGS;
     c->editing = SetConsoleMode(c->in, mode) != FALSE;
     if (c->editing) {
-        for (size_t i = 0; i < 2; i++)
-            if (c->output_valid[i])
-                SetConsoleMode(c->outputs[i], c->output_modes[i] |
-                               ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        for (size_t i = 0; i < 2; i++) {
+            if (!c->output_valid[i]) continue;
+            if (GetConsoleMode(c->outputs[i], &cur)) c->output_modes[i] = cur;
+            DWORD vt = c->output_modes[i] | ENABLE_PROCESSED_OUTPUT |
+                       ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+            if (SetConsoleMode(c->outputs[i], vt) ||
+                SetConsoleMode(c->outputs[i], c->output_modes[i] | ENABLE_PROCESSED_OUTPUT |
+                               ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+                c->output_dirty[i] = true;
+            }
+        }
     }
 }
 void bw_console_enter_foreground(BwConsole *c)
 {
-    if (!c || !c->editing) return;
-    for (size_t i = 0; i < 2; i++)
-        if (c->output_valid[i]) SetConsoleMode(c->outputs[i], c->output_modes[i]);
-    if (SetConsoleMode(c->in, c->saved_mode)) c->editing = false;
+    if (!c) return;
+    for (size_t i = 0; i < 2; i++) {
+        if (c->output_dirty[i] && SetConsoleMode(c->outputs[i], c->output_modes[i]))
+            c->output_dirty[i] = false;
+    }
+    if (c->editing && SetConsoleMode(c->in, c->saved_mode)) c->editing = false;
 }
 int bw_console_width(const BwConsole *c)
 {
@@ -1097,13 +1122,20 @@ bool bw_console_read_key(BwConsole *c, BwKeyEvent *out)
     if (!out) return false;
     *out = (BwKeyEvent){BW_KEY_ERROR, 0};
     if (!c || !c->mode_valid) return false;
-    BwCancelToken *t = c->token ? c->token : thread_cancel();
+    BwCancelToken *t1 = c->token;
+    BwCancelToken *t2 = thread_cancel();
+    if (t2 == t1) t2 = NULL;
     for (;;) {
-        if (bw_cancel_is_set(t)) { out->kind = BW_KEY_INTERRUPTED; return true; }
+        if (bw_cancel_is_set(t1) || bw_cancel_is_set(t2)) { out->kind = BW_KEY_INTERRUPTED; return true; }
         if (!c->repeats) {
-            HANDLE handles[2] = {c->in, t ? t->event : NULL};
-            DWORD wait = WaitForMultipleObjects(t ? 2 : 1, handles, FALSE, INFINITE);
-            if (wait == WAIT_OBJECT_0 + 1 || bw_cancel_is_set(t)) {
+            HANDLE handles[3];
+            DWORD n = 0;
+            handles[n++] = c->in;
+            if (t1) handles[n++] = t1->event;
+            if (t2) handles[n++] = t2->event;
+            DWORD wait = WaitForMultipleObjects(n, handles, FALSE, INFINITE);
+            if ((wait > WAIT_OBJECT_0 && wait < WAIT_OBJECT_0 + n) ||
+                bw_cancel_is_set(t1) || bw_cancel_is_set(t2)) {
                 out->kind = BW_KEY_INTERRUPTED; return true;
             }
             if (wait != WAIT_OBJECT_0) return false;
@@ -1119,8 +1151,15 @@ bool bw_console_read_key(BwConsole *c, BwKeyEvent *out)
                 return false;
             }
             if (!got) { out->kind = BW_KEY_EOF; return true; }
-            if (record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown) continue;
-            c->pending = record.Event.KeyEvent;
+            if (record.EventType != KEY_EVENT) continue;
+            KEY_EVENT_RECORD *ke = &record.Event.KeyEvent;
+            /* 保留 Alt+小键盘释放时的 Unicode 字符，忽略普通释放和纯修饰键。 */
+            if (!ke->bKeyDown) {
+                if (!(ke->wVirtualKeyCode == VK_MENU && ke->uChar.UnicodeChar != 0)) continue;
+            } else if (!ke->uChar.UnicodeChar && is_pure_modifier_vk(ke->wVirtualKeyCode)) {
+                continue;
+            }
+            c->pending = *ke;
             c->repeats = c->pending.wRepeatCount ? c->pending.wRepeatCount : 1;
         }
         KEY_EVENT_RECORD k = c->pending;
@@ -1143,6 +1182,12 @@ bool bw_console_read_key(BwConsole *c, BwKeyEvent *out)
         } else if (cp >= 0xdc00 && cp <= 0xdfff) cp = 0xfffd;
         c->repeats--;
         if (c->cr && cp == 10) { c->cr = false; continue; }
+        if (!k.bKeyDown) {
+            c->cr = false;
+            *out = bw_console_char_key(cp);
+            if (out->kind != BW_KEY_NONE) return true;
+            continue;
+        }
         c->cr = cp == 13 || (k.wVirtualKeyCode == VK_RETURN && cp != 10);
         if (alt && !ctrl && k.wVirtualKeyCode == 'B') out->kind = BW_KEY_ALT_B;
         else if (alt && !ctrl && k.wVirtualKeyCode == 'F') out->kind = BW_KEY_ALT_F;

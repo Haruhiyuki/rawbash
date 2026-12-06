@@ -89,6 +89,21 @@ static bool is_separator(char c)
     return c == '/' || c == '\\';
 }
 
+static bool append_sanitized(BwStrBuf *out, const char *s, size_t len)
+{
+    for (size_t i = 0; i < len;) {
+        uint32_t cp;
+        size_t n = bw_utf8_decode(s + i, len - i, &cp);
+        if (bw_wcwidth(cp) < 0 || cp < 0x20 || cp == 0x7f) {
+            if (!bw_sb_push_char(out, '?')) return false;
+        } else {
+            if (!bw_sb_append(out, s + i, n)) return false;
+        }
+        i += n;
+    }
+    return true;
+}
+
 static bool append_basename(BwStrBuf *out, const char *cwd)
 {
     size_t len = strlen(cwd);
@@ -96,11 +111,11 @@ static bool append_basename(BwStrBuf *out, const char *cwd)
     while (end && is_separator(cwd[end - 1])) end--;
     /* 保留根目录表示，包括盘符根目录。 */
     if (!end || (end == 2 && cwd[1] == ':' && end < len)) {
-        return bw_sb_append(out, cwd, len);
+        return append_sanitized(out, cwd, len);
     }
     size_t start = end;
     while (start && !is_separator(cwd[start - 1])) start--;
-    return bw_sb_append(out, cwd + start, end - start);
+    return append_sanitized(out, cwd + start, end - start);
 }
 
 bool bw_prompt_render(const char *ps_fmt, const BwPromptCtx *ctx, BwStrBuf *out)
@@ -117,10 +132,10 @@ bool bw_prompt_render(const char *ps_fmt, const BwPromptCtx *ctx, BwStrBuf *out)
             ok = bw_sb_push_char(out, *p);
         } else {
             switch (*++p) {
-            case 'w': ok = bw_sb_append_cstr(out, cwd); break;
+            case 'w': ok = append_sanitized(out, cwd, strlen(cwd)); break;
             case 'W': ok = append_basename(out, cwd); break;
-            case 'u': ok = bw_sb_append_cstr(out, user); break;
-            case 'h': ok = bw_sb_append(out, host, strcspn(host, ".")); break;
+            case 'u': ok = append_sanitized(out, user, strlen(user)); break;
+            case 'h': ok = append_sanitized(out, host, strcspn(host, ".")); break;
             case '$': ok = bw_sb_push_char(out, '$'); break;
             case 'n': ok = bw_sb_push_char(out, '\n'); break;
             case '\\': ok = bw_sb_push_char(out, '\\'); break;
@@ -182,10 +197,15 @@ static bool copy_line(BwStrBuf *b, const char *s, size_t n)
 }
 static size_t prev_cp(const BwStrBuf *b, size_t pos)
 {
-    if (pos) {
-        do { pos--; } while (pos && ((unsigned char)b->data[pos] & 0xc0) == 0x80);
+    if (!pos) return 0;
+    size_t start = pos - 1, scanned = 0;
+    while (start && scanned < 3 && ((unsigned char)b->data[start] & 0xc0) == 0x80) {
+        start--;
+        scanned++;
     }
-    return pos;
+    uint32_t cp;
+    size_t n = bw_utf8_decode(b->data + start, pos - start, &cp);
+    return start + n == pos ? start : pos - 1;
 }
 static size_t next_cp(const BwStrBuf *b, size_t pos)
 {
@@ -244,6 +264,7 @@ static void transpose(BwStrBuf *b, size_t *p)
     size_t start = prev_cp(b, mid), end = next_cp(b, mid);
     char tmp[4];
     size_t n = mid - start;
+    if (!n || n > sizeof(tmp) || end <= mid || end > b->len) return;
     memcpy(tmp, b->data + start, n);
     memmove(b->data + start, b->data + mid, end - mid);
     memcpy(b->data + start + end - mid, tmp, n);
@@ -306,7 +327,8 @@ static bool paint_text(BwStrBuf *b, Position *p, size_t width, const char *s,
     return true;
 }
 static bool draw(Display *d, const char *prompt, const BwStrBuf *line, size_t cursor,
-                 const BwStrBuf *search, const BwStrBuf *listing, bool clear_screen, bool accepted)
+                 const BwStrBuf *search, bool search_failed, const BwStrBuf *listing,
+                 bool clear_screen, bool accepted)
 {
     if (!d->fd) return true;
     BwStrBuf b = {0};
@@ -322,8 +344,8 @@ static bool draw(Display *d, const char *prompt, const BwStrBuf *line, size_t cu
         p = (Position){0, 0};
     }
     if (search) {
-        const char label[] = "(reverse-i-search)'";
-        if (!paint_text(&b, &p, d->width, label, sizeof(label)-1, false, 0, NULL) ||
+        const char *label = search_failed ? "(failed reverse-i-search)'" : "(reverse-i-search)'";
+        if (!paint_text(&b, &p, d->width, label, strlen(label), false, 0, NULL) ||
             !paint_text(&b, &p, d->width, data(search), search->len, false, 0, NULL) ||
             !paint_text(&b, &p, d->width, "': ", 3, false, 0, NULL)) goto done;
     } else if (!paint_text(&b, &p, d->width, prompt, strlen(prompt), true, 0, NULL)) goto done;
@@ -349,19 +371,19 @@ static bool history_load(const BwHistory *h, size_t i, BwStrBuf *line, size_t *c
     *cursor = line->len;
     return true;
 }
-static bool search_history(const BwHistory *h, const BwStrBuf *query, size_t start,
-                           size_t *match, BwStrBuf *line, size_t *cursor)
+static int search_history(const BwHistory *h, const BwStrBuf *query, size_t start,
+                          size_t *match, BwStrBuf *line, size_t *cursor)
 {
     while (start) {
         size_t i = --start, n;
         const char *s = bw_history_get(h, i, &n);
         if (s && strstr(s, data(query))) {
-            if (!copy_line(line, s, n)) return false;
+            if (!copy_line(line, s, n)) return -1;
             *cursor = line->len; *match = i;
-            return true;
+            return 1;
         }
     }
-    return true;
+    return 0;
 }
 
 static BwLineStatus run(KeyReader reader, void *reader_ctx, WidthReader width_reader,
@@ -373,11 +395,11 @@ static BwLineStatus run(KeyReader reader, void *reader_ctx, WidthReader width_re
     size_t cursor = 0, history_len = bw_history_len(hist), history_pos = history_len;
     size_t draft_cursor = 0, original_cursor = 0, query_cursor = 0, match = history_len;
     BwStrBuf draft = {0}, original = {0}, query = {0}, listing = {0};
-    bool searching = false, tab = false;
+    bool searching = false, search_failed = false, tab = false;
     BwLineStatus status = BW_LINE_ERROR;
     int width = width_reader ? width_reader(reader_ctx) : 80;
     Display display = {fd_out, {0, 0}, (size_t)(width > 1 ? width : 80), false};
-    if (!draw(&display, prompt, line, cursor, NULL, NULL, false, false)) goto done;
+    if (!draw(&display, prompt, line, cursor, NULL, false, NULL, false, false)) goto done;
     for (;;) {
         BwKeyEvent key;
         if (!reader(reader_ctx, &key)) goto done;
@@ -390,17 +412,21 @@ static BwLineStatus run(KeyReader reader, void *reader_ctx, WidthReader width_re
                 key.kind == BW_KEY_CTRL_R) {
                 size_t start = history_len;
                 if (key.kind == BW_KEY_CHAR) {
-                    if (match < history_len) start = match + 1;
+                    if (!search_failed && match < history_len) start = match + 1;
                     if (!insert_cp(&query, &query_cursor, key.cp)) goto done;
-                } else if (key.kind == BW_KEY_CTRL_R) start = match;
-                else if (query_cursor) {
+                } else if (key.kind == BW_KEY_CTRL_R) {
+                    start = search_failed ? 0 : match;
+                } else if (query_cursor) {
                     query_cursor = prev_cp(&query, query_cursor);
                     erase(&query, query_cursor, query.len);
                 }
-                if (!search_history(hist, &query, start, &match, line, &cursor)) goto done;
+                int found = search_history(hist, &query, start, &match, line, &cursor);
+                if (found < 0) goto done;
+                search_failed = found == 0;
                 goto redraw;
             }
             searching = false;
+            search_failed = false;
             if (key.kind == BW_KEY_CTRL_G || key.kind == BW_KEY_CTRL_C) {
                 if (!copy_line(line, data(&original), original.len)) goto done;
                 cursor = original_cursor;
@@ -453,23 +479,26 @@ static BwLineStatus run(KeyReader reader, void *reader_ctx, WidthReader width_re
                 } else if (!history_load(hist, history_pos, line, &cursor)) goto done;
             }
             break;
-        case BW_KEY_CTRL_R:
+        case BW_KEY_CTRL_R: {
             if (!copy_line(&original, data(line), line->len)) goto done;
             original_cursor = cursor;
             bw_sb_clear(&query); query_cursor = 0;
             match = history_len;
             searching = true;
-            if (!search_history(hist, &query, history_len, &match, line, &cursor)) goto done;
+            int found = search_history(hist, &query, history_len, &match, line, &cursor);
+            if (found < 0) goto done;
+            search_failed = found == 0;
             break;
+        }
         case BW_KEY_TAB:
             if (!bw_complete_apply(line, &cursor, opts, previous_tab, (int)display.width, &listing)) goto done;
             break;
         case BW_KEY_ENTER:
-            if (!draw(&display, prompt, line, line->len, NULL, NULL, false, true)) goto done;
+            if (!draw(&display, prompt, line, line->len, NULL, false, NULL, false, true)) goto done;
             status = BW_LINE_OK; goto done;
         case BW_KEY_CTRL_C:
             bw_sb_clear(line);
-            if (!draw(&display, prompt, line, 0, NULL, NULL, false, false) ||
+            if (!draw(&display, prompt, line, 0, NULL, false, NULL, false, false) ||
                 !emit(fd_out, "^C", 2)) goto done;
             status = BW_LINE_INTERRUPTED; goto done;
         case BW_KEY_INTERRUPTED: status = BW_LINE_INTERRUPTED; goto done;
@@ -482,7 +511,7 @@ redraw:
             width = width_reader(reader_ctx);
             if (width > 1) display.width = (size_t)width;
         }
-        if (!draw(&display, prompt, line, cursor, searching ? &query : NULL,
+        if (!draw(&display, prompt, line, cursor, searching ? &query : NULL, search_failed,
                   &listing, clear_screen, false)) goto done;
     }
 done:

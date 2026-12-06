@@ -65,7 +65,10 @@ int main(int argc,char **argv)
     CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxcd_pair_a",NULL));
     CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxcd_pair_b",NULL));
     capture_fd(sh,"cd uxcd_corect","bash: cd: uxcd_corect: No such file or directory\n",1,2,false);
-    capture(sh,"shopt -s cdspell; cd uxcd_corect; cd ..","uxcd_correct\n",0);
+    /* 非交互脚本即使开启 cdspell 也不得静默改切目录。 */
+    capture_fd(sh,"shopt -s cdspell; cd uxcd_corect","bash: cd: uxcd_corect: No such file or directory\n",1,2,false);
+    bw_shell_opts(sh)->interactive=true;
+    capture(sh,"cd uxcd_corect; cd ..","uxcd_correct\n",0);
     capture(sh,"cd uxcd_corrcet; cd ..","uxcd_correct\n",0);
     capture(sh,"cd uxcd_correctt; cd ..","uxcd_correct\n",0);
     capture(sh,"cd uxcd_correcx; cd ..","uxcd_correct\n",0);
@@ -74,6 +77,7 @@ int main(int argc,char **argv)
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_correct/中文目录",NULL));
     capture_fd(sh,"cd uxcd_pair_c","bash: cd: uxcd_pair_c: No such file or directory\n",1,2,false);
     capture(sh,"shopt -u cdspell","",0);
+    bw_shell_opts(sh)->interactive=false;
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_correct",NULL));
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_a",NULL));
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_b",NULL));

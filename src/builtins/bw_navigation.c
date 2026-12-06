@@ -98,7 +98,8 @@ BI(cd)
         BwStat st;
         bool exists=bw_pal_stat(logical?bw_shell_pwd(sh):bw_shell_cwd(sh),path,true,&st);
         BwStrBuf corrected={0};
-        if (!exists && !print && bw_shell_opts(sh)->cdspell && cd_correct(sh,path,logical,&corrected)) {
+        if (!exists && !print && bw_shell_opts(sh)->interactive && bw_shell_opts(sh)->cdspell &&
+            cd_correct(sh,path,logical,&corrected)) {
             int status=bw_ctx_printf_fd(sh,1,"%s\n",corrected.data)<0;
             bw_sb_destroy(&corrected);
             return result(status);
