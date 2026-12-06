@@ -24,6 +24,7 @@ typedef struct {
 
 static wchar_t bash_path[32768];
 static wchar_t probe_path[32768];
+static wchar_t bwtools_path[32768];
 static wchar_t workspace[MAX_PATH];
 static unsigned failures;
 
@@ -505,12 +506,84 @@ done:
     report("ConPTY 无参数交互及独立输出标记", ok);
 }
 
+static void test_bwtools(void)
+{
+    expect("bwtools 注册表", L"\"$BW_TEST_TOOLS\" --list", 0,
+           "basename\ncat\ndirname\nhead\nls\nmkdir\ntail\nwc\n", "");
+    expect("bwtools 递归目录与 Windows 路径",
+           L"\"$BW_TEST_TOOLS\" mkdir -p '工具 空格/sub'; "
+           L"\"$BW_TEST_TOOLS\" basename 'C:\\foo\\bar.txt' .txt; "
+           L"\"$BW_TEST_TOOLS\" dirname 'C:\\foo\\bar.txt'; "
+           L"\"$BW_TEST_TOOLS\" ls -F '工具 空格'",
+           0, "bar\nC:\\foo\nsub/\n", "");
+    Result r;
+    const char binary[] = {'a', '\r', '\n', 0, 26, '\n', 'z'};
+    wchar_t path[MAX_PATH];
+    DWORD written = 0;
+    int ok = path_for(path, L"中文 文件");
+    HANDLE f = ok ? CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+    ok = f != INVALID_HANDLE_VALUE && WriteFile(f, binary, sizeof(binary), &written, NULL) &&
+         written == sizeof(binary);
+    close_handle(f);
+    ok = ok && run_shell(L"\"$BW_TEST_TOOLS\" cat '中文 文件'; "
+                         L"\"$BW_TEST_TOOLS\" tail -c 4 '中文 文件'", 5000, &r) &&
+         r.status == 0 && r.err.length == 0 && r.out.length == sizeof(binary) + 4 &&
+         !memcmp(r.out.bytes, binary, sizeof(binary)) &&
+         !memcmp(r.out.bytes + sizeof(binary), binary + sizeof(binary) - 4, 4);
+    report("bwtools 原生 UTF-8 路径及二进制 CRLF/NUL/Ctrl-Z", ok);
+    ok = run_shell(L"\"$BW_TEST_TOOLS\" --install '工具 bin'", 10000, &r) &&
+         r.status == 0 && r.err.length == 0;
+    report("bwtools 安装独立真实入口", ok);
+    wchar_t bin[MAX_PATH];
+    if (path_for(bin, L"工具 bin") && SetEnvironmentVariableW(L"BW_TEST_BIN", bin)) {
+        expect("bwtools PATH 显式激活及隔离",
+               L"PATH=\"$BW_TEST_BIN;$PATH\"; p=$(command -v cat); "
+               L"test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 41; \"$p\" -- '中文 文件' >/dev/null || exit 42; "
+               L"p=$(type -P cat); test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 43; "
+               L"\"$p\" -- '中文 文件' >/dev/null || exit 44; "
+               L"PATH=''; command -v cat || echo isolated; "
+               L"unset PATH; command -v cat || echo isolated; command -p -v cat || echo default-isolated",
+               0, "isolated\nisolated\ndefault-isolated\n", "");
+    } else report("bwtools PATH 显式激活及隔离", 0);
+    ok = run_shell(L"\"$BW_TEST_TOOLS\" --install '工具 bin'", 5000, &r) &&
+         r.status != 0 && r.err.length != 0;
+    report("bwtools 安装不覆盖", ok);
+    ok = run_shell(L"\"$BW_TEST_TOOLS\" mkdir conflict; printf keep >conflict/tail.exe; "
+                   L"\"$BW_TEST_TOOLS\" --install conflict", 5000, &r) &&
+         r.status != 0 && r.err.length != 0 && path_for(path, L"conflict\\basename.exe") &&
+         GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
+    Bytes preserved;
+    ok = ok && read_bytes(L"conflict\\tail.exe", &preserved) && same(&preserved, "keep");
+    report("bwtools 安装冲突无半套入口并保留原文件", ok);
+    if (path_for(path, L"conflict\\tail.exe")) DeleteFileW(path);
+    if (path_for(path, L"conflict")) RemoveDirectoryW(path);
+    ok = run_shell(L"\"$BW_TEST_TOOLS\" mkdir bad -X", 5000, &r) &&
+         r.status != 0 && r.err.length != 0 && path_for(path, L"bad") &&
+         GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
+    report("bwtools 未知选项无副作用", ok);
+    const wchar_t *entries[] = {L"basename.exe", L"cat.exe", L"dirname.exe", L"head.exe",
+                                L"ls.exe", L"mkdir.exe", L"tail.exe", L"wc.exe"};
+    for (size_t i = 0; i < COUNT(entries); ++i) {
+        wchar_t name[MAX_PATH];
+        if (swprintf(name, COUNT(name), L"工具 bin\\%ls", entries[i]) > 0 && path_for(path, name))
+            DeleteFileW(path);
+    }
+    if (path_for(path, L"工具 bin")) RemoveDirectoryW(path);
+    if (path_for(path, L"工具 空格\\sub")) RemoveDirectoryW(path);
+    if (path_for(path, L"工具 空格")) RemoveDirectoryW(path);
+    if (path_for(path, L"中文 文件")) DeleteFileW(path);
+    SetEnvironmentVariableW(L"BW_TEST_BIN", NULL);
+}
+
 static int setup(void)
 {
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, BASH_EXE_PATH, -1,
                              bash_path, (int)COUNT(bash_path)) ||
         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, PROBE_EXE_PATH, -1,
-                             probe_path, (int)COUNT(probe_path))) return 0;
+                             probe_path, (int)COUNT(probe_path)) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, BWTOOLS_EXE_PATH, -1,
+                             bwtools_path, (int)COUNT(bwtools_path))) return 0;
     wchar_t temp[MAX_PATH], unique[MAX_PATH];
     DWORD length = GetTempPathW(MAX_PATH, temp);
     if (!length || length >= MAX_PATH || !GetTempFileNameW(temp, L"bwe", 0, unique))
@@ -522,6 +595,7 @@ static int setup(void)
     wcscat(workspace, suffix);
     if (!CreateDirectoryW(workspace, NULL)) return 0;
     int ok = SetEnvironmentVariableW(L"BW_TEST_PROBE", probe_path) &&
+             SetEnvironmentVariableW(L"BW_TEST_TOOLS", bwtools_path) &&
              SetEnvironmentVariableW(L"HOME", workspace) &&
              SetEnvironmentVariableW(L"PS1", L"test> ");
     if (!ok) RemoveDirectoryW(workspace);
@@ -549,6 +623,7 @@ int main(void)
     test_job();
     test_pipeline();
     test_conpty();
+    test_bwtools();
     cleanup();
     printf("Win32 E2E FAIL=%u\n", failures);
     return failures ? 1 : 0;

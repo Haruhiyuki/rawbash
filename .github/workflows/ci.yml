@@ -42,9 +42,9 @@ jobs:
       - name: 检查正式产物 DLL 依赖
         shell: pwsh
         run: |
-          $images = @(Get-ChildItem build -Recurse -File -Filter bash.exe)
+          $images = @(Get-ChildItem build -Recurse -File | Where-Object { $_.Name -in @('bash.exe', 'bwtools.exe') })
           if ($images.Count -eq 0) {
-            Write-Host 'M0 尚无 bash.exe，跳过正式产物导入表检查。'
+            Write-Host '尚无正式产物，跳过导入表检查。'
           }
           foreach ($image in $images) {
             $output = @(dumpbin /dependents $image.FullName)
@@ -110,7 +110,7 @@ jobs:
                   ;;
               esac
             done <<< "$dlls"
-          done < <(find build -type f -iname bash.exe -print0)
+          done < <(find build -type f \( -iname bash.exe -o -iname bwtools.exe \) -print0)
           if [[ "$found" == 0 ]]; then
-            echo 'M0 尚无 bash.exe，跳过正式产物导入表检查。'
+            echo '尚无正式产物，跳过导入表检查。'
           fi

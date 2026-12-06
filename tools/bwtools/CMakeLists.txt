@@ -1,0 +1,13 @@
+add_executable(bwtools main.c stream.c paths.c list.c)
+# PAL 已公开传递 base，避免重复链接静态库。
+target_link_libraries(bwtools PRIVATE bashwin_pal)
+if(MINGW)
+    target_link_options(bwtools PRIVATE -municode)
+endif()
+if(BASHWIN_BUILD_TESTS AND NOT WIN32)
+    add_executable(test_bwtools "${PROJECT_SOURCE_DIR}/tests/unit/test_bwtools.c")
+    target_link_libraries(test_bwtools PRIVATE bashwin_pal)
+    add_dependencies(test_bwtools bwtools bash)
+    add_test(NAME test_bwtools COMMAND test_bwtools $<TARGET_FILE:bwtools> $<TARGET_FILE:bash>)
+    set_tests_properties(test_bwtools PROPERTIES TIMEOUT 60)
+endif()
