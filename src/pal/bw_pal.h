@@ -7,7 +7,9 @@ BwFd *bw_fd_std(int std_index);
 BwFd *bw_fd_retain(BwFd *fd);
 void bw_fd_release(BwFd *fd);
 typedef enum { BW_OPEN_READ = 1, BW_OPEN_WRITE_TRUNC, BW_OPEN_WRITE_APPEND, BW_OPEN_RDWR, BW_OPEN_WRITE_EXCL } BwOpenMode;
+/* bw_fd_open 仅供重定向路径使用（将单一 /dev/null 映射为 NUL）；普通工具读写请用 bw_fd_open_raw。 */
 BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err);
+BwFd *bw_fd_open_raw(const char *cwd, const char *path, BwOpenMode mode, int *out_err);
 BwFd *bw_fd_temp_readonly(const void *data, size_t len, int *out_err);
 bool bw_fd_pipe(BwFd **out_read, BwFd **out_write, int *out_err);
 ptrdiff_t bw_fd_read(BwFd *fd, void *buf, size_t len, int *out_err);
@@ -54,10 +56,15 @@ BwThread *bw_thread_spawn(BwThreadFn fn, void *arg);
 void bw_thread_join(BwThread *t);
 
 typedef struct {
-    bool exists, is_dir, is_regular, is_symlink, readable, writable, executable;
+    bool exists, is_dir, is_regular, is_symlink, readable, writable, executable, is_hidden;
     uint64_t size;
+    int64_t mtime_sec;
 } BwStat;
 bool bw_pal_stat(const char *cwd, const char *path, bool follow_symlink, BwStat *out);
+bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err);
+bool bw_pal_self_exe(BwStrBuf *out);
+/* 同卷优先硬链接，不支持时降级为复制；绝不覆盖已有目标。 */
+bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *out_copied, int *out_err);
 typedef bool (*BwDirCallback)(const char *name, bool is_dir, void *userdata);
 bool bw_pal_readdir(const char *cwd, const char *dir_path, BwDirCallback cb, void *userdata);
 bool bw_pal_default_path(BwStrBuf *out);

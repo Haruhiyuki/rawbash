@@ -60,3 +60,11 @@
    - 放弃 Win7 前老控制台属性 API，统一基于 Win10 (1809+) VT100 + ConPTY + 宽字符控制台 API。
 3. **显式声明、绝不伪抽象的 NT 内核真相**：`.bat`/`.cmd` 二次解析受限字符集、NTFS 文件锁、外部进程高位 FD 映射、交互式 `SIGTSTP` 挂起/恢复、非 UCRT 远古程序自写命令行解析器。
 
+## 5. 独立可选基础命令包（`bwtools.exe`）架构边界
+- **`bash.exe` 零增量原则**：`bash.exe` 不内置任何 POSIX 外部命令，不做未命中兜底派发，也不在启动时自动向 `PATH` 追加同级目录，确保宿主环境与 `PATH=""`/`unset PATH`/`command -p` 语义 100% 纯净。
+- **独立 Multicall 工具包 `bwtools.exe`**：仅依赖 `bashwin_base` 与 `bashwin_pal`（使用 `bw_fd_open_raw`，严禁把普通文件参数 `/dev/null` 映射为 `NUL`），零外部 DLL（仅 `KERNEL32.dll` + 系统 UCRT），支持显式子命令调用与真实 `.exe` 入口按名分发。
+- **显式激活会话 `PATH` 顺序**：由用户或 Agent Runner 在启动进程树时显式配置 `用户自选替代工具目录 -> 本版本已验证 bwtools 入口目录 -> 原宿主 PATH`；版本化安装器优先同卷硬链接、不支持时自动降级复制、绝不覆盖非本包文件。
+- **Win32 第三方裸名搜索边界**：`bash.exe` 自身严格按 `PATH` 解析绝对路径，但任意第三方程序以 `lpApplicationName=NULL` 裸名调 `CreateProcessW` 时仍受 Windows 默认搜索顺序（优先 `System32`）约束，跨进程强确定性调用应传绝对路径。
+- **未知选项宁错不静默**：每个命令在产生副作用前遇到未知选项或不支持的表达式必须明确报错退出非零。
+
+

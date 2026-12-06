@@ -12,6 +12,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 extern char **environ;
 struct BwFd { int fd; atomic_uint refs; };
@@ -82,10 +85,11 @@ done:
     bw_sb_destroy(&p); bw_sb_destroy(&b); return ok;
 }
 
-BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
+static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool map_dev_null, int *out_err)
 {
     BwStrBuf p; bw_sb_init(&p);
-    if (!path || !(bw_is_dev_null_target(path, strlen(path)) ? bw_sb_append_cstr(&p, "/dev/null") :
+    bool dev_null = map_dev_null && path && bw_is_dev_null_target(path, strlen(path));
+    if (!path || !(dev_null ? bw_sb_append_cstr(&p, "/dev/null") :
         bw_pal_resolve_path(cwd, path, &p))) { bw_sb_destroy(&p); err(out_err, EINVAL); return NULL; }
     int flags;
     switch (mode) {
@@ -109,6 +113,14 @@ BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_er
     }
     BwFd *fd = wrap(raw);
     err(out_err, fd ? 0 : errno); bw_sb_destroy(&p); return fd;
+}
+BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
+{
+    return open_impl(cwd, path, mode, true, out_err);
+}
+BwFd *bw_fd_open_raw(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
+{
+    return open_impl(cwd, path, mode, false, out_err);
 }
 static bool raw_pipe(int p[2])
 {
@@ -381,10 +393,82 @@ bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
     if (!rc) {
         out->exists = true; out->is_dir = S_ISDIR(s.st_mode); out->is_regular = S_ISREG(s.st_mode);
         out->is_symlink = S_ISLNK(s.st_mode); out->size = (uint64_t)s.st_size;
+        out->mtime_sec = (int64_t)s.st_mtime;
         out->readable = access(p.data, R_OK) == 0; out->writable = access(p.data, W_OK) == 0;
         out->executable = access(p.data, X_OK) == 0;
     }
     bw_sb_destroy(&p); return rc == 0;
+}
+bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err)
+{
+    if (!path || !*path) { err(out_err, EINVAL); return false; }
+    BwStrBuf p; bw_sb_init(&p);
+    if (!bw_pal_resolve_path(cwd, path, &p)) { bw_sb_destroy(&p); err(out_err, EINVAL); return false; }
+    int rc = mkdir(p.data, 0777);
+    int e = rc == 0 ? 0 : errno;
+    bw_sb_destroy(&p); err(out_err, e); return rc == 0;
+}
+bool bw_pal_self_exe(BwStrBuf *out)
+{
+    bw_sb_clear(out);
+#ifdef __APPLE__
+    uint32_t sz = 0;
+    (void)_NSGetExecutablePath(NULL, &sz);
+    if (!sz) return false;
+    char *buf = malloc(sz);
+    if (!buf) return false;
+    bool ok = _NSGetExecutablePath(buf, &sz) == 0;
+    if (ok) {
+        BwStrBuf cwd; bw_sb_init(&cwd);
+        ok = bw_pal_getcwd(&cwd) && bw_pal_resolve_path(cwd.data, buf, out);
+        bw_sb_destroy(&cwd);
+    }
+    free(buf); return ok;
+#else
+    size_t cap = 256;
+    for (;;) {
+        char *buf = malloc(cap);
+        if (!buf) return false;
+        ssize_t n = readlink("/proc/self/exe", buf, cap);
+        if (n < 0) { free(buf); return false; }
+        if ((size_t)n < cap) {
+            bool ok = bw_sb_append(out, buf, (size_t)n);
+            free(buf); return ok;
+        }
+        free(buf);
+        if (cap > SIZE_MAX / 2) return false;
+        cap *= 2;
+    }
+#endif
+}
+bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *out_copied, int *out_err)
+{
+    if (out_copied) *out_copied = false;
+    if (!src_path || !dst_path) { err(out_err, EINVAL); return false; }
+    if (link(src_path, dst_path) == 0) { err(out_err, 0); return true; }
+    if (errno == EEXIST) { err(out_err, EEXIST); return false; }
+    int src = open(src_path, O_RDONLY|O_CLOEXEC);
+    if (src < 0) { err(out_err, errno); return false; }
+    int dst = open(dst_path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0755);
+    if (dst < 0) { int e = errno; close(src); err(out_err, e); return false; }
+    char buf[16384]; bool ok = true; int e = 0;
+    for (;;) {
+        ssize_t n = read(src, buf, sizeof(buf));
+        if (n < 0) { if (errno == EINTR) continue; ok = false; e = errno; break; }
+        if (n == 0) break;
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(dst, buf + off, (size_t)n - off);
+            if (w < 0) { if (errno == EINTR) continue; ok = false; e = errno; break; }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+    }
+    close(src);
+    if (close(dst) != 0 && ok) { ok = false; e = errno; }
+    if (!ok) unlink(dst_path);
+    else if (out_copied) *out_copied = true;
+    err(out_err, e); return ok;
 }
 bool bw_pal_readdir(const char *cwd, const char *path, BwDirCallback cb, void *ud)
 {
