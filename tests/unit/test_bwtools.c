@@ -98,7 +98,7 @@ int main(int argc, char **argv)
     const char binary[] = "a\r\n\0\x1a\nlast";
     write_file("input", binary, sizeof(binary)-1);
     write_file("中文 文件", binary, sizeof(binary)-1);
-    EXPECT("basename\ncat\ndirname\nhead\nls\nmkdir\ntail\nwc\n", "--list");
+    EXPECT("basename\ncat\ncp\ndirname\nhead\nls\nmkdir\nmktemp\nmv\nrealpath\nrm\nrmdir\ntail\ntouch\nwc\n", "--list");
     EXPECT("bwtools 0.1.0 (bash-win)\n", "--version");
     EXPECT(binary, "cat");
     EXPECT(binary, "cat", "--", "中文 文件");
@@ -144,7 +144,7 @@ int main(int argc, char **argv)
     assert(unlink(link.data) == 0); bw_sb_destroy(&link);
     assert(CALL("ls", "-lh", "树 空格/a") == 0 && !err.len);
     assert(strstr(out.data, " 0 ") && strstr(out.data, "树 空格/a\n"));
-    const char *commands[] = {"basename", "cat", "dirname", "head", "ls", "mkdir", "tail", "wc"};
+    const char *commands[] = {"basename", "cat", "cp", "dirname", "head", "ls", "mkdir", "mktemp", "mv", "realpath", "rm", "rmdir", "tail", "touch", "wc"};
     for (size_t i = 0; i < N(commands); ++i) {
         assert(CALL(commands[i], "-X") != 0 && err.len && !out.len);
     }

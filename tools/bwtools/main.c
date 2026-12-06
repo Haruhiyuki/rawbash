@@ -63,9 +63,11 @@ ptrdiff_t read_input(Tool *t, BwFd *fd, const char *path, void *buf, size_t len)
 
 typedef int (*AppletFn)(Tool *, int, char **);
 static const struct { const char *name; AppletFn fn; } applets[] = {
-    {"basename", tool_basename}, {"cat", tool_cat}, {"dirname", tool_dirname},
-    {"head", tool_head}, {"ls", tool_ls}, {"mkdir", tool_mkdir},
-    {"tail", tool_tail}, {"wc", tool_wc}
+    {"basename", tool_basename}, {"cat", tool_cat}, {"cp", tool_cp},
+    {"dirname", tool_dirname}, {"head", tool_head}, {"ls", tool_ls},
+    {"mkdir", tool_mkdir}, {"mktemp", tool_mktemp}, {"mv", tool_mv},
+    {"realpath", tool_realpath}, {"rm", tool_rm}, {"rmdir", tool_rmdir},
+    {"tail", tool_tail}, {"touch", tool_touch}, {"wc", tool_wc}
 };
 #define COUNT (sizeof(applets) / sizeof(applets[0]))
 
@@ -93,19 +95,9 @@ static int find_applet(const char *arg, bool entry)
     return -1;
 }
 
-/* PAL 尚无删除入口；仅用于撤销本次成功创建的入口。 */
 static bool remove_entry(const char *path)
 {
-#ifdef _WIN32
-    uint16_t *w = NULL;
-    size_t len;
-    if (!bw_utf8_to_utf16(path, strlen(path), &w, &len)) return false;
-    bool ok = DeleteFileW((const wchar_t *)w) != 0;
-    free(w);
-    return ok;
-#else
-    return unlink(path) == 0;
-#endif
+    return bw_pal_unlink(NULL, path, true, NULL);
 }
 
 static void install(Tool *t, const char *dir)
@@ -182,7 +174,7 @@ static int dispatch(int argc, char **argv)
     }
     bw_fd_release(t.in); bw_fd_release(t.out); bw_fd_release(t.err);
     bw_sb_destroy(&cwd);
-    return result || t.failed ? 1 : 0;
+    return result ? result : (t.failed ? 1 : 0);
 }
 
 #ifdef _WIN32

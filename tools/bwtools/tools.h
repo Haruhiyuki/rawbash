@@ -28,4 +28,11 @@ int tool_mkdir(Tool *t, int argc, char **argv);
 int tool_basename(Tool *t, int argc, char **argv);
 int tool_dirname(Tool *t, int argc, char **argv);
 int tool_ls(Tool *t, int argc, char **argv);
+int tool_rm(Tool *t, int argc, char **argv);
+int tool_cp(Tool *t, int argc, char **argv);
+int tool_mv(Tool *t, int argc, char **argv);
+int tool_touch(Tool *t, int argc, char **argv);
+int tool_rmdir(Tool *t, int argc, char **argv);
+int tool_realpath(Tool *t, int argc, char **argv);
+int tool_mktemp(Tool *t, int argc, char **argv);
 #endif
