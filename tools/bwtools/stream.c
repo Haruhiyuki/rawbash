@@ -8,10 +8,11 @@ int tool_cat(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: cat [OPTION]... [FILE]...\n  -n number output lines; read standard input if FILE is absent or -\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
-                if (a[j] != 'n') { diagnostic(t, a, "未知选项", 0); return 1; }
+                if (a[j] != 'n') { diagnostic(t, a, "invalid option", 0); return 1; }
                 number = true;
             }
         } else argv[count++] = a;
@@ -23,7 +24,7 @@ int tool_cat(Tool *t, int argc, char **argv)
         BwFd *fd = input(t, path);
         if (!fd) continue;
         if (bw_fd_same_file(fd, t->out)) {
-            diagnostic(t, path, "输入文件与输出文件相同", 0);
+            diagnostic(t, path, "input file is output file", 0);
             bw_fd_release(fd);
             continue;
         }
@@ -35,7 +36,7 @@ int tool_cat(Tool *t, int argc, char **argv)
                 if (start) {
                     BwStrBuf label = {0};
                     if (!bw_sb_appendf(&label, "%6" PRIu64 "\t", line++))
-                        diagnostic(t, path, "内存不足", ENOMEM);
+                        diagnostic(t, path, "memory exhausted", ENOMEM);
                     else emit(t, label.data, label.len);
                     bw_sb_destroy(&label);
                     start = false;
@@ -188,7 +189,7 @@ static void cut_stream(Tool *t, BwFd *fd, const char *path, Cut cut, bool head)
     free(r.data);
     return;
 oom:
-    diagnostic(t, path, "内存不足", ENOMEM);
+    diagnostic(t, path, "memory exhausted", ENOMEM);
     free(r.data);
 }
 
@@ -199,6 +200,7 @@ static int cut_command(Tool *t, int argc, char **argv, bool head)
     bool options = true, printed = false;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return head ? tool_help(t, "Usage: head [OPTION]... [FILE]...\n  -n NUM lines; -c NUM bytes; -q quiet headers; -v verbose headers\n  --help  display this help and exit\n") : tool_help(t, "Usage: tail [OPTION]... [FILE]...\n  -n NUM lines; -c NUM bytes; -q quiet headers; -v verbose headers\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             if (a[1] >= '0' && a[1] <= '9') {
@@ -216,7 +218,7 @@ static int cut_command(Tool *t, int argc, char **argv, bool head)
         } else argv[count++] = a;
         continue;
 bad:
-        diagnostic(t, a, "未知选项或非法计数", EINVAL);
+        diagnostic(t, a, "invalid option or count", EINVAL);
         return 1;
     }
     for (int i = 0; i < (count ? count : 1) && !t->output_failed; ++i) {
@@ -293,7 +295,7 @@ static void print_counts(Tool *t, Counts c, unsigned flags, const char *name)
     }
     if (name) ok = ok && bw_sb_appendf(&line, " %s", name);
     if (ok && bw_sb_push_char(&line, '\n')) emit(t, line.data, line.len);
-    else diagnostic(t, name, "内存不足", ENOMEM);
+    else diagnostic(t, name, "memory exhausted", ENOMEM);
     bw_sb_destroy(&line);
 }
 
@@ -305,11 +307,12 @@ int tool_wc(Tool *t, int argc, char **argv)
     const char *opts = "lwmcL";
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: wc [-lwmcL] [FILE]...\n  -l lines; -w words; -m characters; -c bytes; -L maximum line length\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
                 const char *p = strchr(opts, a[j]);
-                if (!p) { diagnostic(t, a, "未知选项", 0); return 1; }
+                if (!p) { diagnostic(t, a, "invalid option", 0); return 1; }
                 flags |= 1u << (unsigned)(p - opts);
             }
         } else argv[count++] = a;

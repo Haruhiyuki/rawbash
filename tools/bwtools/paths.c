@@ -57,13 +57,13 @@ bool make_directory(Tool *t, const char *path, bool parents)
     int e = 0;
     if (!parents) {
         if (bw_pal_mkdir(t->cwd, path, &e)) return true;
-        diagnostic(t, path, "创建目录失败", e);
+        diagnostic(t, path, "cannot create directory", e);
         return false;
     }
     BwStrBuf full = {0};
     bool ok = false;
     if (!*path || !bw_pal_resolve_path(t->cwd, path, &full)) {
-        diagnostic(t, path, "无效目录", EINVAL);
+        diagnostic(t, path, "invalid directory", EINVAL);
         goto done;
     }
     size_t root = root_length(full.data);
@@ -74,7 +74,7 @@ bool make_directory(Tool *t, const char *path, bool parents)
         if (i > root && !bw_pal_mkdir(t->cwd, full.data, &e)) {
             BwStat st;
             if (!bw_pal_stat(t->cwd, full.data, true, &st) || !st.is_dir) {
-                diagnostic(t, full.data, "创建目录失败", e);
+                diagnostic(t, full.data, "cannot create directory", e);
                 goto done;
             }
         }
@@ -82,7 +82,7 @@ bool make_directory(Tool *t, const char *path, bool parents)
     }
     BwStat st;
     ok = bw_pal_stat(t->cwd, full.data, true, &st) && st.is_dir;
-    if (!ok) diagnostic(t, path, "不是目录", ENOTDIR);
+    if (!ok) diagnostic(t, path, "Not a directory", ENOTDIR);
 done:
     bw_sb_destroy(&full);
     return ok;
@@ -94,18 +94,19 @@ int tool_mkdir(Tool *t, int argc, char **argv)
     bool parents = false, options = true;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: mkdir [-p] DIRECTORY...\n  -p create missing parent directories\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
-                if (a[j] != 'p') { diagnostic(t, a, "未知选项", 0); return 1; }
+                if (a[j] != 'p') { diagnostic(t, a, "invalid option", 0); return 1; }
                 parents = true;
             }
         } else {
-            if (!*a) { diagnostic(t, a, "空目录名", EINVAL); return 1; }
+            if (!*a) { diagnostic(t, a, "empty directory name", EINVAL); return 1; }
             argv[count++] = a;
         }
     }
-    if (!count) { diagnostic(t, NULL, "缺少目录", 0); return 1; }
+    if (!count) { diagnostic(t, NULL, "missing operand", 0); return 1; }
     for (int i = 0; i < count; ++i) make_directory(t, argv[i], parents);
     return t->failed;
 }
@@ -145,6 +146,7 @@ int tool_basename(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: basename NAME [SUFFIX] | -a NAME...\n  -a multiple names; -s SUFFIX remove suffix; -z NUL terminator\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
@@ -153,14 +155,14 @@ int tool_basename(Tool *t, int argc, char **argv)
                 else if (a[j] == 's') {
                     if (a[j + 1]) suffix = a + j + 1;
                     else if (++i < argc) suffix = argv[i];
-                    else { diagnostic(t, a, "缺少后缀", 0); return 1; }
+                    else { diagnostic(t, a, "missing suffix", 0); return 1; }
                     all = true;
                     break;
-                } else { diagnostic(t, a, "未知选项", 0); return 1; }
+                } else { diagnostic(t, a, "invalid option", 0); return 1; }
             }
         } else argv[count++] = a;
     }
-    if (!count || (!all && count > 2)) { diagnostic(t, NULL, "参数数量错误", 0); return 1; }
+    if (!count || (!all && count > 2)) { diagnostic(t, NULL, "wrong number of operands", 0); return 1; }
     if (!all && count == 2) suffix = argv[--count];
     for (int i = 0; i < count; ++i) basename_one(t, argv[i], suffix, zero);
     return t->failed;
@@ -214,15 +216,16 @@ int tool_dirname(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: dirname [-z] NAME...\n  -z end each output with NUL\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
-                if (a[j] != 'z') { diagnostic(t, a, "未知选项", 0); return 1; }
+                if (a[j] != 'z') { diagnostic(t, a, "invalid option", 0); return 1; }
                 zero = true;
             }
         } else argv[count++] = a;
     }
-    if (!count) { diagnostic(t, NULL, "缺少路径", 0); return 1; }
+    if (!count) { diagnostic(t, NULL, "missing operand", 0); return 1; }
     for (int i = 0; i < count; ++i) dirname_one(t, argv[i], zero);
     return t->failed;
 }

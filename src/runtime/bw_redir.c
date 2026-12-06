@@ -1,5 +1,6 @@
 #include "runtime/bw_internal.h"
 #include <stdio.h>
+#include <errno.h>
 
 static bool here(BwShell *sh, const BwRedir *r, int fd)
 {
@@ -73,9 +74,13 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *change
             else if (r->kind == BW_REDIR_RDWR) mode = BW_OPEN_RDWR;
             if (sh->opts.noclobber && (r->kind == BW_REDIR_OUT || r->kind == BW_REDIR_BOTH))
                 mode = BW_OPEN_WRITE_EXCL;
-            BwFd *f = ok ? bw_fd_open(sh->cwd, path, mode, NULL) : NULL;
-            if (!f) ok = false;
-            else {
+            int err=0;
+            BwFd *f = ok ? bw_fd_open(sh->cwd, path, mode, &err) : NULL;
+            if (!f) {
+                bw_ctx_printf_fd(sh,2,"%s: %s\n",path,strerror(err?err:EIO));
+                bw_sb_destroy(&target);
+                return false;
+            } else {
                 bw_ctx_set_fd(sh, fd, f);
                 if (r->kind == BW_REDIR_BOTH || r->kind == BW_REDIR_BOTH_APPEND) bw_ctx_set_fd(sh, 2, f);
                 bw_fd_release(f);
@@ -86,6 +91,6 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *change
     }
     return true;
 error:
-    if (!sh->expansion_fatal) bw_ctx_printf_fd(sh, 2, "重定向失败\n");
+    if (!sh->expansion_fatal) bw_ctx_printf_fd(sh, 2, "redirection failed\n");
     return false;
 }

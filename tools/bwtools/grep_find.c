@@ -127,7 +127,7 @@ static int next_line(Tool *t, Reader *r, const char *path, BwStrBuf *line)
         unsigned char *end = memchr(p, '\n', r->len-r->pos);
         size_t n = end ? (size_t)(end-p)+1 : r->len-r->pos;
         if (n > DATA_LIMIT-line->len || !bw_sb_append(line,p,n)) {
-            diagnostic(t,path,"行长度超限或内存不足",0); return -1;
+            diagnostic(t,path,"line exceeds memory limit",0); return -1;
         }
         r->pos += n;
         if (end) return 1;
@@ -166,13 +166,13 @@ static int grep_match(Tool *t, Grep *g, const char *s, size_t n, size_t off, BwR
             } else {
                 BwRegexStatus st=bwtools_regex_at(pat,s,n,start,g->nc,&m,1);
                 if (st==BW_REGEX_NOMATCH) break;
-                if (st!=BW_REGEX_MATCH) { diagnostic(t,pat,"正则语法错误或匹配超限",0); return -1; }
+                if (st!=BW_REGEX_MATCH) { diagnostic(t,pat,"invalid regular expression or match limit exceeded",0); return -1; }
                 if (g->word && !g->whole && (!m.start || !word_byte((unsigned char)s[m.start-1])) &&
                     m.end<n && word_byte((unsigned char)s[m.end])) {
                     BwRegexGroup shorter={0};
                     st=word_end(pat,s,n,m.start,g->nc,&shorter);
                     if (st==BW_REGEX_MATCH) m=shorter;
-                    else if (st!=BW_REGEX_NOMATCH) { diagnostic(t,pat,"整词匹配超限",0); return -1; }
+                    else if (st!=BW_REGEX_NOMATCH) { diagnostic(t,pat,"word match limit exceeded",0); return -1; }
                 }
             }
             if (m.start>=start && (!g->whole || (m.start==0 && m.end==n)) &&
@@ -199,7 +199,7 @@ static void grep_output(Tool *t, Grep *g, const char *path, bool pref,
     bool ok = (!pref || (bw_sb_append_cstr(&b,path)&&bw_sb_push_char(&b,sep))) &&
               (!g->line_no || bw_sb_appendf(&b,"%zu%c",no,sep));
     if (ok) { emit(t,b.data,b.len); emit(t,s,n); if (!n || s[n-1]!='\n') say(t,"\n"); }
-    else diagnostic(t,path,"内存不足",ENOMEM);
+    else diagnostic(t,path,"memory exhausted",ENOMEM);
     bw_sb_destroy(&b);
 }
 
@@ -214,7 +214,7 @@ static void grep_file(Tool *t, Grep *g, const char *path, bool prefix)
     BwStrBuf *ring=before ? calloc(before,sizeof(*ring)) : NULL;
     size_t no=0, hits=0, last=0, until=0, ring_bytes=0;
     int read_status=0;
-    if (before && !ring) { diagnostic(t,path,"内存不足",ENOMEM); goto done; }
+    if (before && !ring) { diagnostic(t,path,"memory exhausted",ENOMEM); goto done; }
     while (!t->output_failed && (hits<g->max || no<until) && (read_status=next_line(t,&r,path,&line))>0) {
         ++no;
         size_t n=line.len;
@@ -261,7 +261,7 @@ static void grep_file(Tool *t, Grep *g, const char *path, bool prefix)
             ring_bytes-=b->cap;
             bw_sb_destroy(b);
             if (line.len>DATA_LIMIT-ring_bytes || !bw_sb_append(b,line.data,line.len) ||
-                b->cap>DATA_LIMIT-ring_bytes) { diagnostic(t,path,"上下文缓存超限或内存不足",0); break; }
+                b->cap>DATA_LIMIT-ring_bytes) { diagnostic(t,path,"context buffer exceeds memory limit",0); break; }
             ring_bytes+=b->cap;
         }
     }
@@ -270,7 +270,7 @@ static void grep_file(Tool *t, Grep *g, const char *path, bool prefix)
         else if (g->count && !g->list && !g->unlist) {
             BwStrBuf b={0};
             if ((!prefix || bw_sb_appendf(&b,"%s:",path)) && bw_sb_appendf(&b,"%zu\n",hits)) emit(t,b.data,b.len);
-            else diagnostic(t,path,"内存不足",ENOMEM);
+            else diagnostic(t,path,"memory exhausted",ENOMEM);
             bw_sb_destroy(&b);
         }
     }
@@ -291,7 +291,7 @@ static bool collect_name(const char *name, bool dir, void *ud)
 static bool directory(Tool *t, const char *path, Directory *d)
 {
     if (!bw_pal_readdir(t->cwd,path,collect_name,d) || d->failed) {
-        diagnostic(t,path,"读取目录失败",0); return false;
+        diagnostic(t,path,"cannot read directory",0); return false;
     }
     return true;
 }
@@ -301,20 +301,20 @@ static void grep_walk(Tool *t, Grep *g, const char *path, bool prefix, unsigned 
 
     BwStat st;
     if (!strcmp(path,"-")) { grep_file(t,g,path,prefix); return; }
-    if (!bw_pal_stat(t->cwd,path,false,&st)) { diagnostic(t,path,"无法读取属性",0); return; }
+    if (!bw_pal_stat(t->cwd,path,false,&st)) { diagnostic(t,path,"cannot access file",0); return; }
     if (st.is_symlink) {
         if (g->recursive && !g->follow) return;
-        if (!bw_pal_stat(t->cwd,path,true,&st)) { diagnostic(t,path,"无法读取链接目标",0); return; }
+        if (!bw_pal_stat(t->cwd,path,true,&st)) { diagnostic(t,path,"cannot access link target",0); return; }
     }
     if (!st.is_dir) {
         if (!depth || st.is_regular) grep_file(t,g,path,prefix);
         return;
     }
-    if (!g->recursive || depth>=64) { diagnostic(t,path,"目录或递归深度超限",0); return; }
+    if (!g->recursive || depth>=64) { diagnostic(t,path,"is a directory or recursion depth exceeded",0); return; }
     Directory d={0};
     if (directory(t,path,&d)) for (size_t i=0;i<d.names.count && !t->output_failed;++i) {
         BwStrBuf child={0};
-        if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"内存不足",ENOMEM);
+        if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
         else grep_walk(t,g,child.data,g->prefix>=0,depth+1);
         bw_sb_destroy(&child);
 
@@ -328,6 +328,7 @@ int tool_grep(Tool *t, int argc, char **argv)
     bool opts=true; int files=0; int result=2;
     for (int i=0;i<argc;++i) {
         const char *a=argv[i];
+        if (opts && !strcmp(a, "--help")) { bw_strlist_destroy(&g.pats); return tool_help(t, "Usage: grep [OPTION]... PATTERN [FILE]...\n  -E extended regex; -F fixed strings; -i ignore case; -n line number; -v invert\n  -r/-R recursive; -e PATTERN; -A/-B/-C N context; -q quiet; -c count; -l filenames\n  --help  display this help and exit\n"); }
         if (opts && !strcmp(a,"--")) { opts=false; continue; }
         if (opts && a[0]=='-' && a[1]) {
             for (size_t k=1;a[k];++k) {
@@ -390,8 +391,8 @@ int tool_grep(Tool *t, int argc, char **argv)
     }
     result=t->failed ? 2 : g.matched ? 0 : 1;
     goto done;
-syntax: diagnostic(t,NULL,"选项、参数或正则语法错误",0); goto done;
-oom: diagnostic(t,NULL,"内存不足",ENOMEM);
+syntax: diagnostic(t,NULL,"invalid option, argument or regular expression",0); goto done;
+oom: diagnostic(t,NULL,"memory exhausted",ENOMEM);
 done: bw_strlist_destroy(&g.pats); return result;
 }
 
@@ -471,13 +472,13 @@ static int execute(Tool *t,char **a,size_t n,bool echo_fallback,bool empty_stdin
     int err=0, rc=126;
     BwFd *empty=NULL;
     const char **actual=NULL;
-    if (env.failed) { diagnostic(t,a[0],"环境内存不足",ENOMEM); goto done; }
+    if (env.failed) { diagnostic(t,a[0],"environment memory exhausted",ENOMEM); goto done; }
     BwExeKind kind=bw_pal_find_exe(t->cwd,a[0],env_get(&env,"PATH"),env_get(&env,"PATHEXT"),&exe,&interp,&arg,&err);
     if (!kind) {
         if (echo_fallback && err==ENOENT) {
             for (size_t i=1;i<n;++i) { if (i>1) say(t," "); say(t,a[i]); }
             say(t,"\n"); rc=t->output_failed?1:0;
-        } else { diagnostic(t,a[0],"无法解析可执行程序",err); rc=err==ENOENT?127:126; }
+        } else { diagnostic(t,a[0],"cannot locate executable",err); rc=err==ENOENT?127:126; }
         goto done;
     }
     if (kind==BW_EXE_BATCH) {
@@ -492,14 +493,14 @@ static int execute(Tool *t,char **a,size_t n,bool echo_fallback,bool empty_stdin
     }
     if (empty_stdin) {
         empty=bw_fd_temp_readonly("",0,&err);
-        if (!empty) { diagnostic(t,a[0],"无法创建空输入",err); goto done; }
+        if (!empty) { diagnostic(t,a[0],"cannot create empty input",err); goto done; }
     }
 #ifdef _WIN32
     if (kind==BW_EXE_SHEBANG) {
         BwStrBuf ip={0}, ii={0}, ia={0};
         BwExeKind ik=bw_pal_find_exe(t->cwd,interp.data,env_get(&env,"PATH"),env_get(&env,"PATHEXT"),&ip,&ii,&ia,&err);
         if (ik!=BW_EXE_NATIVE) {
-            diagnostic(t,a[0],"无法解析脚本解释器",err);
+            diagnostic(t,a[0],"cannot locate script interpreter",err);
             bw_sb_destroy(&ip); bw_sb_destroy(&ii); bw_sb_destroy(&ia); goto done;
         }
         size_t m=n+1+(arg.len!=0);
@@ -513,21 +514,21 @@ static int execute(Tool *t,char **a,size_t n,bool echo_fallback,bool empty_stdin
             BwSpawnOpts o={ip.data,actual,m,t->cwd,env.items,env.n,empty?empty:t->in,t->out,t->err,NULL,false};
             BwProc *p=bw_pal_spawn(&o,&err);
             if (p) {
-                if (!bw_pal_wait(p,NULL,&rc,&err)) { rc=126; diagnostic(t,a[0],"等待进程失败",err); }
+                if (!bw_pal_wait(p,NULL,&rc,&err)) { rc=126; diagnostic(t,a[0],"cannot wait for process",err); }
                 else rc=rc==255?124:rc?123:0;
                 bw_pal_proc_destroy(p);
             }
-            else { rc=err==E2BIG?-2:err==ENOENT?127:126; if (rc!=-2) diagnostic(t,a[0],"启动失败",err); }
-        } else diagnostic(t,a[0],"内存不足",ENOMEM);
+            else { rc=err==E2BIG?-2:err==ENOENT?127:126; if (rc!=-2) diagnostic(t,a[0],"cannot execute",err); }
+        } else diagnostic(t,a[0],"memory exhausted",ENOMEM);
         bw_sb_destroy(&ip); bw_sb_destroy(&ii); bw_sb_destroy(&ia); goto done;
     }
 #endif
     {
         BwSpawnOpts o={exe.data,(const char *const *)a,n,t->cwd,env.items,env.n,empty?empty:t->in,t->out,t->err,NULL,kind==BW_EXE_BATCH};
         BwProc *p=bw_pal_spawn(&o,&err);
-        if (!p) { rc=err==E2BIG?-2:err==ENOENT?127:126; if (rc!=-2) diagnostic(t,a[0],"启动失败",err); }
+        if (!p) { rc=err==E2BIG?-2:err==ENOENT?127:126; if (rc!=-2) diagnostic(t,a[0],"cannot execute",err); }
         else {
-            if (!bw_pal_wait(p,NULL,&rc,&err)) { rc=126; diagnostic(t,a[0],"等待进程失败",err); }
+            if (!bw_pal_wait(p,NULL,&rc,&err)) { rc=126; diagnostic(t,a[0],"cannot wait for process",err); }
             else rc=rc==255?124:rc?123:0;
             bw_pal_proc_destroy(p);
         }
@@ -541,7 +542,7 @@ static int execute_batch(Tool *t, char **a, size_t fixed, size_t count, bool ech
 {
     int rc=execute(t,a,fixed+count,echo_fallback,empty_stdin);
     if (rc!=-2) return rc;
-    if (count<=1) { diagnostic(t,a[0],"单项命令参数超限",E2BIG); return 126; }
+    if (count<=1) { diagnostic(t,a[0],"single argument exceeds command size limit",E2BIG); return 126; }
     size_t half=count/2;
     rc=execute_batch(t,a,fixed,half,echo_fallback,empty_stdin);
     if (rc==124 || rc==126 || rc==127) return rc;
@@ -714,7 +715,7 @@ static bool batch_flush(Tool *t,FindNode *n)
         memcpy(a+n->nc,n->pending.items,n->pending.count*sizeof(*a));
         ok=execute_batch(t,a,n->nc,n->pending.count,false,false)==0; free(a);
     }
-    if (!ok) diagnostic(t,NULL,"批量命令执行失败",0);
+    if (!ok) diagnostic(t,NULL,"batched command failed",0);
     bw_strlist_destroy(&n->pending); n->cost=args_cost(n->cmd,n->nc);
     return ok;
 }
@@ -750,7 +751,7 @@ static bool eval_find(Tool *t,FindNode *n,const char *path,const char *base,cons
             if (st->is_symlink) return false;
             if (st->is_dir) {
                 bool any=false;
-                if (!bw_pal_readdir(t->cwd,path,any_entry,&any)) { diagnostic(t,path,"读取目录失败",0); return false; }
+                if (!bw_pal_readdir(t->cwd,path,any_entry,&any)) { diagnostic(t,path,"cannot read directory",0); return false; }
                 return !any;
             }
             return st->is_regular && !st->size;
@@ -764,19 +765,19 @@ static bool eval_find(Tool *t,FindNode *n,const char *path,const char *base,cons
                 ok=replace_all(&b,n->cmd[i],"{}",path,ARG_LIMIT-args_cost(a.items,a.count)) && bw_strlist_push(&a,b.data,b.len);
                 bw_sb_destroy(&b);
             }
-            if (!ok || args_cost(a.items,a.count)>ARG_LIMIT) { diagnostic(t,path,"命令参数超限或内存不足",0); ok=false; }
+            if (!ok || args_cost(a.items,a.count)>ARG_LIMIT) { diagnostic(t,path,"command arguments exceed memory limit",0); ok=false; }
             else {
                 int rc=execute(t,a.items,a.count,false,false);
-                if (rc==-2) diagnostic(t,path,"命令参数超限",E2BIG);
+                if (rc==-2) diagnostic(t,path,"argument list too long",E2BIG);
                 ok=rc==0;
             }
             bw_strlist_destroy(&a); return ok;
         }
         case FN_BATCH: {
             size_t cost=arg_cost(path);
-            if (cost>ARG_LIMIT-args_cost(n->cmd,n->nc)) { diagnostic(t,path,"命令参数超限",0); return false; }
+            if (cost>ARG_LIMIT-args_cost(n->cmd,n->nc)) { diagnostic(t,path,"argument list too long",0); return false; }
             if (cost>ARG_LIMIT-n->cost) (void)batch_flush(t,n);
-            if (!bw_strlist_push(&n->pending,path,strlen(path))) { diagnostic(t,path,"内存不足",ENOMEM); return false; }
+            if (!bw_strlist_push(&n->pending,path,strlen(path))) { diagnostic(t,path,"memory exhausted",ENOMEM); return false; }
             n->cost+=cost; return true;
         }
     }
@@ -785,24 +786,24 @@ static bool eval_find(Tool *t,FindNode *n,const char *path,const char *base,cons
 static void walk_find(Tool *t,FindParser *p,FindNode *n,const char *path,size_t depth)
 {
     BwStat st;
-    if (!bw_pal_stat(t->cwd,path,false,&st)) { diagnostic(t,path,"无法读取属性",0); return; }
+    if (!bw_pal_stat(t->cwd,path,false,&st)) { diagnostic(t,path,"cannot access file",0); return; }
     const char *base=path;
     for (const char *s=path;*s;++s) if (separator(*s) && s[1]) base=s+1;
     BwStrBuf b={0};
     size_t len=strlen(base);
     while (len>1 && separator(base[len-1])) --len;
-    if (!bw_sb_append(&b,base,len)) { diagnostic(t,path,"内存不足",ENOMEM); return; }
+    if (!bw_sb_append(&b,base,len)) { diagnostic(t,path,"memory exhausted",ENOMEM); return; }
     bool prune=false;
     if (depth>=p->min && eval_find(t,n,path,b.data,&st,&prune) && !p->action) {
         say(t,path); say(t,"\n");
     }
     bw_sb_destroy(&b);
     if (prune || !st.is_dir || st.is_symlink || depth>=p->max || t->output_failed) return;
-    if (depth>=64) { diagnostic(t,path,"递归深度超限",0); return; }
+    if (depth>=64) { diagnostic(t,path,"recursion depth exceeded",0); return; }
     Directory d={0};
     if (directory(t,path,&d)) for (size_t i=0;i<d.names.count && !t->output_failed;++i) {
         BwStrBuf child={0};
-        if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"内存不足",ENOMEM);
+        if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
         else walk_find(t,p,n,child.data,depth+1);
         bw_sb_destroy(&child);
     }
@@ -810,12 +811,13 @@ static void walk_find(Tool *t,FindParser *p,FindNode *n,const char *path,size_t 
 }
 int tool_find(Tool *t,int argc,char **argv)
 {
+    if (argc && !strcmp(argv[0], "--help")) return tool_help(t, "Usage: find [PATH]... [EXPRESSION]\n  -name PATTERN; -type f/d; -maxdepth N; -print/-print0; -exec COMMAND ;\n  --help  display this help and exit\n");
     int start=0;
     if (argc && !strcmp(argv[0],"--")) { ++argv; --argc; }
     while (start<argc && argv[start][0]!='-' && strcmp(argv[start],"!") && strcmp(argv[start],"(") && strcmp(argv[start],")")) ++start;
     FindParser p={.t=t,.argv=argv,.argc=argc,.pos=start,.max=SIZE_MAX};
     FindNode *n=start==argc?new_node(&p,FN_TRUE):parse_or(&p,0);
-    if (p.bad || !n || p.pos!=argc) diagnostic(t,NULL,"未知谓词或残缺表达式",0);
+    if (p.bad || !n || p.pos!=argc) diagnostic(t,NULL,"unknown predicate or incomplete expression",0);
     else {
         if (!start) walk_find(t,&p,n,".",0);
         else for (int i=0;i<start;++i) walk_find(t,&p,n,argv[i],0);
@@ -850,6 +852,7 @@ int tool_xargs(Tool *t,int argc,char **argv)
     const char *repl=NULL;
     for (;i<argc;++i) {
         const char *a=argv[i];
+        if (!strcmp(a, "--help")) { return tool_help(t, "Usage: xargs [OPTION]... [COMMAND [ARG]...]\n  -0 NUL input; -d DELIM separator; -r skip empty input; -n N max arguments; -I REPL replace; -s N size limit\n  --help  display this help and exit\n"); }
         if (!strcmp(a,"--")) { ++i; break; }
         if (a[0]!='-' || !a[1]) break;
         if (!strcmp(a,"--no-run-if-empty")) { noempty=true; continue; }
@@ -913,8 +916,8 @@ int tool_xargs(Tool *t,int argc,char **argv)
                 bw_sb_destroy(&b);
             }
             int rc=1;
-            if (!ok || args_cost(a.items,a.count)>limit) diagnostic(t,NULL,"替换后参数超限或内存不足",0);
-            else { rc=execute(t,a.items,a.count,i==argc,true); if (rc==-2) { diagnostic(t,NULL,"命令参数超限",E2BIG); rc=126; } }
+            if (!ok || args_cost(a.items,a.count)>limit) diagnostic(t,NULL,"substituted arguments exceed memory limit",0);
+            else { rc=execute(t,a.items,a.count,i==argc,true); if (rc==-2) { diagnostic(t,NULL,"argument list too long",E2BIG); rc=126; } }
             bw_strlist_destroy(&a);
             if (rc==124 || rc==126 || rc==127) { result=rc; break; }
             if (rc) result=123;
@@ -928,10 +931,10 @@ int tool_xargs(Tool *t,int argc,char **argv)
                 if (c>limit-cost) break;
                 cost+=c; ++end;
             }
-            if (end==k && k<tokens.count) { diagnostic(t,NULL,"单个参数超限",0); result=1; break; }
+            if (end==k && k<tokens.count) { diagnostic(t,NULL,"argument too long",0); result=1; break; }
             size_t n=nc+end-k;
             char **a=malloc(n*sizeof(*a));
-            if (!a) { diagnostic(t,NULL,"内存不足",ENOMEM); result=1; break; }
+            if (!a) { diagnostic(t,NULL,"memory exhausted",ENOMEM); result=1; break; }
             memcpy(a,cmd,nc*sizeof(*a));
             if (end>k) memcpy(a+nc,tokens.items+k,(end-k)*sizeof(*a));
             int rc=execute_batch(t,a,nc,end-k,i==argc,true); free(a);
@@ -941,7 +944,7 @@ int tool_xargs(Tool *t,int argc,char **argv)
         } while (k<tokens.count);
     }
     goto done_x;
-input_error: diagnostic(t,NULL,"输入格式错误、超限或内存不足",0); result=1;
+input_error: diagnostic(t,NULL,"invalid input or input exceeds memory limit",0); result=1;
 done_x: bw_sb_destroy(&token); bw_strlist_destroy(&tokens); return result;
-syntax: diagnostic(t,NULL,"未知选项或参数错误",0); return 1;
+syntax: diagnostic(t,NULL,"invalid option or argument",0); return 1;
 }

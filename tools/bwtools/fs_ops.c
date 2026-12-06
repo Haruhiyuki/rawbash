@@ -10,12 +10,13 @@ typedef struct {
 
 /* 完整解析选项后才允许任何文件系统副作用；参数表由调用者提供。 */
 static int parse_options(Tool *t, int argc, char **argv, const char *allowed,
-                         char target_option, FsOptions *o)
+                         char target_option, FsOptions *o, const char *usage)
 {
     int count = 0;
     bool options = true;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) return tool_help(t, usage) ? -1 : -2;
         if (options && !strcmp(a, "--")) { options = false; continue; }
         if (!options || a[0] != '-' || !a[1]) {
             argv[count++] = a;
@@ -24,13 +25,13 @@ static int parse_options(Tool *t, int argc, char **argv, const char *allowed,
         for (size_t j = 1; a[j]; ++j) {
             char c = a[j];
             if (!strchr(allowed, c)) {
-                diagnostic(t, a, "未知选项", 0);
+                diagnostic(t, a, "invalid option", 0);
                 return -1;
             }
             if (target_option && c == target_option) {
                 const char *value = a[j + 1] ? a + j + 1 : (++i < argc ? argv[i] : NULL);
                 if (!value || !*value || !strcmp(value, "--") || o->target) {
-                    diagnostic(t, a, "缺少目标目录或重复指定", EINVAL);
+                    diagnostic(t, a, "missing or duplicate target directory", EINVAL);
                     return -1;
                 }
                 o->target = value;
@@ -137,7 +138,7 @@ static bool guard_delete(Tool *t, const char *path)
     bool ok = !protected_path(path) &&
         bw_pal_resolve_path(t->cwd, path, &full) && !protected_path(full.data);
     bw_sb_destroy(&full);
-    if (!ok) diagnostic(t, path, "拒绝操作根目录、点目录或无效路径", EINVAL);
+    if (!ok) diagnostic(t, path, "refusing to operate on root, dot directory or invalid path", EINVAL);
     return ok;
 }
 
@@ -191,11 +192,11 @@ static bool remove_one(Tool *t, const char *path, const FsOptions *o, unsigned d
     bool ok;
     if (o->recursive) {
         ok = bw_pal_remove_tree(t->cwd, path, o->force, o->verbose ? removed_path : NULL, t, &e);
-        if (!ok) diagnostic(t, path, "递归删除失败", e);
+        if (!ok) diagnostic(t, path, "cannot remove recursively", e);
         return ok;
     }
     if (depth >= FS_MAX_DEPTH) {
-        diagnostic(t, path, "超出递归深度限制", EINVAL);
+        diagnostic(t, path, "recursion depth limit exceeded", EINVAL);
         return false;
     }
     if (!bw_pal_stat(t->cwd, path, false, &st)) {
@@ -205,13 +206,13 @@ static bool remove_one(Tool *t, const char *path, const FsOptions *o, unsigned d
         ok = bw_pal_unlink(t->cwd, path, o->force && st.is_regular, &e);
     } else {
         if (!o->recursive && !o->empty_dir) {
-            diagnostic(t, path, "是目录，需要 -r 或 -d", EISDIR);
+            diagnostic(t, path, "is a directory; use -r or -d", EISDIR);
             return false;
         }
         ok = bw_pal_rmdir(t->cwd, path, &e);
     }
     if (!ok && o->force && e == ENOENT) return true;
-    if (!ok) diagnostic(t, path, "删除失败", e);
+    if (!ok) diagnostic(t, path, "cannot remove", e);
     else if (o->verbose) show_path(t, path, false);
     return ok;
 }
@@ -219,9 +220,9 @@ static bool remove_one(Tool *t, const char *path, const FsOptions *o, unsigned d
 int tool_rm(Tool *t, int argc, char **argv)
 {
     FsOptions o = {0};
-    int n = parse_options(t, argc, argv, "frRdv", 0, &o);
-    if (n < 0) return 1;
-    if (!n && !o.force) { diagnostic(t, NULL, "缺少路径", 0); return 1; }
+    int n = parse_options(t, argc, argv, "frRdv", 0, &o, "Usage: rm [-frRdv] FILE...\n  -f ignore missing files; -r/-R recursive; -d remove empty directories; -v verbose\n  --help  display this help and exit\n");
+    if (n < 0) return n == -2 ? 0 : 1;
+    if (!n && !o.force) { diagnostic(t, NULL, "missing operand", 0); return 1; }
     /* 所有请求根路径均预检，避免前项已删除才发现危险后项。 */
     for (int i = 0; i < n; ++i) if (!guard_delete(t, argv[i])) return 1;
     for (int i = 0; i < n; ++i) (void)remove_one(t, argv[i], &o, 0);
@@ -274,13 +275,13 @@ static bool safe_copy_dir(Tool *t, const char *src, const char *dst)
     bool ok = false;
     if (!bw_pal_realpath(t->cwd, src, true, &origin, &e) ||
         !bw_pal_resolve_path(t->cwd, dst, &target)) {
-        diagnostic(t, src, "无法校验复制路径", e);
+        diagnostic(t, src, "cannot verify copy path", e);
         goto done;
     }
     do {
         if (bw_pal_realpath(t->cwd, target.data, true, &canonical, &e)) {
             if (same_or_below(origin.data, canonical.data)) {
-                diagnostic(t, dst, "不能将目录复制到自身或子目录", EINVAL);
+                diagnostic(t, dst, "cannot copy a directory into itself", EINVAL);
                 goto done;
             }
             ok = true;
@@ -288,7 +289,7 @@ static bool safe_copy_dir(Tool *t, const char *src, const char *dst)
         }
         if (e != ENOENT && e != ENOTDIR) break;
     } while (parent_path(&target));
-    if (!ok) diagnostic(t, dst, "无法校验目标父目录", e);
+    if (!ok) diagnostic(t, dst, "cannot verify destination parent", e);
 done:
     bw_sb_destroy(&origin);
     bw_sb_destroy(&target);
@@ -302,7 +303,7 @@ static bool copy_child(const char *name, bool is_dir, void *userdata)
     Walk *w = userdata;
     BwStrBuf s = {0}, d = {0};
     bool ok = child_path(&s, w->src, name) && child_path(&d, w->dst, name);
-    if (!ok) diagnostic(w->t, w->src, "内存不足", ENOMEM);
+    if (!ok) diagnostic(w->t, w->src, "memory exhausted", ENOMEM);
     else ok = copy_one(w->t, s.data, d.data, w->options, w->depth + 1);
     bw_sb_destroy(&s);
     bw_sb_destroy(&d);
@@ -351,12 +352,12 @@ static bool copy_file(Tool *t, const char *src, const char *dst, bool exists, co
     BwFd *in = bw_fd_open_raw(t->cwd, src, BW_OPEN_READ, &e);
     BwFd *out = NULL;
     bool ok = false;
-    if (!in) { diagnostic(t, src, "打开源失败", e); goto done; }
+    if (!in) { diagnostic(t, src, "cannot open source", e); goto done; }
     if (exists && o->no_clobber) {
         BwFd *check = bw_fd_open_raw(t->cwd, dst, BW_OPEN_READ, NULL);
         bool same = check && bw_fd_same_file(in, check);
         bw_fd_release(check);
-        if (same) diagnostic(t, dst, "源与目标是同一文件", EINVAL);
+        if (same) diagnostic(t, dst, "source and destination are the same file", EINVAL);
         else ok = true;
         goto done;
     }
@@ -368,28 +369,28 @@ static bool copy_file(Tool *t, const char *src, const char *dst, bool exists, co
         bool distinct = check && !bw_fd_same_file(in, check);
         bool removed = distinct && bw_pal_unlink_same_file(t->cwd, dst, check, true, &e);
         bw_fd_release(check);
-        if (!distinct) { diagnostic(t, dst, "无法确认目标与源不同", EINVAL); goto done; }
+        if (!distinct) { diagnostic(t, dst, "cannot verify source and destination are distinct", EINVAL); goto done; }
         if (removed) out = bw_fd_open_raw(t->cwd, dst, BW_OPEN_WRITE_EXCL, &e);
     }
-    if (!out) { diagnostic(t, dst, "打开目标失败", e); goto done; }
-    if (bw_fd_same_file(in, out)) { diagnostic(t, dst, "源与目标是同一文件", EINVAL); goto done; }
-    if (!bw_fd_truncate(out, &e)) { diagnostic(t, dst, "截断目标失败", e); goto done; }
+    if (!out) { diagnostic(t, dst, "cannot open destination", e); goto done; }
+    if (bw_fd_same_file(in, out)) { diagnostic(t, dst, "source and destination are the same file", EINVAL); goto done; }
+    if (!bw_fd_truncate(out, &e)) { diagnostic(t, dst, "cannot truncate destination", e); goto done; }
     unsigned char buf[16384];
     for (;;) {
         ptrdiff_t n = bw_fd_read(in, buf, sizeof(buf), &e);
-        if (n < 0) { diagnostic(t, src, "读取失败", e); goto done; }
+        if (n < 0) { diagnostic(t, src, "read error", e); goto done; }
         if (!n) break;
         size_t pos = 0;
         while (pos < (size_t)n) {
             ptrdiff_t written = bw_fd_write(out, buf + pos, (size_t)n - pos, &e);
-            if (written <= 0) { diagnostic(t, dst, "写入失败", e); goto done; }
+            if (written <= 0) { diagnostic(t, dst, "write error", e); goto done; }
             pos += (size_t)written;
         }
     }
     if (o->moving) {
         bw_fd_release(out); out = NULL;
         if (!bw_pal_unlink_same_file(t->cwd, src, in, false, &e)) {
-            diagnostic(t, src, "源身份变化或删除失败，保留剩余源项", e); goto done;
+            diagnostic(t, src, "source changed or removal failed; remaining source entries preserved", e); goto done;
         }
     }
     ok = true;
@@ -404,48 +405,48 @@ static bool copy_one(Tool *t, const char *src, const char *dst, const FsOptions 
 {
     BwStat s, d;
     if (depth >= FS_MAX_DEPTH) {
-        diagnostic(t, src, "超出递归深度限制", EINVAL);
+        diagnostic(t, src, "recursion depth limit exceeded", EINVAL);
         return false;
     }
     if (!bw_pal_stat(t->cwd, src, false, &s)) {
-        diagnostic(t, src, "无法访问源", 0);
+        diagnostic(t, src, "cannot stat source", 0);
         return false;
     }
     /* PAL 没有复制链接原语：明确拒绝，绝不进入链接或 Junction。 */
     if (s.is_symlink || (!s.is_dir && !s.is_regular)) {
-        diagnostic(t, src, "不支持复制符号链接或特殊文件", EINVAL);
+        diagnostic(t, src, "cannot copy symbolic link or special file", EINVAL);
         return false;
     }
     bool exists = bw_pal_stat(t->cwd, dst, false, &d);
     if (exists && o->exclusive) {
-        diagnostic(t, dst, "跨卷移动目标已存在", EEXIST);
+        diagnostic(t, dst, "cross-volume move destination exists", EEXIST);
         return false;
     }
     if (exists && (d.is_symlink || (!d.is_dir && !d.is_regular))) {
         if (o->no_clobber && !s.is_dir) return true;
-        diagnostic(t, dst, "拒绝覆盖符号链接或特殊文件", EINVAL);
+        diagnostic(t, dst, "refusing to overwrite symbolic link or special file", EINVAL);
         return false;
     }
     if (!s.is_dir) {
-        if (exists && d.is_dir) { diagnostic(t, dst, "目标是目录", EISDIR); return false; }
+        if (exists && d.is_dir) { diagnostic(t, dst, "destination is a directory", EISDIR); return false; }
         return copy_file(t, src, dst, exists, o);
     }
-    if (!o->recursive) { diagnostic(t, src, "复制目录需要 -r", EISDIR); return false; }
+    if (!o->recursive) { diagnostic(t, src, "omitting directory (use -r)", EISDIR); return false; }
     if (!safe_copy_dir(t, src, dst)) return false;
-    if (exists && !d.is_dir) { diagnostic(t, dst, "目标不是目录", ENOTDIR); return false; }
+    if (exists && !d.is_dir) { diagnostic(t, dst, "destination is not a directory", ENOTDIR); return false; }
     if (!exists) {
         int e = 0;
-        if (!bw_pal_mkdir(t->cwd, dst, &e)) { diagnostic(t, dst, "创建目录失败", e); return false; }
+        if (!bw_pal_mkdir(t->cwd, dst, &e)) { diagnostic(t, dst, "cannot create directory", e); return false; }
         if (o->verbose) show_pair(t, src, dst);
     }
     Walk w = {t, o, src, dst, depth, true};
     if (!(o->moving ? move_children(t, &w) : bw_pal_readdir(t->cwd, src, copy_child, &w))) {
-        diagnostic(t, src, "读取目录失败", 0);
+        diagnostic(t, src, "cannot read directory", 0);
         return false;
     }
     if (w.ok && o->moving) {
         int e = 0;
-        if (!bw_pal_rmdir(t->cwd, src, &e)) { diagnostic(t, src, "源目录非空或删除失败，保留剩余项", e); return false; }
+        if (!bw_pal_rmdir(t->cwd, src, &e)) { diagnostic(t, src, "cannot remove source directory; remaining entries preserved", e); return false; }
     }
     return w.ok;
 }
@@ -463,7 +464,7 @@ static bool destination(Tool *t, BwStrBuf *out, const char *src, const char *dst
     size_t start = end;
     while (start > root && !native_slash(src[start - 1])) --start;
     if (end == start || (end - start == 2 && !memcmp(src + start, "..", 2))) {
-        diagnostic(t, src, "无效源路径末段", EINVAL);
+        diagnostic(t, src, "invalid source basename", EINVAL);
         return false;
     }
     BwStrBuf name = {0};
@@ -495,12 +496,12 @@ static bool move_one(Tool *t, const char *src, const char *dst, const FsOptions 
 {
     BwStat s, d;
     if (!bw_pal_stat(t->cwd, src, false, &s)) {
-        diagnostic(t, src, "无法访问源", 0);
+        diagnostic(t, src, "cannot stat source", 0);
         return false;
     }
     bool exists = bw_pal_stat(t->cwd, dst, false, &d);
     if (same_move_path(t, src, dst, exists)) {
-        diagnostic(t, src, "源与目标是同一文件", EINVAL);
+        diagnostic(t, src, "source and destination are the same file", EINVAL);
         return false;
     }
     if (o->no_clobber && exists) return true;
@@ -520,7 +521,7 @@ static bool move_one(Tool *t, const char *src, const char *dst, const FsOptions 
             if (!copy_one(t, src, dst, &copy, 0)) return false;
         } else
         {
-            diagnostic(t, src, "移动失败", e);
+            diagnostic(t, src, "cannot move", e);
             return false;
         }
     }
@@ -531,31 +532,31 @@ static bool move_one(Tool *t, const char *src, const char *dst, const FsOptions 
 static int transfer(Tool *t, int argc, char **argv, bool move)
 {
     FsOptions o = {0};
-    int n = parse_options(t, argc, argv, move ? "fntv" : "rRfnv", move ? 't' : 0, &o);
-    if (n < 0) return 1;
-    if (n < (o.target ? 1 : 2)) { diagnostic(t, NULL, "缺少源或目标", 0); return 1; }
+    int n = parse_options(t, argc, argv, move ? "fntv" : "rRfnv", move ? 't' : 0, &o, move ? "Usage: mv [-fnv] SOURCE... DEST | -t DIR SOURCE...\n  -f force; -n no clobber; -v verbose; -t DIR target directory\n  --help  display this help and exit\n" : "Usage: cp [-rRfnv] SOURCE... DEST\n  -r/-R recursive; -f force; -n no clobber; -v verbose\n  --help  display this help and exit\n");
+    if (n < 0) return n == -2 ? 0 : 1;
+    if (n < (o.target ? 1 : 2)) { diagnostic(t, NULL, "missing source or destination operand", 0); return 1; }
     const char *dst = o.target ? o.target : argv[--n];
-    if (!*dst) { diagnostic(t, dst, "空目标路径", EINVAL); return 1; }
+    if (!*dst) { diagnostic(t, dst, "empty destination path", EINVAL); return 1; }
     BwStat st;
     bool dir = bw_pal_stat(t->cwd, dst, true, &st) && st.is_dir;
     if (!move && dir && bw_pal_stat(t->cwd, dst, false, &st) && st.is_symlink) {
-        diagnostic(t, dst, "拒绝通过目录链接复制", EINVAL);
+        diagnostic(t, dst, "refusing to copy through directory link", EINVAL);
         return 1;
     }
     if ((o.target || n > 1) && !dir) {
-        diagnostic(t, dst, "目标必须是已存在的目录", ENOTDIR);
+        diagnostic(t, dst, "target must be an existing directory", ENOTDIR);
         return 1;
     }
     for (int i = 0; i < n; ++i) {
         if (!*argv[i] || (move && !guard_delete(t, argv[i]))) {
-            if (!*argv[i]) diagnostic(t, argv[i], "空源路径", EINVAL);
+            if (!*argv[i]) diagnostic(t, argv[i], "empty source path", EINVAL);
             return 1;
         }
     }
     for (int i = 0; i < n; ++i) {
         BwStrBuf out = {0};
         if (!destination(t, &out, argv[i], dst, dir)) {
-            diagnostic(t, dst, "无法构造目标路径", EINVAL);
+            diagnostic(t, dst, "cannot construct destination path", EINVAL);
         } else if (move) (void)move_one(t, argv[i], out.data, &o);
         else (void)copy_one(t, argv[i], out.data, &o, 0);
         bw_sb_destroy(&out);
@@ -569,13 +570,13 @@ int tool_mv(Tool *t, int argc, char **argv) { return transfer(t, argc, argv, tru
 int tool_touch(Tool *t, int argc, char **argv)
 {
     FsOptions o = {0};
-    int n = parse_options(t, argc, argv, "c", 0, &o);
-    if (n < 0) return 1;
-    if (!n) { diagnostic(t, NULL, "缺少路径", 0); return 1; }
+    int n = parse_options(t, argc, argv, "c", 0, &o, "Usage: touch [-c] FILE...\n  -c do not create files\n  --help  display this help and exit\n");
+    if (n < 0) return n == -2 ? 0 : 1;
+    if (!n) { diagnostic(t, NULL, "missing operand", 0); return 1; }
     for (int i = 0; i < n; ++i) {
         const char *p = argv[i];
         int e = 0;
-        if (!*p) { diagnostic(t, p, "空路径", EINVAL); continue; }
+        if (!*p) { diagnostic(t, p, "empty path", EINVAL); continue; }
         if (bw_pal_touch_time(t->cwd, p, &e)) continue;
         if (e == ENOENT && o.no_create) continue;
         if (e == ENOENT) {
@@ -585,7 +586,7 @@ int tool_touch(Tool *t, int argc, char **argv)
                 if (bw_pal_touch_time(t->cwd, p, &e)) continue;
             }
         }
-        diagnostic(t, p, "更新时间失败", e);
+        diagnostic(t, p, "cannot touch", e);
     }
     return t->failed;
 }
@@ -601,14 +602,14 @@ static bool found_child(const char *name, bool is_dir, void *userdata)
 int tool_rmdir(Tool *t, int argc, char **argv)
 {
     FsOptions o = {0};
-    int n = parse_options(t, argc, argv, "p", 0, &o);
-    if (n < 0) return 1;
-    if (!n) { diagnostic(t, NULL, "缺少目录", 0); return 1; }
+    int n = parse_options(t, argc, argv, "p", 0, &o, "Usage: rmdir [-p] DIRECTORY...\n  -p remove empty parent directories too\n  --help  display this help and exit\n");
+    if (n < 0) return n == -2 ? 0 : 1;
+    if (!n) { diagnostic(t, NULL, "missing operand", 0); return 1; }
     for (int i = 0; i < n; ++i) if (!guard_delete(t, argv[i])) return 1;
     for (int i = 0; i < n; ++i) {
         BwStrBuf p = {0};
         if (!bw_sb_append_cstr(&p, argv[i])) {
-            diagnostic(t, argv[i], "内存不足", ENOMEM);
+            diagnostic(t, argv[i], "memory exhausted", ENOMEM);
             continue;
         }
         bool first = true;
@@ -623,7 +624,7 @@ int tool_rmdir(Tool *t, int argc, char **argv)
             }
             if (!bw_pal_rmdir(t->cwd, p.data, &e)) {
                 if (first || (e != ENOTEMPTY && e != EEXIST))
-                    diagnostic(t, p.data, "删除目录失败", e);
+                    diagnostic(t, p.data, "cannot remove directory", e);
                 break;
             }
             first = false;
@@ -636,15 +637,15 @@ int tool_rmdir(Tool *t, int argc, char **argv)
 int tool_realpath(Tool *t, int argc, char **argv)
 {
     FsOptions o = {0};
-    int n = parse_options(t, argc, argv, "meqz", 0, &o);
-    if (n < 0) return 1;
-    if (!n) { diagnostic(t, NULL, "缺少路径", 0); return 1; }
+    int n = parse_options(t, argc, argv, "meqz", 0, &o, "Usage: realpath [-meqz] FILE...\n  -m allow missing components; -e require existence; -q quiet; -z NUL terminator\n  --help  display this help and exit\n");
+    if (n < 0) return n == -2 ? 0 : 1;
+    if (!n) { diagnostic(t, NULL, "missing operand", 0); return 1; }
     for (int i = 0; i < n; ++i) {
         BwStrBuf p = {0};
         int e = 0;
         if (bw_pal_realpath(t->cwd, argv[i], !o.missing, &p, &e)) show_path(t, p.data, o.zero);
         else if (o.quiet) t->failed = true;
-        else diagnostic(t, argv[i], "解析真实路径失败", e);
+        else diagnostic(t, argv[i], "cannot resolve path", e);
         bw_sb_destroy(&p);
     }
     return t->failed;
@@ -653,9 +654,9 @@ int tool_realpath(Tool *t, int argc, char **argv)
 int tool_mktemp(Tool *t, int argc, char **argv)
 {
     FsOptions o = {0};
-    int n = parse_options(t, argc, argv, "dptq", 'p', &o);
-    if (n < 0) return 1;
-    if (n > 1) { diagnostic(t, NULL, "模板数量错误", EINVAL); return 1; }
+    int n = parse_options(t, argc, argv, "dptq", 'p', &o, "Usage: mktemp [-dtq] [-p DIR] [TEMPLATE]\n  -d directory; -p DIR parent; -t system temporary directory; -q quiet\n  --help  display this help and exit\n");
+    if (n < 0) return n == -2 ? 0 : 1;
+    if (n > 1) { diagnostic(t, NULL, "too many templates", EINVAL); return 1; }
     const char *tmpl = n ? argv[0] : "tmp.XXXXXXXXXX";
     BwStrBuf temp = {0}, path = {0}, result = {0};
     int e = 0;
@@ -685,7 +686,7 @@ int tool_mktemp(Tool *t, int argc, char **argv)
 done:
     if (!ok) {
         if (o.quiet) t->failed = true;
-        else diagnostic(t, tmpl, "创建临时项失败", e);
+        else diagnostic(t, tmpl, "cannot create temporary file or directory", e);
     }
     bw_sb_destroy(&temp);
     bw_sb_destroy(&path);

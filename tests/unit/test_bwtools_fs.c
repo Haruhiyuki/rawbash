@@ -393,6 +393,13 @@ static void test_realpath_mktemp(void)
 int main(void)
 {
     assert(mkdtemp(fixture));
+    const char *names[]={"rm","cp","mv","touch","rmdir","realpath","mktemp"};
+    Command fns[]={tool_rm,tool_cp,tool_mv,tool_touch,tool_rmdir,tool_realpath,tool_mktemp};
+    for (size_t i=0;i<sizeof(fns)/sizeof(*fns);++i) {
+        char *args[]={"--help"};
+        assert(run(fns[i],names[i],1,args)==0 && !errors.len);
+        assert(strstr(output.data,"Usage: ") && strstr(output.data,names[i]));
+    }
     test_rm();
     test_cp();
     test_mv();

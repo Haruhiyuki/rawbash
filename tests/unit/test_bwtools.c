@@ -153,7 +153,15 @@ int main(int argc, char **argv)
     const char *commands[] = {"basename", "cat", "cp", "cut", "diff", "dirname", "env", "find", "grep", "head", "ls", "mkdir", "mktemp", "mv", "realpath", "rm", "rmdir", "sed", "seq", "sleep", "sort", "tail", "tee", "touch", "tr", "uniq", "wc", "xargs"};
     for (size_t i = 0; i < N(commands); ++i) {
         assert(CALL(commands[i], "-X") != 0 && err.len && !out.len);
+        assert(strstr(err.data, "Try '") && strstr(err.data, " --help' for more information."));
+        assert(CALL(commands[i], "--help") == 0 && !err.len);
+        assert(!strncmp(out.data, "Usage: ", 7) && strstr(out.data, commands[i]) && strstr(out.data, "--help"));
     }
+    assert(CALL("--help") == 0 && !err.len && strstr(out.data, "Usage: bwtools"));
+    for (size_t i=0; i<N(commands); ++i) assert(strstr(out.data,commands[i]));
+    assert(CALL("cat", "-n", "--help") == 0 && !err.len && strstr(out.data,"Usage: cat"));
+    EXPECT("--help\n", "basename", "--", "--help");
+    assert(CALL("rm", "--help", "中文 文件") == 0 && exists("中文 文件"));
     char *large = malloc(1024*1024); assert(large);
     memset(large, 'x', 1024*1024);
     large[0] = 0; large[1] = 26; large[1024*1024-1] = 'z';

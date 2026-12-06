@@ -40,7 +40,7 @@ static void unbound(Expand *e,const char *name,size_t len,const char *sub,const 
     }
     e->err=BW_EXP_ERR_UNBOUND;
 }
-static void oom(Expand *e) { error(e,BW_EXP_ERR_OOM,"展开内存不足"); }
+static void oom(Expand *e) { error(e,BW_EXP_ERR_OOM,"memory exhausted during expansion"); }
 static bool checked(Expand *e,bool ok) { if(!ok) oom(e); return ok; }
 static void fields_free(Fields *f) {
     for(size_t i=0;i<f->n;++i) { bw_sb_destroy(&f->v[i].text); bw_sb_destroy(&f->v[i].flags); }
@@ -73,7 +73,7 @@ static bool get(Expand *e,const char *name,const char *sub,BwStrBuf *v,bool *set
         *set=e->h->get_special(name,v,e->h->userdata); return true;
     }
     if(e->h->get_var&&!e->h->get_var(name,strlen(name),sub,v,set,e->h->userdata)) {
-        error(e,BW_EXP_ERR_BAD_SUB,"无法读取变量"); return false;
+        error(e,BW_EXP_ERR_BAD_SUB,"cannot read variable"); return false;
     }
     return true;
 }
@@ -203,18 +203,18 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
     const char *name=p->name,*idx=NULL;
     bool set=false,all=false;
     unsigned flag=q?QUOTED:SPLIT;
-    if(!name) { error(e,BW_EXP_ERR_BAD_SUB,"无效参数"); goto done; }
+    if(!name) { error(e,BW_EXP_ERR_BAD_SUB,"bad substitution"); goto done; }
     if(p->subscript) { scalar(e,p->subscript,&sub,false,false); idx=str(&sub); }
     bool keys=p->indirect&&is_all(idx);
     if(p->indirect&&!keys) {
-        if(!get(e,name,idx,&ind,&set)||!set||!ind.len) { error(e,BW_EXP_ERR_BAD_SUB,"无效间接参数"); goto done; }
+        if(!get(e,name,idx,&ind,&set)||!set||!ind.len) { error(e,BW_EXP_ERR_BAD_SUB,"invalid indirect expansion"); goto done; }
         name=str(&ind); idx=NULL;
     }
     all=is_all(idx)||(!idx&&is_all(name));
     if(all) {
         bool (*array)(const char *,size_t,BwStrList *,bool *,void *)=keys?e->h->get_array_keys:e->h->get_array_all;
         if(array&&!array(name,strlen(name),&list,&set,e->h->userdata))
-            error(e,BW_EXP_ERR_BAD_SUB,"无法读取数组");
+            error(e,BW_EXP_ERR_BAD_SUB,"cannot read array");
         BwStrBuf ifs={0}; ifs_get(e,&ifs);
         for(size_t i=0;i<list.count;++i) {
             if(i) ifs_join(e,&ifs,&v);
@@ -246,7 +246,7 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
             if(p->op==BW_PARAM_ASSIGN||p->op==BW_PARAM_COLON_ASSIGN) {
                 scalar(e,p->arg_word,&arg,true,false);
                 if(!e->err&&(!e->h->set_var||!e->h->set_var(name,strlen(name),idx,str(&arg),arg.len,e->h->userdata)))
-                    error(e,BW_EXP_ERR_READONLY,"变量不可赋值");
+                    error(e,BW_EXP_ERR_READONLY,"readonly variable");
                 append(e,f,str(&arg),arg.len,flag,q);
             } else {
                 Fields nested={0}; word(e,p->arg_word,&nested,q,true);
@@ -294,7 +294,7 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
             int64_t n=(int64_t)list.count;
             if(positional) ++n;
             if(start<0) start+=n;
-            if(len<0) error(e,BW_EXP_ERR_BAD_SUB,"数组切片长度不能为负数");
+            if(len<0) error(e,BW_EXP_ERR_BAD_SUB,"substring expression < 0");
             if(!e->err&&start>=0&&start<=n) {
                 if(len>n-start) len=n-start;
                 if(positional&&start==0&&len) {
@@ -319,7 +319,7 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
         if(start<0) start+=n;
         if(start>=0&&start<=n) {
             if(len<0) len=n+len-start;
-            if(len<0) error(e,BW_EXP_ERR_BAD_SUB,"无效切片长度");
+            if(len<0) error(e,BW_EXP_ERR_BAD_SUB,"invalid substring length");
             else {
                 if(len>n-start) len=n-start;
                 size_t a=unicode_offset(str(&v),v.len,(size_t)start),b=unicode_offset(str(&v),v.len,(size_t)(start+len));
@@ -338,7 +338,7 @@ done:
 }
 static void word(Expand *e,const BwWord *w,Fields *f,bool q,bool tilde) {
     if(!w||e->err) return;
-    if(++e->depth>128) { error(e,BW_EXP_ERR_BAD_SUB,"展开嵌套过深"); --e->depth; return; }
+    if(++e->depth>128) { error(e,BW_EXP_ERR_BAD_SUB,"expansion nesting too deep"); --e->depth; return; }
     for(size_t i=0;i<w->part_count&&!e->err;++i) {
         const BwWordPart *p=&w->parts[i];
         const char *s=p->text.data?p->text.data:""; size_t n=p->text.len;
@@ -355,7 +355,7 @@ static void word(Expand *e,const BwWord *w,Fields *f,bool q,bool tilde) {
         }
         case BW_PART_CMDSUB: {
             BwStrBuf b={0}; int status=0;
-            if(!e->h->run_cmdsub||!e->h->run_cmdsub(s,n,&b,&status,e->h->userdata)) error(e,BW_EXP_ERR_CMDSUB,"命令替换失败");
+            if(!e->h->run_cmdsub||!e->h->run_cmdsub(s,n,&b,&status,e->h->userdata)) error(e,BW_EXP_ERR_CMDSUB,"command substitution failed");
             size_t kept=0;
             for(size_t j=0;j<b.len;++j) if(b.data[j]) b.data[kept++]=b.data[j];
             b.len=kept;
@@ -489,7 +489,7 @@ static bool brace_range(Expand *e,BwWordPart *p,size_t n,size_t a,size_t b,
         char text[128]; int z;
         if(alpha) { text[0]=(char)x; text[1]=0; z=1; }
         else z=snprintf(text,sizeof text,pad?"%0*lld":"%*lld",pad?width:0,x);
-        if(z<0||(size_t)z>=sizeof text) { error(e,BW_EXP_ERR_BAD_SUB,"花括号范围过大"); break; }
+        if(z<0||(size_t)z>=sizeof text) { error(e,BW_EXP_ERR_BAD_SUB,"brace range too large"); break; }
         BwWordPart mid[128];
         for(int i=0;i<z;++i) mid[i]=(BwWordPart){.kind=BW_PART_LITERAL,.text={text+i,1}};
         brace_branch(e,p,n,a,b,mid,(size_t)z,out,depth,budget);
@@ -506,7 +506,7 @@ static bool brace_range(Expand *e,BwWordPart *p,size_t n,size_t a,size_t b,
 }
 static void expand_braces(Expand *e,BwWordPart *p,size_t n,BwStrList *out,unsigned depth,size_t *budget) {
     if(e->err) return;
-    if(depth>64||!*budget) { error(e,BW_EXP_ERR_BAD_SUB,"花括号展开超过上限"); return; }
+    if(depth>64||!*budget) { error(e,BW_EXP_ERR_BAD_SUB,"brace expansion limit exceeded"); return; }
     --*budget;
     for(size_t a=0;a<n;++a) {
         if(!literal_char(&p[a],'{')) continue;
@@ -591,7 +591,7 @@ BwExpandStatus bw_expand_redir(const BwWord *w,const BwExpandHooks *h,BwStrBuf *
     Expand e={h,BW_EXP_OK,err,cap,0}; if(err&&cap) *err=0;
     BwStrList l={0}; command_word(&e,w,&l);
     if(!e.err) {
-        if(l.count!=1) error(&e,BW_EXP_ERR_AMBIGUOUS_REDIR,"重定向目标存在歧义");
+        if(l.count!=1) error(&e,BW_EXP_ERR_AMBIGUOUS_REDIR,"ambiguous redirect");
         else checked(&e,bw_sb_append_cstr(out,!strcmp(l.items[0],"/dev/null")?"NUL":l.items[0]));
     }
     bw_strlist_destroy(&l); return e.err;

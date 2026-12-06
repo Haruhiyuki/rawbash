@@ -82,7 +82,7 @@ static void display(Tool *t, const ListOptions *o, const char *name, const BwSta
         (!o->classify || !st->is_dir || bw_sb_push_char(&line, '/')) &&
         bw_sb_push_char(&line, '\n');
     if (ok) emit(t, line.data, line.len);
-    else diagnostic(t, name, "内存不足", ENOMEM);
+    else diagnostic(t, name, "memory exhausted", ENOMEM);
     bw_sb_destroy(&line);
 }
 
@@ -96,11 +96,11 @@ static bool visible(const ListOptions *o, const char *name, const BwStat *st)
 static bool entry_stat(Tool *t, const char *dir, const char *name, BwStrBuf *path, BwStat *st)
 {
     if (!join_path(path, dir, name)) {
-        diagnostic(t, dir, "内存不足", ENOMEM);
+        diagnostic(t, dir, "memory exhausted", ENOMEM);
         return false;
     }
     if (!bw_pal_stat(t->cwd, path->data, false, st)) {
-        diagnostic(t, path->data, "无法读取文件属性", 0);
+        diagnostic(t, path->data, "cannot access file", 0);
         return false;
     }
     return true;
@@ -110,10 +110,10 @@ static void list_directory(Tool *t, ListOptions *o, const char *dir, unsigned de
 {
     BwStat root;
     if (!bw_pal_stat(t->cwd, dir, false, &root) || !root.is_dir || root.is_symlink) {
-        diagnostic(t, dir, "不是可递归目录", ENOTDIR);
+        diagnostic(t, dir, "not a traversable directory", ENOTDIR);
         return;
     }
-    if (depth > 64) { diagnostic(t, dir, "递归深度超过 64", 0); return; }
+    if (depth > 64) { diagnostic(t, dir, "recursion depth exceeds 64", 0); return; }
     Entries e = {0};
     BwStrBuf resolved = {0}, path = {0};
     const char *base_dir = bw_pal_resolve_path(t->cwd, dir, &resolved) ? resolved.data : dir;
@@ -124,8 +124,8 @@ static void list_directory(Tool *t, ListOptions *o, const char *dir, unsigned de
     o->printed = true;
     if (o->all) { collect(".", true, &e); collect("..", true, &e); }
     if (!e.oom && !bw_pal_readdir(t->cwd, base_dir, collect, &e))
-        diagnostic(t, dir, "读取目录失败", 0);
-    if (e.oom) { diagnostic(t, dir, "内存不足", ENOMEM); goto done; }
+        diagnostic(t, dir, "cannot read directory", 0);
+    if (e.oom) { diagnostic(t, dir, "memory exhausted", ENOMEM); goto done; }
     if (e.n > 1) qsort(e.names, e.n, sizeof(*e.names), o->reverse ? compare_reverse : compare_names);
     for (size_t i = 0; i < e.n && !t->output_failed; ++i) {
         BwStat st;
@@ -139,7 +139,7 @@ static void list_directory(Tool *t, ListOptions *o, const char *dir, unsigned de
         if (entry_stat(t, base_dir, name, &path, &st) && visible(o, name, &st) &&
                 st.is_dir && !st.is_symlink) {
             BwStrBuf child = {0};
-            if (!join_path(&child, dir, name)) diagnostic(t, dir, "内存不足", ENOMEM);
+            if (!join_path(&child, dir, name)) diagnostic(t, dir, "memory exhausted", ENOMEM);
             else list_directory(t, o, child.data, depth + 1);
             bw_sb_destroy(&child);
         }
@@ -157,6 +157,7 @@ int tool_ls(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: ls [-aAlhdrRF] [FILE]...\n  -a/-A show hidden entries; -l long format; -h human sizes; -d directory itself; -r reverse; -R recursive; -F classify\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) switch (a[j]) {
@@ -169,7 +170,7 @@ int tool_ls(Tool *t, int argc, char **argv)
                 case 'r': o.reverse = true; break;
                 case 'R': o.recursive = true; break;
                 case 'F': o.classify = true; break;
-                default: diagnostic(t, a, "未知选项", 0); return 1;
+                default: diagnostic(t, a, "invalid option", 0); return 1;
             }
         } else argv[count++] = a;
     }
@@ -181,7 +182,7 @@ int tool_ls(Tool *t, int argc, char **argv)
     for (int i = 0; i < count && !t->output_failed; ++i) {
         BwStat st;
         if (!bw_pal_stat(t->cwd, argv[i], false, &st)) {
-            diagnostic(t, argv[i], "无法读取文件属性", 0);
+            diagnostic(t, argv[i], "cannot access file", 0);
             argv[i] = NULL;
         } else if (o.directory || !st.is_dir || st.is_symlink) {
             display(t, &o, argv[i], &st);

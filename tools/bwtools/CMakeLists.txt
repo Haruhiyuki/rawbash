@@ -2,7 +2,8 @@ add_executable(bwtools main.c stream.c paths.c list.c fs_ops.c text_ops.c proc_o
 # 仅链接 pattern/pal（不引入 frontend/runtime）；pattern 已公开传递 pal 与 base。
 target_link_libraries(bwtools PRIVATE bashwin_pattern bashwin_pal)
 if(MINGW)
-    target_link_options(bwtools PRIVATE -municode)
+    # 发行工具箱移除非运行必需的符号表，调试构建仍保留符号。
+    target_link_options(bwtools PRIVATE -municode "$<$<CONFIG:Release>:-s>")
 endif()
 if(BASHWIN_BUILD_TESTS AND NOT WIN32)
     add_executable(test_bwtools "${PROJECT_SOURCE_DIR}/tests/unit/test_bwtools.c")

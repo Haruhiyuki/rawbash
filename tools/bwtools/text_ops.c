@@ -12,7 +12,7 @@ int tool_uniq(Tool *t, int argc, char **argv);
 
 static int bad(Tool *t, const char *arg, int status)
 {
-    diagnostic(t, arg, "未知选项或非法参数", EINVAL);
+    diagnostic(t, arg, "invalid option or argument", EINVAL);
     return status;
 }
 
@@ -23,7 +23,7 @@ static bool write_file(Tool *t, BwFd *fd, const char *path, const void *data, si
         int e = 0;
         ptrdiff_t n = bw_fd_write(fd, p, len, &e);
         if (n <= 0) {
-            diagnostic(t, path, "写入失败", e);
+            diagnostic(t, path, "write error", e);
             return false;
         }
         p += n;
@@ -38,6 +38,7 @@ int tool_tee(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: tee [-ai] [FILE]...\n  -a append; -i ignore interrupts (accepted)\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
@@ -47,12 +48,12 @@ int tool_tee(Tool *t, int argc, char **argv)
         } else argv[count++] = a;
     }
     BwFd **files = calloc((size_t)count + 1, sizeof(*files));
-    if (!files) { diagnostic(t, NULL, "内存不足", ENOMEM); return 1; }
+    if (!files) { diagnostic(t, NULL, "memory exhausted", ENOMEM); return 1; }
     for (int i = 0; i < count; ++i) {
         int e = 0;
         /* tee 的操作数始终是文件名；GNU tee 将 "-" 也视作普通文件。 */
         files[i] = bw_fd_open_raw(t->cwd, argv[i], append ? BW_OPEN_WRITE_APPEND : BW_OPEN_WRITE_TRUNC, &e);
-        if (!files[i]) diagnostic(t, argv[i], "打开失败", e);
+        if (!files[i]) diagnostic(t, argv[i], "cannot open", e);
     }
     unsigned char buf[CHUNK];
     ptrdiff_t n;
@@ -152,6 +153,7 @@ int tool_tr(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: tr [-cds] SET1 [SET2]\n  -c complement; -d delete; -s squeeze repeated bytes\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
@@ -244,7 +246,7 @@ static int next_record(Reader *r, BwStrBuf *line)
         }
         if (!bw_sb_append(line, p, len)) {
 too_large:
-            diagnostic(r->t, r->path, "记录超过内存上限或内存不足", ENOMEM);
+            diagnostic(r->t, r->path, "record exceeds memory limit", ENOMEM);
             return -1;
         }
         r->pos += len + (end != NULL);
@@ -365,6 +367,7 @@ int tool_cut(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: cut (-b LIST | -c LIST | -f LIST) [FILE]...\n  -d DELIM field separator; -s suppress undelimited lines; --output-delimiter=STRING\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && !strncmp(a, "--output-delimiter=", 19)) output = a + 19;
         else if (options && a[0] == '-' && a[1]) {
@@ -580,6 +583,7 @@ int tool_sort(Tool *t, int argc, char **argv)
     if (!spec.keys) goto oom;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { free(spec.keys); return tool_help(t, "Usage: sort [OPTION]... [FILE]...\n  -n numeric; -r reverse; -f ignore case; -b ignore leading blanks; -u unique\n  -c check; -k KEY key; -t DELIM separator; -o FILE output; -z NUL records\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
@@ -625,7 +629,7 @@ invalid:
             if (check && n) {
                 int cmp = compare_lines(&lines[0], &line, &spec, unique);
                 if (cmp > 0 || (unique && !cmp)) {
-                    diagnostic(t, path, "输入未排序或存在重复排序键", 0);
+                    diagnostic(t, path, "input is not sorted or contains duplicate keys", 0);
                     status = 1;
                     bw_fd_release(fd); goto done;
                 }
@@ -661,7 +665,7 @@ invalid:
     if (output && strcmp(output, "-")) {
         int e = 0;
         dst = bw_fd_open_raw(t->cwd, output, BW_OPEN_WRITE_TRUNC, &e);
-        if (!dst) { diagnostic(t, output, "打开失败", e); goto done; }
+        if (!dst) { diagnostic(t, output, "cannot open", e); goto done; }
     }
     for (size_t i = 0; i < n; ++i) {
         if (unique && i && !compare_lines(&lines[i-1], &lines[i], &spec, true)) continue;
@@ -670,7 +674,7 @@ invalid:
     status = 0;
     goto done;
 oom:
-    diagnostic(t, NULL, "排序超过内存上限或内存不足", ENOMEM);
+    diagnostic(t, NULL, "sort exceeds memory limit", ENOMEM);
 done:
     if (dst) bw_fd_release(dst);
     for (size_t i = 0; i < n; ++i) bw_sb_destroy(&lines[i]);
@@ -701,7 +705,7 @@ static bool uniq_output(Tool *t, BwFd *fd, const char *path, const BwStrBuf *lin
     if (prefix) {
         BwStrBuf label = {0};
         if (!bw_sb_appendf(&label, "%7llu ", (unsigned long long)count)) {
-            diagnostic(t, path, "内存不足", ENOMEM); return false;
+            diagnostic(t, path, "memory exhausted", ENOMEM); return false;
         }
         bool ok = fd ? write_file(t, fd, path, label.data, label.len) : emit(t, label.data, label.len);
         bw_sb_destroy(&label);
@@ -717,6 +721,7 @@ int tool_uniq(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: uniq [-cdui] [-f N] [-s N] [INPUT [OUTPUT]]\n  -c count; -d repeated; -u unique; -i ignore case; -f skip fields; -s skip characters\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1]) {
             for (size_t j = 1; a[j]; ++j) {
@@ -741,7 +746,7 @@ int tool_uniq(Tool *t, int argc, char **argv)
         int e = 0;
         dst = bw_fd_open_raw(t->cwd, output, BW_OPEN_RDWR, &e);
         if (!dst || bw_fd_same_file(fd, dst) || !bw_fd_truncate(dst, &e)) {
-            diagnostic(t, output, "输出文件打开、身份检查或截断失败", e);
+            diagnostic(t, output, "cannot safely open output file", e);
             bw_fd_release(dst); bw_fd_release(fd); return 1;
         }
     }
@@ -751,7 +756,7 @@ int tool_uniq(Tool *t, int argc, char **argv)
     bool ok = true;
     while (ok && next_record(&r, &line) > 0) {
         if (repeats && !lexical(uniq_key(&previous, fields, chars), uniq_key(&line, fields, chars), ignore)) {
-            if (repeats == UINT64_MAX) { diagnostic(t, path, "计数溢出", 0); ok = false; }
+            if (repeats == UINT64_MAX) { diagnostic(t, path, "count overflow", 0); ok = false; }
             else ++repeats;
             continue;
         }

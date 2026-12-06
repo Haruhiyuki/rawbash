@@ -20,7 +20,7 @@ void bw_lex_fail(BwLex *l, BwParseStatus status, const char *msg) {
 }
 void *bw_lex_alloc(BwLex *l, size_t n, size_t align) {
     void *p = bw_arena_alloc(l->arena, n, align);
-    if (!p) bw_lex_fail(l, BW_PARSE_ERROR, "内存不足");
+    if (!p) bw_lex_fail(l, BW_PARSE_ERROR, "memory exhausted");
     else memset(p, 0, n);
     return p;
 }
@@ -28,7 +28,7 @@ void *bw_lex_grow(BwLex *l, void *data, size_t n, size_t size, size_t align) {
     if (!n || !(n & (n-1))) {
         size_t cap = n ? n*2 : 1;
         if (cap < n || cap > SIZE_MAX/size) {
-            bw_lex_fail(l, BW_PARSE_ERROR, "数组过长"); return NULL;
+            bw_lex_fail(l, BW_PARSE_ERROR, "array too large"); return NULL;
         }
         void *p = bw_lex_alloc(l, cap*size, align);
         if (!p) return NULL;
@@ -39,12 +39,12 @@ void *bw_lex_grow(BwLex *l, void *data, size_t n, size_t size, size_t align) {
 }
 BwSlice bw_lex_slice(BwLex *l, const char *s, size_t n) {
     char *p = bw_arena_strndup(l->arena, s, n);
-    if (!p) bw_lex_fail(l, BW_PARSE_ERROR, "内存不足");
+    if (!p) bw_lex_fail(l, BW_PARSE_ERROR, "memory exhausted");
     return (BwSlice){p,n};
 }
 bool bw_lex_enter(BwLex *l) {
     if (l->depth >= l->opts.max_depth) {
-        bw_lex_fail(l, BW_PARSE_ERROR, "超过最大嵌套深度"); return false;
+        bw_lex_fail(l, BW_PARSE_ERROR, "maximum nesting depth exceeded"); return false;
     }
     ++l->depth; return true;
 }
@@ -65,8 +65,8 @@ static bool in(char c, const char *s) { return c != 0 && strchr(s,c) != NULL; }
 static void incomplete(BwLex *l, const char *msg) { bw_lex_fail(l,BW_PARSE_INCOMPLETE,msg); }
 static void expect_char(BwLex *l, char c) {
     if (peek(l,0)==c) ++l->pos;
-    else if (l->pos==l->len) incomplete(l,"未结束的词展开");
-    else bw_lex_fail(l,BW_PARSE_ERROR,"词展开语法错误");
+    else if (l->pos==l->len) incomplete(l,"unexpected EOF in word expansion");
+    else bw_lex_fail(l,BW_PARSE_ERROR,"syntax error in word expansion");
 }
 static void part(BwLex *l, BwWord *w, BwWordPart p) {
     if (!w || stopped(l)) return;
@@ -104,7 +104,7 @@ static BwWordPart parameter(BwLex *l, bool braced, WordMode enclosing) {
         ++l->pos;
         if (braced) while (digit(peek(l,0))) ++l->pos;
     } else if (special_param(peek(l,0))) ++l->pos;
-    else { bw_lex_fail(l,peek(l,0)?BW_PARSE_ERROR:BW_PARSE_INCOMPLETE,"无效参数名"); return p; }
+    else { bw_lex_fail(l,peek(l,0)?BW_PARSE_ERROR:BW_PARSE_INCOMPLETE,"bad substitution"); return p; }
     p.param.name=(char *)bw_lex_slice(l,l->src+name,l->pos-name).data;
     if (braced && peek(l,0)=='[') {
         ++l->pos;
@@ -126,7 +126,7 @@ static BwWordPart parameter(BwLex *l, bool braced, WordMode enclosing) {
         size_t i=0;
         while (i<sizeof(ops)/sizeof(ops[0]) && !match(l,ops[i].s)) ++i;
         if (i==sizeof(ops)/sizeof(ops[0])) {
-            bw_lex_fail(l,peek(l,0)?BW_PARSE_ERROR:BW_PARSE_INCOMPLETE,"无效参数操作符"); return p;
+            bw_lex_fail(l,peek(l,0)?BW_PARSE_ERROR:BW_PARSE_INCOMPLETE,"bad substitution"); return p;
         }
         p.param.op=ops[i].op; l->pos+=strlen(ops[i].s);
         if (p.param.op==BW_PARAM_SLICE) {
@@ -189,7 +189,7 @@ BwSlice bw_lex_arith(BwLex *l) {
         ++l->pos;
     }
     --l->depth;
-    incomplete(l,"未结束的算术表达式"); return (BwSlice){0};
+    incomplete(l,"unexpected EOF in arithmetic expression"); return (BwSlice){0};
 }
 static int hexval(char c) {
     if (digit(c)) return c-'0';
@@ -198,7 +198,7 @@ static int hexval(char c) {
     return -1;
 }
 static void sb_char(BwLex *l,BwStrBuf *b,char c) {
-    if (!bw_sb_push_char(b,c)) bw_lex_fail(l,BW_PARSE_ERROR,"内存不足");
+    if (!bw_sb_push_char(b,c)) bw_lex_fail(l,BW_PARSE_ERROR,"memory exhausted");
 }
 static void unicode(BwLex *l,BwStrBuf *b,unsigned v) {
     if (v<=0x7f) sb_char(l,b,(char)v);
@@ -325,7 +325,7 @@ static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {
         char c=peek(l,0);
         if(c=='\\') {
             ++l->pos;
-            if(l->pos==l->len) { incomplete(l,"末尾反斜杠"); break; }
+            if(l->pos==l->len) { incomplete(l,"unexpected EOF after backslash"); break; }
             char d=peek(l,0);
             if(d=='\n') { ++l->pos; continue; }
             if (((mode==WORD_DOUBLE || mode==WORD_DELIM_DOUBLE || mode==WORD_PARAM_DQ) && !in(d,"$\\\"`")) || (mode==WORD_HEREDOC && !in(d,"$\\`"))) {
@@ -388,7 +388,7 @@ BwToken bw_lex_next(BwLex *l) {
         int fd=0;
         for(size_t i=start;i<p;++i) {
             int d=l->src[i]-'0';
-            if(fd>(INT_MAX-d)/10) { bw_lex_fail(l,BW_PARSE_ERROR,"文件描述符超范围"); return t; }
+            if(fd>(INT_MAX-d)/10) { bw_lex_fail(l,BW_PARSE_ERROR,"file descriptor out of range"); return t; }
             fd=fd*10+d;
         }
         t.fd=fd; l->pos=p;

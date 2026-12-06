@@ -19,7 +19,7 @@ typedef enum {
 } BwVarAttr;
 typedef struct {
     bool errexit, nounset, xtrace, pipefail, noglob, noclobber, interactive;
-    bool nullglob, dotglob, globstar, nocaseglob, nocasematch, braceexpand, lastpipe;
+    bool nullglob, dotglob, globstar, nocaseglob, nocasematch, braceexpand, lastpipe, cdspell;
 } BwShellOpts;
 typedef BwExecResult (*BwBuiltinFn)(BwShell *, int, const char *const *);
 typedef BwBuiltinFn (*BwBuiltinLookupFn)(const char *, size_t);

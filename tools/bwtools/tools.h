@@ -15,6 +15,8 @@ typedef struct {
 void diagnostic(Tool *t, const char *path, const char *message, int error);
 bool emit(Tool *t, const void *data, size_t len);
 bool say(Tool *t, const char *s);
+/* 帮助文本经虚拟输出流写入。 */
+static inline int tool_help(Tool *t, const char *usage) { return say(t, usage) ? 0 : 1; }
 BwFd *input(Tool *t, const char *path);
 ptrdiff_t read_input(Tool *t, BwFd *fd, const char *path, void *buf, size_t len);
 bool separator(char c);

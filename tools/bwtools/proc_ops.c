@@ -8,7 +8,7 @@ int tool_env(Tool *t, int argc, char **argv);
 
 static int invalid(Tool *t, const char *arg)
 {
-    diagnostic(t, arg, "未知选项或非法参数", EINVAL);
+    diagnostic(t, arg, "invalid option or argument", EINVAL);
     return 1;
 }
 
@@ -80,6 +80,7 @@ int tool_seq(Tool *t, int argc, char **argv)
     int count = 0;
     for (int i = 0; i < argc; ++i) {
         char *a = argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: seq [-w] [-s STRING] [-f FORMAT] [FIRST [INCREMENT]] LAST\n  -w equal width; -s separator; -f numeric format\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a, "--")) options = false;
         else if (options && a[0] == '-' && a[1] && !digit(a[1]) && a[1] != '.') {
             for (size_t j = 1; a[j]; ++j) {
@@ -128,7 +129,7 @@ int tool_seq(Tool *t, int argc, char **argv)
             }
         }
         bw_sb_destroy(&a); bw_sb_destroy(&b);
-        if (!ok) { diagnostic(t, NULL, "格式化失败", ENOMEM); return 1; }
+        if (!ok) { diagnostic(t, NULL, "formatting failed", ENOMEM); return 1; }
     }
     bool printed = false;
     long double prev = first;
@@ -140,7 +141,7 @@ int tool_seq(Tool *t, int argc, char **argv)
         if (tolerance > fabsl(step) * 0.25L) tolerance = fabsl(step) * 0.25L;
         if (!isfinite(x) || (step > 0 ? x - last > tolerance : last - x > tolerance)) break;
         if (i && (step > 0 ? x <= prev : x >= prev)) {
-            diagnostic(t, NULL, "步长过小，无法继续递增", 0); break;
+            diagnostic(t, NULL, "increment too small", 0); break;
         }
         if (i && fabsl(x - last) <= tolerance) x = last;
         else if (x == 0 || (i && fabsl(x) <= tolerance)) x = 0; /* 消除计算舍入产生的负零。 */
@@ -149,14 +150,14 @@ int tool_seq(Tool *t, int argc, char **argv)
             equal ? bw_sb_appendf(&line, "%0*.0Lf", width, x) :
             bw_sb_appendf(&line, "%.*Lf", prec, x);
         if (!ok) {
-            diagnostic(t, NULL, "格式化失败", ENOMEM); bw_sb_destroy(&line); break;
+            diagnostic(t, NULL, "formatting failed", ENOMEM); bw_sb_destroy(&line); break;
         }
         if (printed) say(t, sep);
         emit(t, line.data, line.len);
         bw_sb_destroy(&line);
         printed = true; prev = x;
         if (x == last) break;
-        if (i == UINT64_MAX) { diagnostic(t, NULL, "序列长度溢出", 0); break; }
+        if (i == UINT64_MAX) { diagnostic(t, NULL, "sequence length overflow", 0); break; }
     }
     if (printed) say(t, "\n");
     return t->failed;
@@ -164,6 +165,7 @@ int tool_seq(Tool *t, int argc, char **argv)
 
 int tool_sleep(Tool *t, int argc, char **argv)
 {
+    if (argc && !strcmp(argv[0], "--help")) return tool_help(t, "Usage: sleep NUMBER[SUFFIX]...\n  s seconds (default), m minutes, h hours, d days\n  --help  display this help and exit\n");
     int i = 0;
     if (argc && !strcmp(argv[0], "--")) ++i;
     if (i == argc) return invalid(t, NULL);
@@ -189,7 +191,7 @@ int tool_sleep(Tool *t, int argc, char **argv)
     total = ceill(total);
     if (total >= 18446744073709551616.0L) return invalid(t, NULL);
     if (!bw_pal_sleep_ms((uint64_t)total, NULL)) {
-        diagnostic(t, NULL, "等待失败", 0); return 1;
+        diagnostic(t, NULL, "wait failed", 0); return 1;
     }
     return 0;
 }
@@ -273,14 +275,14 @@ static const char *env_get(const Environment *e, const char *name)
 
 static int env_spawn(Tool *t, const Environment *e, size_t argc, const char *const *argv, unsigned depth)
 {
-    if (depth > 8) { diagnostic(t, argv[0], "解释器递归过深", 0); return 126; }
+    if (depth > 8) { diagnostic(t, argv[0], "interpreter recursion limit exceeded", 0); return 126; }
     BwStrBuf exe = {0}, interp = {0}, arg = {0};
     int error = 0, status = 126;
     BwExeKind kind = bw_pal_find_exe(t->cwd, argv[0], env_get(e, "PATH"), env_get(e, "PATHEXT"),
                                    &exe, &interp, &arg, &error);
     if (kind == BW_EXE_NONE) {
         status = error == ENOENT && !depth ? 127 : 126;
-        diagnostic(t, argv[0], status == 127 ? "找不到命令" : "无法执行", error);
+        diagnostic(t, argv[0], status == 127 ? "command not found" : "cannot execute", error);
     } else if (kind == BW_EXE_SHEBANG) {
         const char **args = calloc(argc + 3, sizeof(*args));
         if (args) {
@@ -291,15 +293,15 @@ static int env_spawn(Tool *t, const Environment *e, size_t argc, const char *con
             for (size_t i = 1; i < argc; ++i) args[n++] = argv[i];
             status = env_spawn(t, e, n, args, depth + 1);
             free(args);
-        } else diagnostic(t, argv[0], "内存不足", ENOMEM);
+        } else diagnostic(t, argv[0], "memory exhausted", ENOMEM);
     } else {
         BwSpawnOpts opts = {exe.data, argv, argc, t->cwd, e->items, e->count,
                             t->in, t->out, t->err, NULL, kind == BW_EXE_BATCH};
         BwProc *proc = bw_pal_spawn(&opts, &error);
-        if (!proc) diagnostic(t, argv[0], "启动失败", error);
+        if (!proc) diagnostic(t, argv[0], "cannot execute", error);
         else {
             if (!bw_pal_wait(proc, NULL, &status, &error)) {
-                diagnostic(t, argv[0], "等待失败", error); status = 126;
+                diagnostic(t, argv[0], "wait failed", error); status = 126;
             }
             bw_pal_proc_destroy(proc);
         }
@@ -317,6 +319,7 @@ int tool_env(Tool *t, int argc, char **argv)
     if (!deletes) goto oom;
     for (; i < argc; ++i) {
         const char *a = argv[i];
+        if (!strcmp(a, "--help")) { free(deletes); return tool_help(t, "Usage: env [-i] [-u NAME] [NAME=VALUE]... [COMMAND [ARG]...]\n  -i clear environment; -u NAME unset a variable\n  --help  display this help and exit\n"); }
         if (!strcmp(a, "--")) { ++i; break; }
         if (!strcmp(a, "-")) { clear = true; continue; }
         if (a[0] != '-') break;
@@ -349,7 +352,7 @@ int tool_env(Tool *t, int argc, char **argv)
     }
     goto done;
 oom:
-    diagnostic(t, NULL, "内存不足", ENOMEM);
+    diagnostic(t, NULL, "memory exhausted", ENOMEM);
 done:
     while (e.count) env_delete(&e, e.count - 1);
     free(e.items); free(deletes);

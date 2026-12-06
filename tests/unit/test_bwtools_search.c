@@ -302,6 +302,15 @@ int main(int argc,char **argv)
     assert(join_path(&loop,cwd,"tree/loop") && symlink(".",loop.data)==0);
     bw_sb_destroy(&loop);
 #endif
+    const char *names[]={"grep","find","xargs","sed","diff"};
+    Fn fns[]={tool_grep,tool_find,tool_xargs,tool_sed,tool_diff};
+    for (size_t i=0;i<sizeof(fns)/sizeof(*fns);++i) {
+        char *args[]={"--help"};
+        BwStrBuf help=run(cwd,fns[i],0,"",0,1,args);
+        BwStrBuf err=file_read(cwd,".error");
+        assert(!err.len && strstr(help.data,"Usage: ") && strstr(help.data,names[i]));
+        bw_sb_destroy(&help); bw_sb_destroy(&err);
+    }
     grep_tests(cwd); find_tests(cwd,self.data); xargs_tests(cwd,self.data); sed_tests(cwd); diff_tests(cwd);
     const char *files[]={".output",".error","tree/a.txt","tree/b.bin","tree/skip/hidden","edit.txt","edit.txt.bak","left","right"};
     for (size_t i=0;i<sizeof(files)/sizeof(files[0]);++i) assert(bw_pal_unlink(cwd,files[i],false,NULL));

@@ -20,7 +20,7 @@ static bool text_read(Tool *t,const char *path,Text *x)
     char buf[16384]; ptrdiff_t n; bool ok=true;
     while ((n=read_input(t,fd,path,buf,sizeof(buf)))>0) {
         if ((size_t)n>FILE_LIMIT-x->bytes.len || !bw_sb_append(&x->bytes,buf,(size_t)n)) {
-            diagnostic(t,path,"文件大小超限或内存不足",0); ok=false; break;
+            diagnostic(t,path,"file size exceeds memory limit",0); ok=false; break;
         }
         if (memchr(buf,0,(size_t)n)) x->binary=true;
     }
@@ -30,7 +30,7 @@ static bool text_read(Tool *t,const char *path,Text *x)
     if (x->binary) return true;
     for (size_t i=0;i<x->bytes.len;++i) if (x->bytes.data[i]=='\n') ++x->n;
     if (x->bytes.len && x->bytes.data[x->bytes.len-1]!='\n') ++x->n;
-    if (x->n>LINE_LIMIT) { diagnostic(t,path,"文件行数超限",0); return false; }
+    if (x->n>LINE_LIMIT) { diagnostic(t,path,"too many lines",0); return false; }
     if (!x->n) return true;
     x->lines=calloc(x->n,sizeof(*x->lines));
     if (!x->lines) goto fail;
@@ -42,7 +42,7 @@ static bool text_read(Tool *t,const char *path,Text *x)
     }
     return true;
 fail:
-    diagnostic(t,path,"内存不足",ENOMEM); return false;
+    diagnostic(t,path,"memory exhausted",ENOMEM); return false;
 }
 static bool parse_num(const char **s,size_t *n)
 {
@@ -216,7 +216,7 @@ static bool compile_block(Sed *s,const char **p,unsigned depth)
 static const BwStrBuf *effective_re(Tool *t, Sed *s, const BwStrBuf *p, bool nc)
 {
     if (p->len) { s->last_re=p; s->last_nc=nc; }
-    if (!s->last_re) diagnostic(t,NULL,"没有可复用的前一个正则",0);
+    if (!s->last_re) diagnostic(t,NULL,"no previous regular expression",0);
     return s->last_re;
 }
 static bool rx_test(Tool *t,Sed *s,const BwStrBuf *p,const BwStrBuf *line)
@@ -224,7 +224,7 @@ static bool rx_test(Tool *t,Sed *s,const BwStrBuf *p,const BwStrBuf *line)
     p=effective_re(t,s,p,false);
     if (!p) return false;
     BwRegexStatus st=bw_regex_ere_match(p->data,p->len,line->data,line->len,s->last_nc,NULL,0,NULL);
-    if (st>=BW_REGEX_ERR_SYNTAX) diagnostic(t,NULL,"正则匹配超限或语法错误",0);
+    if (st>=BW_REGEX_ERR_SYNTAX) diagnostic(t,NULL,"invalid regular expression or match limit exceeded",0);
     return st==BW_REGEX_MATCH;
 }
 static bool addr_test(Tool *t,Sed *s,Address *a,const BwStrBuf *line,size_t n,bool last)
@@ -278,7 +278,7 @@ static bool substitute(Tool *t,Sed *s,SedCmd *c,BwStrBuf *line,bool *changed)
 {
     const BwStrBuf *pattern=effective_re(t,s,&c->pat,c->nc);
     if (!pattern || !replacement_valid(c,pattern)) {
-        if (!t->failed) diagnostic(t,NULL,"替换引用无效",0);
+        if (!t->failed) diagnostic(t,NULL,"invalid reference in substitution",0);
         return false;
     }
     BwStrBuf b={0};
@@ -289,7 +289,7 @@ static bool substitute(Tool *t,Sed *s,SedCmd *c,BwStrBuf *line,bool *changed)
         BwRegexGroup g[10];
         BwRegexStatus st=bwtools_regex_at(pattern->data,line->data,line->len,off,s->last_nc,g,10);
         if (st==BW_REGEX_NOMATCH) break;
-        if (st!=BW_REGEX_MATCH) { diagnostic(t,NULL,"正则匹配超限或语法错误",0); ok=false; break; }
+        if (st!=BW_REGEX_MATCH) { diagnostic(t,NULL,"invalid regular expression or match limit exceeded",0); ok=false; break; }
         size_t start=g[0].start,end=g[0].end;
         bool valid=start!=end || start!=previous_end;
         if (valid) {
@@ -313,7 +313,7 @@ static bool substitute(Tool *t,Sed *s,SedCmd *c,BwStrBuf *line,bool *changed)
         if (ok) { bw_sb_destroy(line); *line=b; b=(BwStrBuf){0}; }
     }
     bw_sb_destroy(&b);
-    if (!ok && !t->failed) diagnostic(t,NULL,"替换结果超限或内存不足",0);
+    if (!ok && !t->failed) diagnostic(t,NULL,"substitution exceeds memory limit",0);
     return ok;
 }
 static bool sed_output(Tool *t,const BwStrBuf *b,bool newline)
@@ -322,7 +322,7 @@ static bool sed_output(Tool *t,const BwStrBuf *b,bool newline)
 }
 static bool sed_run(Tool *t,Sed *s,const Text *x,size_t *line_no,bool final)
 {
-    if (x->binary) { diagnostic(t,NULL,"sed 不支持含 NUL 的输入",0); return false; }
+    if (x->binary) { diagnostic(t,NULL,"NUL bytes in input are not supported",0); return false; }
     for (size_t i=0;i<x->n && !s->stop && !t->failed;++i) {
         BwStrBuf line={0}, after={0};
         BwSlice a=x->lines[i]; bool nl=a.len && a.data[a.len-1]=='\n', deleted=false;
@@ -366,7 +366,7 @@ static bool sed_run(Tool *t,Sed *s,const Text *x,size_t *line_no,bool final)
         if (ok && !deleted && !s->quiet && !t->failed) ok=sed_output(t,&line,nl);
         if (ok && !t->failed && after.len) ok=emit(t,after.data,after.len);
         bw_sb_destroy(&line); bw_sb_destroy(&after);
-        if (!ok) { if (!t->failed) diagnostic(t,NULL,"内存不足或输出失败",0); return false; }
+        if (!ok) { if (!t->failed) diagnostic(t,NULL,"memory exhausted or write error",0); return false; }
     }
     return !t->failed;
 }
@@ -378,7 +378,7 @@ static BwFd *temp_for(Tool *t,const char *path,BwStrBuf *temp)
 {
     BwStrBuf tmpl={0}; int err=0;
     BwFd *ok=bw_sb_appendf(&tmpl,"%s.bwtools.XXXXXX",path) ? bw_pal_mktemp_open(t->cwd,tmpl.data,temp,&err) : NULL;
-    if (!ok) diagnostic(t,path,"创建同目录临时文件失败",err);
+    if (!ok) diagnostic(t,path,"cannot create temporary file",err);
     bw_sb_destroy(&tmpl); return ok;
 }
 static void remove_temp(Tool *t,BwStrBuf *temp)
@@ -392,12 +392,12 @@ static bool sed_inplace(Tool *t,Sed *s,const char *path,const char *suffix)
     BwStat stat;
     bool ok=false; int err=0;
     if (!strcmp(path,"-") || !bw_pal_stat(t->cwd,path,false,&stat) || !stat.is_regular || stat.is_symlink) {
-        diagnostic(t,path,"原位编辑仅支持普通非链接文件",0); goto done;
+        diagnostic(t,path,"cannot edit non-regular file in place",0); goto done;
     }
     if (!text_read(t,path,&x)) goto done;
     Tool local=*t;
     local.out=temp_for(t,path,&temp);
-    if (!local.out) { diagnostic(t,path,"打开临时文件失败",err); goto done; }
+    if (!local.out) { diagnostic(t,path,"cannot open temporary file",err); goto done; }
     reset_ranges(s);
     size_t no=0;
     bool wrote=sed_run(&local,s,&x,&no,true);
@@ -405,11 +405,11 @@ static bool sed_inplace(Tool *t,Sed *s,const char *path,const char *suffix)
     if (!wrote) { t->failed=true; goto done; }
     if (*suffix && !bw_sb_appendf(&backup,"%s%s",path,suffix)) goto done;
     if (!bw_pal_replace_file(t->cwd,path,temp.data,*suffix?backup.data:NULL,&err)) {
-        diagnostic(t,path,"原子替换失败",err); goto done;
+        diagnostic(t,path,"cannot replace file",err); goto done;
     }
     bw_sb_clear(&temp); ok=true;
 done:
-    if (!ok && !t->failed) diagnostic(t,path,"原位编辑失败",0);
+    if (!ok && !t->failed) diagnostic(t,path,"in-place edit failed",0);
     remove_temp(t,&temp); bw_sb_destroy(&backup); text_free(&x);
     return ok;
 }
@@ -421,6 +421,7 @@ int tool_sed(Tool *t,int argc,char **argv)
     int files=0;
     for (int i=0;i<argc;++i) {
         const char *a=argv[i];
+        if (options && !strcmp(a, "--help")) { bw_sb_destroy(&script); return tool_help(t, "Usage: sed [-nEr] [-i[SUFFIX]] [-e SCRIPT] [SCRIPT] [FILE]...\n  -n suppress automatic printing; -E/-r extended regex; -i edit in place; -e script\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a,"--")) { options=false; continue; }
         if (options && a[0]=='-' && a[1]) {
             for (size_t j=1;a[j];++j) {
@@ -459,7 +460,7 @@ int tool_sed(Tool *t,int argc,char **argv)
         }
     }
     goto done;
-syntax: diagnostic(t,NULL,"未知选项、命令或脚本语法错误",0);
+syntax: diagnostic(t,NULL,"invalid option, command or script syntax",0);
 done: sed_free(&s); bw_sb_destroy(&script); return t->failed?1:0;
 }
 
@@ -470,7 +471,7 @@ static bool blank(unsigned char c) { return c!='\n' && isspace(c); }
 static Key *keys(Tool *t,const Text *x,const Diff *d,BwStrBuf *storage)
 {
     Key *k=calloc(x->n?x->n:1,sizeof(*k));
-    if (!k || !bw_sb_reserve(storage,x->bytes.len)) { free(k); diagnostic(t,NULL,"内存不足",ENOMEM); return NULL; }
+    if (!k || !bw_sb_reserve(storage,x->bytes.len)) { free(k); diagnostic(t,NULL,"memory exhausted",ENOMEM); return NULL; }
     for (size_t i=0;i<x->n;++i) {
         const char *s=x->lines[i].data; size_t n=x->lines[i].len,start=storage->len;
         bool nl=n && s[n-1]=='\n';
@@ -493,7 +494,7 @@ static Key *keys(Tool *t,const Text *x,const Diff *d,BwStrBuf *storage)
         k[i].hash=h;
     }
     return k;
-fail: free(k); diagnostic(t,NULL,"内存不足",ENOMEM); return NULL;
+fail: free(k); diagnostic(t,NULL,"memory exhausted",ENOMEM); return NULL;
 }
 static bool key_equal(Key a,Key b)
 {
@@ -547,7 +548,7 @@ static int diff_text(Tool *t,const Diff *d,const char *pa,const char *pb,const T
     while (suf<a->n-pre && suf<b->n-pre && key_equal(ak[a->n-1-suf],bk[b->n-1-suf])) ++suf;
     size_t an=a->n-pre-suf,bn=b->n-pre-suf,cols=bn+1;
     if (an && bn) {
-        if (an+1>LCS_LIMIT/cols) { diagnostic(t,NULL,"差异矩阵超限",0); goto done; }
+        if (an+1>LCS_LIMIT/cols) { diagnostic(t,NULL,"diff matrix exceeds limit",0); goto done; }
         matrix=calloc((an+1)*cols,sizeof(*matrix));
         if (!matrix) goto oom;
         for (size_t i=an;i--;) for (size_t j=bn;j--;) {
@@ -586,7 +587,7 @@ static int diff_text(Tool *t,const Diff *d,const char *pa,const char *pb,const T
         k=hi;
     }
     rc=1; goto done;
-oom: diagnostic(t,NULL,"内存不足",ENOMEM);
+oom: diagnostic(t,NULL,"memory exhausted",ENOMEM);
 done:
     free(matrix); free(edits); free(ak); free(bk); bw_sb_destroy(&as); bw_sb_destroy(&bs);
     return rc;
@@ -603,7 +604,7 @@ static bool diff_collect(const char *name,bool dir,void *ud)
 static int dir_cmp(const void *a,const void *b) { return strcmp(*(char *const *)a,*(char *const *)b); }
 static bool diff_dir_read(Tool *t,const char *p,DiffDir *d)
 {
-    if (!bw_pal_readdir(t->cwd,p,diff_collect,d) || d->failed) { diagnostic(t,p,"读取目录失败",0); return false; }
+    if (!bw_pal_readdir(t->cwd,p,diff_collect,d) || d->failed) { diagnostic(t,p,"cannot read directory",0); return false; }
     if (d->names.count>1) qsort(d->names.items,d->names.count,sizeof(*d->names.items),dir_cmp);
     return true;
 }
@@ -612,13 +613,13 @@ static int compare_path(Tool *t,const Diff *d,const char *a,const char *b,unsign
     BwStat sa={0},sb={0};
     bool stdin_a=!strcmp(a,"-"),stdin_b=!strcmp(b,"-");
     if ((!stdin_a && !bw_pal_stat(t->cwd,a,false,&sa)) || (!stdin_b && !bw_pal_stat(t->cwd,b,false,&sb))) {
-        diagnostic(t,NULL,"无法读取比较路径属性",0); return 2;
+        diagnostic(t,NULL,"cannot access comparison paths",0); return 2;
     }
     if (sa.is_symlink || sb.is_symlink) {
-        diagnostic(t,NULL,"不跟随比较路径中的符号链接或连接点",0); return 2;
+        diagnostic(t,NULL,"cannot follow symbolic links or junctions in comparison paths",0); return 2;
     }
     if (sa.is_dir && sb.is_dir) {
-        if (depth>=64) { diagnostic(t,NULL,"递归深度超限",0); return 2; }
+        if (depth>=64) { diagnostic(t,NULL,"recursion depth exceeded",0); return 2; }
         DiffDir ad={0},bd={0}; int rc=0;
         if (!diff_dir_read(t,a,&ad) || !diff_dir_read(t,b,&bd)) rc=2;
         else {
@@ -633,10 +634,10 @@ static int compare_path(Tool *t,const Diff *d,const char *a,const char *b,unsign
                     if (cmp<0) ++i; else ++j;
                 } else {
                     BwStrBuf ap={0},bp={0};
-                    if (!join_path(&ap,a,x) || !join_path(&bp,b,y)) { diagnostic(t,NULL,"内存不足",ENOMEM); rc=2; }
+                    if (!join_path(&ap,a,x) || !join_path(&bp,b,y)) { diagnostic(t,NULL,"memory exhausted",ENOMEM); rc=2; }
                     else {
                         BwStat as,bs; int r;
-                        if (!bw_pal_stat(t->cwd,ap.data,false,&as) || !bw_pal_stat(t->cwd,bp.data,false,&bs)) { diagnostic(t,x,"无法读取属性",0); r=2; }
+                        if (!bw_pal_stat(t->cwd,ap.data,false,&as) || !bw_pal_stat(t->cwd,bp.data,false,&bs)) { diagnostic(t,x,"cannot access file",0); r=2; }
                         else if (!d->recursive && as.is_dir && bs.is_dir && !as.is_symlink && !bs.is_symlink) {
                             diff_message(t,"Common subdirectories: ",ap.data," and ",bp.data,"\n"); r=0;
                         } else r=compare_path(t,d,ap.data,bp.data,depth+1);
@@ -661,14 +662,14 @@ static int compare_path(Tool *t,const Diff *d,const char *a,const char *b,unsign
         int rc=2;
         if (join_path(&joined,sa.is_dir?a:b,base))
             rc=sa.is_dir?compare_path(t,d,joined.data,b,1):compare_path(t,d,a,joined.data,1);
-        else diagnostic(t,NULL,"内存不足",ENOMEM);
+        else diagnostic(t,NULL,"memory exhausted",ENOMEM);
         bw_sb_destroy(&joined); return rc;
     }
     if (sa.is_dir || sb.is_dir) {
         diff_message(t,"File ",a," and ",b," are of different types\n"); return 1;
     }
     if ((!stdin_a && !sa.is_regular) || (!stdin_b && !sb.is_regular)) {
-        diagnostic(t,NULL,"仅支持普通文件或标准输入",0); return 2;
+        diagnostic(t,NULL,"only regular files or standard input are supported",0); return 2;
     }
     if (stdin_a && stdin_b) return 0;
     Text x={0},y={0};
@@ -680,6 +681,7 @@ int tool_diff(Tool *t,int argc,char **argv)
     Diff d={.context=3}; bool options=true; int files=0;
     for (int i=0;i<argc;++i) {
         const char *a=argv[i];
+        if (options && !strcmp(a, "--help")) { return tool_help(t, "Usage: diff [OPTION]... FILE1 FILE2\n  -u unified; -U NUM context; -q brief; -i ignore case; -b/-w ignore space; -r recursive\n  --help  display this help and exit\n"); }
         if (options && !strcmp(a,"--")) { options=false; continue; }
         if (options && a[0]=='-' && a[1]) {
             for (size_t k=1;a[k];++k) {
@@ -705,5 +707,5 @@ int tool_diff(Tool *t,int argc,char **argv)
         int rc=compare_path(t,&d,argv[0],argv[1],0);
         return t->failed?2:rc;
     }
-syntax: diagnostic(t,NULL,"未知选项或文件参数错误",0); return 2;
+syntax: diagnostic(t,NULL,"invalid option or file operand",0); return 2;
 }

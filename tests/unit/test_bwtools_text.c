@@ -387,6 +387,14 @@ int main(int argc, char **argv)
     assert(bw_pal_resolve_path(tmp.data, name.data, &dir));
     bw_sb_destroy(&tmp); bw_sb_destroy(&name);
     assert(bw_pal_self_exe(&self));
+    const char *names[]={"tee","tr","cut","sort","uniq","seq","sleep","env"};
+    int (*fns[])(Tool *, int, char **)={tool_tee,tool_tr,tool_cut,tool_sort,tool_uniq,tool_seq,tool_sleep,tool_env};
+    for (size_t i=0;i<sizeof(fns)/sizeof(*fns);++i) {
+        require_unread=true;
+        assert(RUN(fns[i], "untouched", "--help")==0 && !errors.len);
+        require_unread=false;
+        assert(strstr(out.data,"Usage: ") && strstr(out.data,names[i]));
+    }
     test_tee(); test_tr(); test_cut(); test_sort(); test_uniq(); test_seq_sleep(); test_env();
     remove_file("input"); remove_file("output"); remove_file("error");
     assert(bw_pal_rmdir(dir.data, dir.data, NULL));

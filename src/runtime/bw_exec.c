@@ -1,6 +1,8 @@
 #include "runtime/bw_internal.h"
 #include "frontend/bw_parser.h"
 #include <errno.h>
+#include <ctype.h>
+#include "builtins/bw_builtin_table.h"
 #include <stdio.h>
 #include <limits.h>
 
@@ -8,7 +10,7 @@ enum { BW_MAX_EXEC_DEPTH = 64, BW_MAX_NODE_DEPTH = 256 };
 
 static BwExecResult depth_error(BwShell *sh)
 {
-    bw_ctx_printf_fd(sh, 2, "执行深度超限\n");
+    bw_ctx_printf_fd(sh, 2, "maximum execution depth exceeded\n");
     sh->depth_exceeded = true;
     return (BwExecResult){BW_FLOW_EXIT_SHELL, 1, 0};
 }
@@ -32,6 +34,132 @@ static BwFd *closed_stream(int fd)
     if (fd == 0) { bw_fd_release(w); return r; }
     bw_fd_release(r); return w;
 }
+/* 限制候选长度与目录枚举数量，不调用外部程序。 */
+enum { SPELL_LEN = 256, SPELL_COUNT = 3, SPELL_DIR_LIMIT = 512 };
+typedef struct {
+    const char *word, *cwd, *dir, *ext;
+    char names[SPELL_COUNT][SPELL_LEN];
+    unsigned scores[SPELL_COUNT];
+    size_t seen, count;
+} Spell;
+static unsigned edit_distance(const char *a, const char *b)
+{
+    size_t na=strlen(a), nb=strlen(b);
+    unsigned row[SPELL_LEN];
+    if (na>=SPELL_LEN || nb>=SPELL_LEN || na>nb+2 || nb>na+2) return 3;
+    for (size_t j=0; j<=nb; ++j) row[j]=(unsigned)j;
+    for (size_t i=1; i<=na; ++i) {
+        unsigned diagonal=row[0]; row[0]=(unsigned)i;
+        for (size_t j=1; j<=nb; ++j) {
+            unsigned old=row[j], score=diagonal+(a[i-1]!=b[j-1]);
+            if (row[j-1]+1<score) score=row[j-1]+1;
+            if (old+1<score) score=old+1;
+            row[j]=score; diagonal=old;
+        }
+    }
+    return row[nb];
+}
+static void spell_add(Spell *s, const char *name)
+{
+    for (const unsigned char *p=(const unsigned char *)name; *p; ++p)
+        if (*p<32 || *p==127) return;
+    unsigned score=edit_distance(s->word,name);
+    if (!score || score>2) return;
+    size_t pos=0;
+    for (;pos<s->count;++pos) {
+        if (!strcmp(name,s->names[pos])) return;
+        if (score<s->scores[pos]) break;
+    }
+    if (pos==SPELL_COUNT) return;
+    if (s->count<SPELL_COUNT) ++s->count;
+    for (size_t j=s->count-1;j>pos;--j) {
+        memcpy(s->names[j],s->names[j-1],SPELL_LEN);
+        s->scores[j]=s->scores[j-1];
+    }
+    strcpy(s->names[pos],name);
+    s->scores[pos]=score;
+}
+static bool spell_named(const char *name, const char *value, void *ud)
+{
+    (void)value; spell_add(ud,name); return true;
+}
+#ifdef _WIN32
+static bool spell_ext(const char *suffix, const char *ext)
+{
+    if (!ext) ext=".COM;.EXE;.BAT;.CMD";
+    size_t n=strlen(suffix);
+    while (*ext) {
+        const char *end=strchr(ext,';');
+        size_t m=end?(size_t)(end-ext):strlen(ext);
+        if (n==m) {
+            size_t i=0;
+            while (i<n && tolower((unsigned char)suffix[i])==tolower((unsigned char)ext[i])) ++i;
+            if (i==n) return true;
+        }
+        if (!end) break;
+        ext=end+1;
+    }
+    return false;
+}
+#endif
+static bool spell_file(const char *name, bool is_dir, void *ud)
+{
+    Spell *s=ud;
+    if (++s->seen>SPELL_DIR_LIMIT) return false;
+    if (is_dir || strlen(name)>=SPELL_LEN) return true;
+    char stem[SPELL_LEN];
+    strcpy(stem,name);
+#ifdef _WIN32
+    char *dot=strrchr(stem,'.');
+    if (dot && spell_ext(dot,s->ext)) *dot=0;
+#endif
+    if (edit_distance(s->word,stem)<=2 || edit_distance(s->word,name)<=2) {
+        BwStrBuf full={0}, exe={0}, interp={0}, arg={0};
+        if (bw_sb_append_cstr(&full,s->dir) && bw_sb_push_char(&full,'/') &&
+            bw_sb_append_cstr(&full,name) &&
+            bw_pal_find_exe(s->cwd,full.data,NULL,s->ext,&exe,&interp,&arg,NULL)!=BW_EXE_NONE) {
+            spell_add(s,stem);
+            if (strcmp(stem,name)) spell_add(s,name);
+        }
+        bw_sb_destroy(&full); bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg);
+    }
+    return true;
+}
+static void suggest_command(BwShell *sh, const char *word, const char *path, const char *ext)
+{
+    if (!*word || strlen(word)>=SPELL_LEN || strpbrk(word,"/\\:")) return;
+    Spell s={.word=word,.cwd=sh->cwd,.ext=ext};
+#define SPELL_BUILTIN(name, fn, usage, summary, details) if (bw_shell_lookup_builtin(sh,name)) spell_add(&s,name);
+    BW_BUILTIN_TABLE(SPELL_BUILTIN)
+#undef SPELL_BUILTIN
+    bw_shell_iter_aliases(sh,spell_named,&s);
+    bw_shell_iter_funcs(sh,spell_named,&s);
+    if (path) {
+#ifdef _WIN32
+        const char sep=';';
+#else
+        const char sep=':';
+#endif
+        /* 每个 PATH 目录至多扫描 512 项；目录数量也设一个上限。 */
+        for (size_t i=0;i<64;++i) {
+            const char *end=strchr(path,sep);
+            size_t n=end?(size_t)(end-path):strlen(path);
+            BwStrBuf dir={0};
+            if (n?bw_sb_append(&dir,path,n):bw_sb_append_cstr(&dir,".")) {
+                s.dir=dir.data; s.seen=0;
+                bw_pal_readdir(sh->cwd,s.dir,spell_file,&s);
+            }
+            bw_sb_destroy(&dir);
+            if (!end) break;
+            path=end+1;
+        }
+    }
+    if (s.count) {
+        bw_ctx_printf_fd(sh,2,"Did you mean: ");
+        for (size_t i=0;i<s.count;++i) bw_ctx_printf_fd(sh,2,"%s%s",i?", ":"",s.names[i]);
+        bw_ctx_printf_fd(sh,2,"?\n");
+    }
+}
 static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
                              const BwEnvKV *extra, size_t n, unsigned depth)
 {
@@ -42,11 +170,16 @@ static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
     const char *ext = env_override(sh, "PATHEXT", extra, n, &ext_owned);
     BwStrBuf exe = {0}, interp = {0}, arg = {0}; int err = 0;
     BwExeKind kind = bw_pal_find_exe(sh->cwd, argv[0], path, ext, &exe, &interp, &arg, &err);
-    free(path_owned); free(ext_owned);
     BwExecResult r = bw_result(126);
     if (kind == BW_EXE_NONE) {
         r.status = err == ENOENT ? 127 : 126;
-        bw_ctx_printf_fd(sh, 2, "%s: %s\n", argv[0], r.status == 127 ? "找不到命令" : "无法执行");
+        bool explicit_path=strpbrk(argv[0],"/\\:")!=NULL;
+        BwStat st;
+        const char *message=r.status==127 && !explicit_path ? "command not found" : strerror(err?err:EACCES);
+        if (explicit_path && r.status==126 && bw_pal_stat(sh->cwd,argv[0],true,&st) && st.is_dir)
+            message="Is a directory";
+        bw_ctx_printf_fd(sh,2,"bash: %s: %s\n",argv[0],message);
+        if (r.status==127 && sh->opts.interactive && !sh->subshell_depth && depth==0) suggest_command(sh,argv[0],path,ext);
     } else if (kind == BW_EXE_SHEBANG) {
         const char **args = calloc(argc + 3, sizeof(*args));
         if (args) {
@@ -76,9 +209,10 @@ static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
                 if (bw_pal_wait(proc, sh->cancel, &status, &err)) r = bw_result(status);
                 else if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
                 bw_pal_proc_destroy(proc);
-            } else bw_ctx_printf_fd(sh, 2, "%s: 启动失败 (%d)\n", argv[0], err);
+            } else bw_ctx_printf_fd(sh, 2, "bash: %s: %s\n", argv[0], strerror(err?err:EIO));
         }
     }
+    free(path_owned); free(ext_owned);
     bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg); return r;
 }
 BwExecResult bw_shell_exec_external(BwShell *sh, const char *const *argv, size_t argc, const BwEnvKV *extra, size_t n)
@@ -191,7 +325,11 @@ static BwExecResult simple(BwShell *sh, const BwNode *node, bool suppressed)
         const BwAssign *a = &node->as.simple.assignments[i];
         if (a->declaration_word) continue;
         if ((temp && !bw_var_temp(sh, a->name)) || !assignment(sh, a) ||
-            (temp && !bw_var_set_attr(sh, a->name, BW_VAR_EXPORT, true))) goto restore;
+            (temp && !bw_var_set_attr(sh, a->name, BW_VAR_EXPORT, true))) {
+            if (!sh->expansion_fatal && (bw_var_get_attr(sh,a->name)&BW_VAR_READONLY))
+                bw_ctx_printf_fd(sh,2,"%s: readonly variable\n",a->name);
+            goto restore;
+        }
     }
     if (!args.count) { r = bw_result(sh->had_cmdsub ? sh->cmdsub_status : 0); goto restore; }
     if (sh->opts.xtrace) {
@@ -434,7 +572,7 @@ BwExecResult bw_shell_eval(BwShell *sh, const char *src, size_t len, const char 
     bool reg = bw_cancel_register_thread(sh->cancel);
     if (p.status == BW_PARSE_OK) r = bw_shell_exec_node(sh, p.root, sh->suppress);
     else if (p.status != BW_PARSE_EOF) {
-        bw_ctx_printf_fd(sh, 2, "%s:%u:%u: %s\n", source_name ? source_name : "bash", (unsigned)p.err_line, (unsigned)p.err_col, p.err_msg);
+        bw_ctx_printf_fd(sh, 2, "%s: line %u: syntax error: %s\n", source_name && strcmp(source_name,"-c") ? source_name : "bash", (unsigned)p.err_line, p.err_msg);
         r = bw_result(2);
     }
     if (reg) bw_cancel_unregister_thread(sh->cancel);

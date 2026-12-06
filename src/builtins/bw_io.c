@@ -139,11 +139,11 @@ BI(printf)
 {
     int i=1;const char *var=NULL;
     if(i<argc&&eq(argv[i],"-v")) {
-        if(i+1>=argc) return err(sh,argv[0],"缺少变量名",2);
+        if(i+1>=argc) return err(sh,argv[0],"missing variable name",2);
         var=argv[i+1];i+=2;
     }
     if(i<argc&&eq(argv[i],"--")) ++i;
-    if(i==argc) return err(sh,argv[0],"缺少格式",2);
+    if(i==argc) return err(sh,argv[0],"missing format",2);
     const char *fmt=argv[i++];BwStrBuf out={0},format={0};bool stop=false,ok=escapes(&format,fmt,false,&stop),valid=true;
     /* 格式转义后按长度扫描，允许输出 NUL。 */
     bool format_stop=stop;stop=false;
@@ -199,7 +199,7 @@ done:
     if(var) {if(ok) ok=bw_bi_assign(sh,var,str(&out));}
     else if(!write_buf(sh,1,&out)) ok=false;
     bw_sb_destroy(&out);bw_sb_destroy(&format);
-    if(!ok||!valid) return err(sh,argv[0],"格式、数值或输出错误",1);
+    if(!ok||!valid) return err(sh,argv[0],"invalid format, number or write error",1);
     return result(0);
 }
 static bool ifs_space(char c,const char *ifs) {return c&&strchr(" \t\n",c)&&strchr(ifs,c);}
@@ -212,9 +212,9 @@ BI(read)
         for(const char *p=argv[i]+1;*p;++p) {
             char opt=*p;
             if(opt=='r') {raw=true;continue;}
-            if(!strchr("ndpau",opt)) return err(sh,argv[0],"无效选项",2);
+            if(!strchr("ndpau",opt)) return err(sh,argv[0],"invalid option",2);
             const char *value=p[1]?p+1:(++i<argc?argv[i]:NULL);
-            if(!value) return err(sh,argv[0],"缺少选项参数",2);
+            if(!value) return err(sh,argv[0],"option requires an argument",2);
             intmax_t n;
             if(opt=='n') {if(!integer(value,&limit,10)||limit<0) return result(2);}
             else if(opt=='u') {if(!integer(value,&n,10)||n<0||n>=BW_MAX_FDS) return result(1);fd=(int)n;}

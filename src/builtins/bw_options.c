@@ -10,7 +10,7 @@ static const Option shell_options[]={
 static const Option shopts[]={
     OPT("nullglob",0,nullglob),OPT("dotglob",0,dotglob),OPT("globstar",0,globstar),
     OPT("nocaseglob",0,nocaseglob),OPT("nocasematch",0,nocasematch),
-    OPT("lastpipe",0,lastpipe),OPT("braceexpand",0,braceexpand)
+    OPT("cdspell",0,cdspell),OPT("lastpipe",0,lastpipe),OPT("braceexpand",0,braceexpand)
 };
 #undef OPT
 static bool *value(BwShell *sh,const Option *opt) {return (bool *)((char *)bw_shell_opts(sh)+opt->offset);}
@@ -46,7 +46,7 @@ BI(set)
         for(;*p;++p) {
             if(*p=='o') {
                 const char *name=p[1]?p+1:(i+1<argc?argv[++i]:NULL);
-                if(name) {if(!bw_builtin_set_option(sh,name,enable)) return err(sh,argv[0],"无效选项名",2);}
+                if(name) {if(!bw_builtin_set_option(sh,name,enable)) return err(sh,argv[0],"invalid option name",2);}
                 else {
                     for(size_t j=0;j<sizeof(shell_options)/sizeof(*shell_options);++j) {
                         const Option *opt=&shell_options[j];
@@ -57,7 +57,7 @@ BI(set)
                 }
                 break;
             }
-            if(!bw_builtin_set_short(sh,*p,enable)) return err(sh,argv[0],"无效选项",2);
+            if(!bw_builtin_set_short(sh,*p,enable)) return err(sh,argv[0],"invalid option",2);
         }
     }
     if(positional||i<argc) bw_shell_set_args(sh,bw_shell_arg0(sh),argv+i,(size_t)(argc-i));
@@ -72,7 +72,7 @@ BI(shopt)
             case 's':if(mode<0) return result(2);mode=1;break;
             case 'u':if(mode>0) return result(2);mode=-1;break;
             case 'q':quiet=true;break;case 'p':print=true;break;case 'o':use_shell=true;break;
-            default:return err(sh,argv[0],"无效选项",2);
+            default:return err(sh,argv[0],"invalid option",2);
         }
     }
     const Option *table=use_shell?shell_options:shopts;
@@ -89,7 +89,7 @@ BI(shopt)
     }
     for(;i<argc;++i) {
         size_t j=0;while(j<count&&!eq(argv[i],table[j].name)) ++j;
-        if(j==count) {bw_ctx_printf_fd(sh,2,"shopt: %s: 未知选项\n",argv[i]);status=1;continue;}
+        if(j==count) {bw_ctx_printf_fd(sh,2,"shopt: %s: invalid option\n",argv[i]);status=1;continue;}
         bool *v=value(sh,&table[j]);
         if(mode) *v=mode>0;
         else {

@@ -43,5 +43,5 @@ BI(echo); BI(printf); BI(read);
 BI(export); BI(unset); BI(declare); BI(local); BI(readonly);
 BI(exit); BI(return); BI(break); BI(continue); BI(shift); BI(source); BI(eval); BI(exec);
 BI(set); BI(shopt); BI(alias); BI(unalias); BI(trap); BI(history);
-BI(test); BI(true); BI(false);
+BI(help); BI(test); BI(true); BI(false);
 #endif

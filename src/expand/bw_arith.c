@@ -224,7 +224,7 @@ BwArithStatus bw_arith_eval(const char *s,size_t n,const BwArithHooks *h,int64_t
         if(p.p!=p.n) fail(&p,BW_ARITH_ERR_SYNTAX);
     }
     if(err && cap) {
-        static const char *msg[]={"","算术语法错误","除数为零","算术溢出","算术递归过深","变量只读"};
+        static const char *msg[]={"","arithmetic syntax error","division by 0","arithmetic overflow","arithmetic recursion limit exceeded","readonly variable"};
         (void)snprintf(err,cap,"%s",msg[p.err]);
     }
     return p.err;

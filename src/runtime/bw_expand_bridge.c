@@ -79,7 +79,7 @@ static void cmdsub_worker(void *ud)
 {
     CmdSub *c = ud;
     bool reg = bw_cancel_register_thread(c->sh->cancel);
-    c->result = bw_shell_eval(c->sh, c->src, c->len, "命令替换");
+    c->result = bw_shell_eval(c->sh, c->src, c->len, "command substitution");
     bw_shell_run_exit_trap(c->sh);
     if (reg) bw_cancel_unregister_thread(c->sh->cancel);
     bw_shell_destroy(c->sh);

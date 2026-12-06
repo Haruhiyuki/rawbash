@@ -57,7 +57,7 @@ static int show_vars(BwShell *sh,int argc,const char *const *argv,int i,unsigned
     if(i==argc) {bw_var_iter(sh,print_var,&p);return p.status;}
     for(;i<argc;++i) {
         NamedPrint n={p,argv[i],false};bw_var_iter(sh,print_named,&n);
-        if(!n.found) {bw_ctx_printf_fd(sh,2,"%s: %s: 未声明\n",argv[0],argv[i]);p.status=1;}
+        if(!n.found) {bw_ctx_printf_fd(sh,2,"%s: %s: not found\n",argv[0],argv[i]);p.status=1;}
         if(n.print.status) p.status=1;
     }
     return p.status;
@@ -65,7 +65,7 @@ static int show_vars(BwShell *sh,int argc,const char *const *argv,int i,unsigned
 typedef enum { DECLARE, LOCAL, EXPORT, READONLY } Mode;
 static BwExecResult declarations(BwShell *sh,int argc,const char *const *argv,Mode mode)
 {
-    if(mode==LOCAL&&!bw_shell_func_depth(sh)) return err(sh,argv[0],"只能在函数内使用",1);
+    if(mode==LOCAL&&!bw_shell_func_depth(sh)) return err(sh,argv[0],"can only be used in a function",1);
     unsigned add=mode==EXPORT?BW_VAR_EXPORT:mode==READONLY?BW_VAR_READONLY:0,remove=0;
     bool print=false,global=false;int i=1,status=0;
     for(;i<argc&&(argv[i][0]=='-'||argv[i][0]=='+')&&argv[i][1];++i) {
@@ -82,7 +82,7 @@ static BwExecResult declarations(BwShell *sh,int argc,const char *const *argv,Mo
             case 'r':if(mode!=DECLARE&&mode!=LOCAL) return result(2);a=BW_VAR_READONLY;break;
             case 'x':if(mode!=DECLARE&&mode!=LOCAL) return result(2);a=BW_VAR_EXPORT;break;
             case 'n':if(mode!=EXPORT) return result(2);remove|=BW_VAR_EXPORT;add&=~BW_VAR_EXPORT;break;
-            default:return err(sh,argv[0],"无效选项",2);
+            default:return err(sh,argv[0],"invalid option",2);
             }
             if(enable) {add|=a;remove&=~a;} else {remove|=a;add&=~a;}
         }
@@ -113,7 +113,12 @@ static BwExecResult declarations(BwShell *sh,int argc,const char *const *argv,Mo
             if(ok&&(add&BW_VAR_READONLY)) ok=bw_var_set_attr(sh,base.data,BW_VAR_READONLY,true);
             if(ok&&!equal&&!add&&!remove) ok=bw_var_set_attr(sh,base.data,0,true);
         }
-        if(!ok) {bw_ctx_printf_fd(sh,2,"%s: %s: 声明或赋值失败\n",argv[0],str(&name));status=1;}
+        if(!ok) {
+            const char *reason=!ident(str(&base))?"not a valid identifier":
+                (bw_var_get_attr(sh,str(&base))&BW_VAR_READONLY)?"readonly variable":"declaration or assignment failed";
+            bw_ctx_printf_fd(sh,2,"%s: %s: %s\n",argv[0],str(&name),reason);
+            status=1;
+        }
         bw_sb_destroy(&name);bw_sb_destroy(&base);
     }
     return result(status);
@@ -136,7 +141,7 @@ BI(unset)
         if(eq(argv[i],"--")) {++i;break;}
         if(eq(argv[i],"-f")) func=true;
         else if(eq(argv[i],"-v")) var=true;
-        else return err(sh,argv[0],"无效选项",2);
+        else return err(sh,argv[0],"invalid option",2);
     }
     if(func&&var) return result(2);
     for(;i<argc;++i) {
@@ -153,7 +158,7 @@ BI(unset)
             if(target&&!var&&bw_shell_has_func(sh,s,strlen(s))) ok=bw_shell_unset_func(sh,s,strlen(s));
             else ok=bw_var_unset(sh,s);
         }
-        if(!ok) {bw_ctx_printf_fd(sh,2,"%s: %s: 无法取消声明\n",argv[0],s);status=1;}
+        if(!ok) {bw_ctx_printf_fd(sh,2,"%s: %s: cannot unset\n",argv[0],s);status=1;}
     }
     return result(status);
 }

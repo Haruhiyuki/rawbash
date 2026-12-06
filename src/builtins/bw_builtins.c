@@ -1,20 +1,50 @@
 #include "builtins/bw_builtin_internal.h"
+#include "builtins/bw_builtin_table.h"
+
+static const struct {
+    const char *name;
+    BwBuiltinFn fn;
+    const char *usage, *summary, *details;
+} table[] = {
+#define ENTRY(name, fn, usage, summary, details) {name, bw_bi_##fn, usage, summary, details},
+    BW_BUILTIN_TABLE(ENTRY)
+#undef ENTRY
+};
+#define COUNT (sizeof(table)/sizeof(*table))
 BwBuiltinFn bw_builtins_lookup(const char *name,size_t len)
 {
-    static const struct { const char *name; BwBuiltinFn fn; } table[]={
-#define ENTRY(n) {#n,bw_bi_##n}
-        ENTRY(cd),ENTRY(pwd),ENTRY(type),ENTRY(command),ENTRY(builtin),
-        ENTRY(echo),ENTRY(printf),ENTRY(read),ENTRY(export),ENTRY(unset),
-        ENTRY(declare),{"typeset",bw_bi_declare},ENTRY(local),ENTRY(readonly),
-        ENTRY(exit),ENTRY(return),ENTRY(break),ENTRY(continue),ENTRY(shift),
-        ENTRY(source),{".",bw_bi_source},ENTRY(eval),ENTRY(exec),ENTRY(set),
-        ENTRY(shopt),ENTRY(alias),ENTRY(unalias),ENTRY(trap),ENTRY(history),
-        ENTRY(test),{"[",bw_bi_test},ENTRY(true),ENTRY(false),{":",bw_bi_true}
-#undef ENTRY
-    };
-    for(size_t i=0;i<sizeof(table)/sizeof(*table);++i)
+    for(size_t i=0;i<COUNT;++i)
         if(strlen(table[i].name)==len && !memcmp(table[i].name,name,len)) return table[i].fn;
     return NULL;
+}
+void bw_builtins_iter(BwBuiltinNameIterFn cb, void *ud)
+{
+    if (!cb) return;
+    for (size_t i=0; i<COUNT; ++i) if (!cb(table[i].name, ud)) break;
+}
+BI(help)
+{
+    bool terse=false;
+    int i=1, status=0;
+    if (i<argc && eq(argv[i], "-s")) { terse=true; ++i; }
+    if (i<argc && eq(argv[i], "--")) ++i;
+    else if (i<argc && argv[i][0]=='-') return err(sh, "help", "invalid option", 2);
+    if (i==argc) {
+        for (size_t j=0; j<COUNT; ++j)
+            if (bw_ctx_printf_fd(sh, 1, "%-10s %s\n", table[j].name, table[j].summary)<0) return result(1);
+    }
+    for (; i<argc; ++i) {
+        size_t j=0;
+        while (j<COUNT && !eq(argv[i], table[j].name)) ++j;
+        if (j==COUNT) {
+            bw_ctx_printf_fd(sh, 2, "bash: help: no help topics match `%s'. Try `help'.\n", argv[i]);
+            status=1;
+            continue;
+        }
+        if (bw_ctx_printf_fd(sh,1,"%s: %s\n",table[j].name,table[j].usage)<0) return result(1);
+        if (!terse && bw_ctx_printf_fd(sh,1,"    %s\n    %s\n",table[j].summary,table[j].details)<0) return result(1);
+    }
+    return result(status);
 }
 BI(true) { (void)sh;(void)argc;(void)argv;return result(0); }
 BI(false) { (void)sh;(void)argc;(void)argv;return result(1); }

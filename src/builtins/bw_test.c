@@ -99,7 +99,7 @@ static bool expression(Test *t,unsigned depth)
 BI(test)
 {
     if(eq(argv[0],"[")) {
-        if(argc<2||!eq(argv[argc-1],"]")) return err(sh,argv[0],"缺少 ]",2);
+        if(argc<2||!eq(argv[argc-1],"]")) return err(sh,argv[0],"missing ']'",2);
         --argc;
     }
     Test t={sh,argc-1,argv+1,0,false};bool v=false;
@@ -110,7 +110,7 @@ BI(test)
     case 2:
         if(eq(t.argv[0],"!")) return result(*t.argv[1]!=0);
         if(unary_op(t.argv[0])) return result(!unary(&t,t.argv[0],t.argv[1]));
-        return err(sh,argv[0],"需要一元运算符",2);
+        return err(sh,argv[0],"unary operator expected",2);
     case 3:
         if(binary_op(t.argv[1])) {v=binary(&t,t.argv[0],t.argv[1],t.argv[2]);t.pos=3;break;}
         if(eq(t.argv[0],"(")&&eq(t.argv[2],")")) return result(!*t.argv[1]);
@@ -118,6 +118,6 @@ BI(test)
         v=expression(&t,0);break;
     default:v=expression(&t,0);break;
     }
-    if(t.error||t.pos!=t.argc) return err(sh,argv[0],"无效表达式",2);
+    if(t.error||t.pos!=t.argc) return err(sh,argv[0],"invalid expression",2);
     return result(!v);
 }

@@ -1,6 +1,7 @@
 #include "frontend/bw_lexer.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 typedef struct { BwNode *node; size_t index; BwSlice delimiter; } Pending;
 typedef struct AliasFrame {
@@ -56,16 +57,25 @@ static bool accept_word(Parser *p,const char *s) {
     take(p); return true;
 }
 static void expected(Parser *p,const char *s) {
-    BwParseStatus status=kind(p)==TK_EOF?BW_PARSE_INCOMPLETE:BW_PARSE_ERROR;
-    bw_lex_fail(&p->lex,status,s);
+    BwToken *t=token(p);
+    BwParseStatus status=t->kind==TK_EOF?BW_PARSE_INCOMPLETE:BW_PARSE_ERROR;
+    if (status==BW_PARSE_INCOMPLETE) {
+        bw_lex_fail(&p->lex,status,"unexpected end of file");
+    } else if (t->raw && t->len) {
+        char message[256];
+        const char *raw=t->kind==TK_NL?"newline":t->raw;
+        size_t len=t->kind==TK_NL?7:t->len;
+        snprintf(message,sizeof(message),"near unexpected token `%.*s'",(int)(len>160?160:len),raw);
+        bw_lex_fail(&p->lex,status,message);
+    } else bw_lex_fail(&p->lex,status,s);
 }
 static bool require(Parser *p,BwTokenKind k) {
     if(accept(p,k)) return true;
-    expected(p,"缺少预期的语法符号"); return false;
+    expected(p,"unexpected token"); return false;
 }
 static bool require_word(Parser *p,const char *s) {
     if(accept_word(p,s)) return true;
-    expected(p,"缺少预期的保留字"); return false;
+    expected(p,"unexpected reserved word"); return false;
 }
 static BwNode *node(Parser *p,BwNodeKind k) {
     BwNode *n=BW_NEW(&p->lex,BwNode);
@@ -73,21 +83,21 @@ static BwNode *node(Parser *p,BwNodeKind k) {
     return n;
 }
 static BwWord *word(Parser *p) {
-    if(kind(p)!=TK_WORD) { expected(p,"缺少词"); return NULL; }
+    if(kind(p)!=TK_WORD) { expected(p,"expected word"); return NULL; }
     BwWord *w=token(p)->word; take(p); return w;
 }
 static char *name(Parser *p) {
     BwToken t=*token(p);
     if(t.kind!=TK_WORD || !t.len || !bw_lex_name_start(t.raw[0])) {
-        expected(p,"无效标识符"); return NULL;
+        expected(p,"not a valid identifier"); return NULL;
     }
     for(size_t i=1;i<t.len;++i) if(!bw_lex_name_char(t.raw[i])) {
-        expected(p,"无效标识符"); return NULL;
+        expected(p,"not a valid identifier"); return NULL;
     }
     take(p); return (char *)bw_lex_slice(&p->lex,t.raw,t.len).data;
 }
 static void append(Parser *p,BwStrBuf *b,const char *s,size_t n) {
-    if(!bw_sb_append(b,s,n)) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"内存不足");
+    if(!bw_sb_append(b,s,n)) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"memory exhausted");
 }
 
 static void collect_heredocs(Parser *p) {
@@ -129,7 +139,7 @@ static void collect_heredocs(Parser *p) {
             bw_sb_destroy(&line);
             if(found) break;
         }
-        if(!found) bw_lex_fail(l,BW_PARSE_INCOMPLETE,"未结束的 heredoc");
+        if(!found) bw_lex_fail(l,BW_PARSE_INCOMPLETE,"unexpected EOF in here-document");
         else if(r->heredoc_quoted) {
             r->heredoc_body=BW_NEW(l,BwWord);
             if(r->heredoc_body) {
@@ -249,7 +259,7 @@ static bool alias_expand(Parser *p) {
         const char *value=p->lex.opts.alias_fn(t.raw,t.len,p->lex.opts.alias_userdata);
         if(!value) break;
         if(depth>=p->lex.opts.max_depth) {
-            bw_lex_fail(&p->lex,BW_PARSE_ERROR,"别名嵌套过深"); break;
+            bw_lex_fail(&p->lex,BW_PARSE_ERROR,"alias nesting too deep"); break;
         }
         AliasFrame *frame=BW_NEW(&p->lex,AliasFrame);
         if(!frame) break;
@@ -297,7 +307,7 @@ static BwNode *simple(Parser *p) {
     }
     p->lex.assignment_mode=true;
     if(!n->as.simple.word_count && !n->as.simple.assignment_count && !n->redir_count)
-        expected(p,"缺少命令");
+        expected(p,"expected command");
     return n;
 }
 static bool is_stop(Parser *p,const char *const *stops,bool rp,bool ce) {
@@ -321,7 +331,7 @@ static BwNode *list(Parser *p,const char *const *stops,bool rp,bool ce) {
         else if(kind(p)==TK_NL) newline(p);
         else if(kind(p)==TK_EOF || (rp && kind(p)==TK_RP) ||
                 (ce && (kind(p)==TK_DSEMI || kind(p)==TK_FALL || kind(p)==TK_CONT))) break;
-        else { expected(p,"缺少命令分隔符"); break; }
+        else { expected(p,"expected command separator"); break; }
         newlines(p);
     }
     return n;
@@ -347,7 +357,7 @@ static BwNode *and_or(Parser *p) {
     /* 二元节点的左深度也必须有界，避免提升/释放调试遍历时溢栈。 */
     uint32_t count=0;
     while(ok(p) && (kind(p)==TK_AND || kind(p)==TK_OR)) {
-        if(++count>=p->lex.opts.max_depth) { bw_lex_fail(&p->lex,BW_PARSE_ERROR,"连接表达式过深"); break; }
+        if(++count>=p->lex.opts.max_depth) { bw_lex_fail(&p->lex,BW_PARSE_ERROR,"list nesting too deep"); break; }
         BwAndOr op=kind(p)==TK_AND?BW_AND:BW_OR;
         take(p); newlines(p);
         BwNode *right=pipeline(p);
@@ -362,13 +372,13 @@ static BwNode *group(Parser *p,bool brace) {
     if(!n) return NULL;
     const char *const stop[]={"}",NULL};
     n->as.group.body=list(p,brace?stop:NULL,!brace,false);
-    if(ok(p) && n->as.group.body && !n->as.group.body->as.list.item_count && kind(p)!=TK_EOF) expected(p,"空复合命令");
+    if(ok(p) && n->as.group.body && !n->as.group.body->as.list.item_count && kind(p)!=TK_EOF) expected(p,"empty compound command");
     if(brace) require_word(p,"}"); else require(p,TK_RP);
     return n;
 }
 static void nonempty(Parser *p,BwNode *b) {
     if(ok(p) && b && !b->as.list.item_count && kind(p)!=TK_EOF)
-        expected(p,"空命令列表");
+        expected(p,"empty command list");
 }
 static BwNode *if_stmt(Parser *p) {
     BwNode *n=node(p,BW_NODE_IF);
@@ -414,7 +424,7 @@ static BwNode *for_stmt(Parser *p) {
                 start=i+1;
             }
         }
-        if(count!=3 || start!=t.len+1) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"算术 for 需要三个表达式");
+        if(count!=3 || start!=t.len+1) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"arithmetic for loop requires three expressions");
         accept(p,TK_SEMI); n->as.arith_for.body=do_body(p); return n;
     }
     BwNode *n=node(p,BW_NODE_FOR);
@@ -428,7 +438,7 @@ static BwNode *for_stmt(Parser *p) {
             if(slot) *slot=word(p);
         }
     }
-    if(!accept(p,TK_SEMI) && kind(p)!=TK_NL && !word_is(p,"do")) expected(p,"缺少 for 分隔符");
+    if(!accept(p,TK_SEMI) && kind(p)!=TK_NL && !word_is(p,"do")) expected(p,"expected for loop separator");
     n->as.for_stmt.body=do_body(p); return n;
 }
 static BwNode *case_stmt(Parser *p) {
@@ -451,7 +461,7 @@ static BwNode *case_stmt(Parser *p) {
         if(accept(p,TK_FALL)) item->term=BW_CASE_FALLTHROUGH;
         else if(accept(p,TK_CONT)) item->term=BW_CASE_CONTINUE;
         else if(accept(p,TK_DSEMI)) item->term=BW_CASE_BREAK;
-        else if(!word_is(p,"esac")) { expected(p,"缺少 case 结束符"); break; }
+        else if(!word_is(p,"esac")) { expected(p,"expected case terminator"); break; }
         newlines(p);
     }
     require_word(p,"esac"); return n;
@@ -468,7 +478,7 @@ static BwSlice op_take(Parser *p) {
     BwSlice s=bw_lex_slice(&p->lex,token(p)->raw,token(p)->len); take(p); return s;
 }
 static BwWord *cond_word(Parser *p) {
-    if(word_is(p,"]]")) { expected(p,"缺少条件操作数"); return NULL; }
+    if(word_is(p,"]]")) { expected(p,"conditional binary operator expected"); return NULL; }
     return word(p);
 }
 static BwCond *cond_primary(Parser *p) {
@@ -487,7 +497,7 @@ static BwCond *cond_primary(Parser *p) {
     } else {
         c=cond_new(p,BW_COND_WORD);
         if(c) {
-            if(word_is(p,"]]")) expected(p,"缺少条件表达式");
+            if(word_is(p,"]]")) expected(p,"conditional expression expected");
             else c->word=word(p);
             if(ok(p) && among(p,binary)) {
                 c->kind=BW_COND_BINARY;
@@ -508,7 +518,7 @@ static BwCond *cond_join(Parser *p,bool is_or) {
     BwCond *left=is_or?cond_and(p):cond_primary(p);
     uint32_t count=0;
     while(ok(p) && accept(p,is_or?TK_OR:TK_AND)) {
-        if(++count>=p->lex.opts.max_depth) { bw_lex_fail(&p->lex,BW_PARSE_ERROR,"条件表达式过深"); break; }
+        if(++count>=p->lex.opts.max_depth) { bw_lex_fail(&p->lex,BW_PARSE_ERROR,"conditional expression nesting too deep"); break; }
         BwCond *n=cond_new(p,is_or?BW_COND_OR:BW_COND_AND);
         if(!n) return NULL;
         n->left=left; n->right=is_or?cond_and(p):cond_primary(p); left=n;
@@ -544,7 +554,7 @@ static BwNode *func(Parser *p,bool keyword) {
     n->as.func_def.body=command(p);
     BwNode *body=n->as.func_def.body;
     if(body && body->kind==BW_NODE_SIMPLE)
-        bw_lex_fail(&p->lex,BW_PARSE_ERROR,"函数体必须为复合命令");
+        bw_lex_fail(&p->lex,BW_PARSE_ERROR,"function body must be a compound command");
     if(body && body->redir_count) {
         n->redirs=body->redirs; n->redir_count=body->redir_count;
         body->redirs=NULL; body->redir_count=0;
@@ -573,7 +583,7 @@ static BwNode *command(Parser *p) {
     } else if(kind(p)==TK_WORD && has_parens(p)) n=func(p,false);
     else {
         const char *const invalid[]={"then","elif","else","fi","do","done","esac","}",NULL};
-        if(among(p,invalid)) expected(p,"意外的保留字");
+        if(among(p,invalid)) expected(p,"unexpected reserved word");
         else n=simple(p);
     }
     if(n && n->kind!=BW_NODE_SIMPLE) redirs(p,n);
@@ -586,12 +596,12 @@ bool bw_parse_cmdsub(BwLex *l,size_t *end) {
     /* 只识别源码边界；实际求值时再根据运行时别名解析子源码。 */
     p.lex.opts.alias_fn=NULL; p.lex.assignment_mode=true; p.lex.regex_mode=false;
     list(&p,NULL,true,false);
-    if(ok(&p) && p.pending_count) bw_lex_fail(&p.lex,BW_PARSE_INCOMPLETE,"未结束的 heredoc");
+    if(ok(&p) && p.pending_count) bw_lex_fail(&p.lex,BW_PARSE_INCOMPLETE,"unexpected EOF in here-document");
     if(ok(&p) && kind(&p)==TK_RP) {
         *end=(size_t)(p.tok.raw-p.lex.src);
         l->pos=p.lex.pos; --l->depth; return true;
     }
-    expected(&p,"未结束的命令替换");
+    expected(&p,"unexpected EOF in command substitution");
     l->pos=p.lex.pos; --l->depth; return false;
 }
 BwParseResult bw_parse_script(BwArena *arena,const char *src,size_t len,const BwParseOpts *opts) {
@@ -600,7 +610,7 @@ BwParseResult bw_parse_script(BwArena *arena,const char *src,size_t len,const Bw
     if(opts) p.lex.opts=*opts;
     if(!p.lex.opts.max_depth) p.lex.opts.max_depth=128;
     /* 源码中所有文字独立于调用者缓冲区。 */
-    if(len==SIZE_MAX || (!src && len)) { bw_lex_fail(&p.lex,BW_PARSE_ERROR,"无效源码"); return r; }
+    if(len==SIZE_MAX || (!src && len)) { bw_lex_fail(&p.lex,BW_PARSE_ERROR,"invalid source"); return r; }
     char *copy=bw_lex_alloc(&p.lex,len+1,1);
     if(!copy) return r;
     size_t n=0;
@@ -610,8 +620,8 @@ BwParseResult bw_parse_script(BwArena *arena,const char *src,size_t len,const Bw
     }
     p.lex.src=copy; p.lex.len=n; p.lex.assignment_mode=true;
     r.root=list(&p,NULL,false,false);
-    if(ok(&p) && p.pending_count) bw_lex_fail(&p.lex,BW_PARSE_INCOMPLETE,"未结束的 heredoc");
-    if(ok(&p) && kind(&p)!=TK_EOF) expected(&p,"意外的词");
+    if(ok(&p) && p.pending_count) bw_lex_fail(&p.lex,BW_PARSE_INCOMPLETE,"unexpected EOF in here-document");
+    if(ok(&p) && kind(&p)!=TK_EOF) expected(&p,"unexpected word");
     if(ok(&p) && r.root && !r.root->as.list.item_count) r.status=BW_PARSE_EOF;
     if(r.status!=BW_PARSE_OK) r.root=NULL;
     return r;

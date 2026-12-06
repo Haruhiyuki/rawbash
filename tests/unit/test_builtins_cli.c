@@ -3,19 +3,32 @@
 #include <stdlib.h>
 #include <string.h>
 #define CHECK(c) do {if(!(c)) {fprintf(stderr,"失败: %s:%d: %s\n",__FILE__,__LINE__,#c);exit(1);}} while(0)
-static void capture(BwShell *sh,const char *script,const char *expected,int status)
+static void capture_fd(BwShell *sh,const char *script,const char *expected,int status,int fd,bool contains)
 {
     BwFd *r=NULL,*w=NULL;CHECK(bw_fd_pipe(&r,&w,NULL));
-    BwFd *old=bw_fd_retain(bw_ctx_get_fd(sh,1));
-    bw_ctx_set_fd(sh,1,w);bw_fd_release(w);
+    BwFd *old=bw_fd_retain(bw_ctx_get_fd(sh,fd));
+    bw_ctx_set_fd(sh,fd,w);bw_fd_release(w);
     BwExecResult result=bw_shell_eval(sh,script,strlen(script),"test");
-    bw_ctx_set_fd(sh,1,old);bw_fd_release(old);
+    bw_ctx_set_fd(sh,fd,old);bw_fd_release(old);
     BwStrBuf out={0};char buf[256];ptrdiff_t n;
     while((n=bw_fd_read(r,buf,sizeof(buf),NULL))>0) CHECK(bw_sb_append(&out,buf,(size_t)n));
     bw_fd_release(r);
     CHECK(n==0);
-    if(result.status!=status||strcmp(out.data?out.data:"",expected)) fprintf(stderr,"脚本: %s\n实际: [%s], %d; 期望: [%s], %d\n",script,out.data?out.data:"",result.status,expected,status);
-    CHECK(result.status==status);CHECK(!strcmp(out.data?out.data:"",expected));bw_sb_destroy(&out);
+    if(result.status!=status||(contains?!strstr(out.data?out.data:"",expected):strcmp(out.data?out.data:"",expected))) fprintf(stderr,"脚本: %s\n实际: [%s], %d; 期望: [%s], %d\n",script,out.data?out.data:"",result.status,expected,status);
+    CHECK(result.status==status);
+    CHECK(contains?strstr(out.data?out.data:"",expected)!=NULL:!strcmp(out.data?out.data:"",expected));
+    bw_sb_destroy(&out);
+}
+static void capture(BwShell *sh,const char *script,const char *expected,int status)
+{
+    capture_fd(sh,script,expected,status,1,false);
+
+}
+static bool count_builtin(const char *name, void *ud)
+{
+    CHECK(bw_builtins_lookup(name,strlen(name)));
+    ++*(size_t *)ud;
+    return true;
 }
 static void cli(BwShell *sh,const char *const *argv,size_t argc,const char *input,const char *expected,int code)
 {
@@ -40,6 +53,60 @@ int main(int argc,char **argv)
     CHECK(argc==3);
     BwShell *sh=bw_shell_create();CHECK(sh);
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
+    size_t count=0;
+    bw_builtins_iter(count_builtin,&count);
+    CHECK(count==35);
+    capture(sh,"help -s cd","cd: cd [-L|-P] [dir]\n",0);
+    capture_fd(sh,"help","Change the working directory.",0,1,true);
+    capture_fd(sh,"help echo printf","    Format and print arguments.",0,1,true);
+    capture_fd(sh,"help nonexistent_help_topic","no help topics match",1,2,true);
+    capture(sh,"shopt -q cdspell","",1);
+    CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxcd_correct",NULL));
+    CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxcd_pair_a",NULL));
+    CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxcd_pair_b",NULL));
+    capture_fd(sh,"cd uxcd_corect","bash: cd: uxcd_corect: No such file or directory\n",1,2,false);
+    capture(sh,"shopt -s cdspell; cd uxcd_corect; cd ..","uxcd_correct\n",0);
+    capture(sh,"cd uxcd_corrcet; cd ..","uxcd_correct\n",0);
+    capture(sh,"cd uxcd_correctt; cd ..","uxcd_correct\n",0);
+    capture(sh,"cd uxcd_correcx; cd ..","uxcd_correct\n",0);
+    CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxcd_correct/中文目录",NULL));
+    capture(sh,"cd uxcd_correct/中文目路; cd ../..","uxcd_correct/中文目录\n",0);
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_correct/中文目录",NULL));
+    capture_fd(sh,"cd uxcd_pair_c","bash: cd: uxcd_pair_c: No such file or directory\n",1,2,false);
+    capture(sh,"shopt -u cdspell","",0);
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_correct",NULL));
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_a",NULL));
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_b",NULL));
+    capture_fd(sh,"prntf","bash: prntf: command not found\n",127,2,false);
+    bw_shell_opts(sh)->interactive=true;
+    capture_fd(sh,"prntf","Did you mean: printf",127,2,true);
+    capture_fd(sh,"alias uxalias_long=echo; uxalias_lng","Did you mean: uxalias_long?\n",127,2,true);
+    capture_fd(sh,"uxfunction_long() { :; }; uxfunction_lng","Did you mean: uxfunction_long?\n",127,2,true);
+    BwStrBuf oldpath={0}, pathfixture={0}, candidate={0};
+    const char *path=bw_var_get(sh,"PATH");
+    bool had_path=path!=NULL;
+    if (had_path) CHECK(bw_sb_append_cstr(&oldpath,path));
+    CHECK(bw_pal_mkdir(bw_shell_cwd(sh),"uxspell_path",NULL));
+    CHECK(bw_pal_resolve_path(bw_shell_cwd(sh),"uxspell_path",&pathfixture));
+#ifdef _WIN32
+    CHECK(bw_sb_appendf(&candidate,"%s/uxspell_command.exe",pathfixture.data));
+#else
+    CHECK(bw_sb_appendf(&candidate,"%s/uxspell_command",pathfixture.data));
+#endif
+    CHECK(bw_pal_hardlink_or_copy(argv[2],candidate.data,NULL,NULL));
+    CHECK(bw_var_set(sh,"PATH",pathfixture.data));
+    capture_fd(sh,"uxspell_comand","Did you mean: uxspell_command",127,2,true);
+    if (had_path) CHECK(bw_var_set(sh,"PATH",oldpath.data?oldpath.data:""));
+    else CHECK(bw_var_unset(sh,"PATH"));
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),candidate.data,false,NULL));
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh),pathfixture.data,NULL));
+    bw_sb_destroy(&oldpath); bw_sb_destroy(&pathfixture); bw_sb_destroy(&candidate);
+    capture_fd(sh,"./prntf","bash: ./prntf: No such file or directory\n",127,2,false);
+    capture_fd(sh,"prntf | true","bash: prntf: command not found\n",0,2,false);
+    bw_shell_opts(sh)->interactive=false;
+    capture_fd(sh,"echo )","syntax error: near unexpected token",2,2,true);
+    capture_fd(sh,"readonly UX_READONLY=1; UX_READONLY=2","UX_READONLY: readonly variable\n",1,2,false);
+    capture_fd(sh,": > uxcd_missing_parent/file","uxcd_missing_parent/file: No such file or directory\n",1,2,false);
     const char *c1[]={argv[1],"-c","i=0; printf '%s\\n' \"$((i+=1))${i}\""};
     cli(sh,c1,3,NULL,"11\n",0);
     const char *c2[]={argv[1],"-c","echo \"$0|$1|$#\"","myname","foo"};

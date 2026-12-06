@@ -1,23 +1,23 @@
 #include "builtins/bw_builtin_internal.h"
 static BwExecResult exit_return(BwShell *sh,int argc,const char *const *argv,BwFlowKind flow)
 {
-    if(flow==BW_FLOW_RETURN&&!bw_shell_can_return(sh)) return err(sh,argv[0],"只能在函数或 source 中返回",1);
+    if(flow==BW_FLOW_RETURN&&!bw_shell_can_return(sh)) return err(sh,argv[0],"can only return from a function or sourced script",1);
     if(argc>1&&eq(argv[1],"--")) {--argc;++argv;}
     intmax_t n=bw_shell_last_status(sh);
     if(argc>1&&!integer(argv[1],&n,10)) {
-        bw_ctx_printf_fd(sh,2,"%s: 需要整数\n",argv[0]);
+        bw_ctx_printf_fd(sh,2,"%s: numeric argument required\n",argv[0]);
         return (BwExecResult){flow,2,0};
     }
-    if(argc>2) return err(sh,argv[0],"参数过多",1);
+    if(argc>2) return err(sh,argv[0],"too many arguments",1);
     return (BwExecResult){flow,(int)((uintmax_t)n&255),0};
 }
 BI(exit) {return exit_return(sh,argc,argv,BW_FLOW_EXIT_SHELL);}
 BI(return) {return exit_return(sh,argc,argv,BW_FLOW_RETURN);}
 static BwExecResult jump(BwShell *sh,int argc,const char *const *argv,BwFlowKind flow)
 {
-    intmax_t n=1;if(argc>2 || (argc==2&&(!integer(argv[1],&n,10)||n<=0))) return err(sh,argv[0],"需要正整数",1);
+    intmax_t n=1;if(argc>2 || (argc==2&&(!integer(argv[1],&n,10)||n<=0))) return err(sh,argv[0],"positive numeric argument required",1);
     size_t depth=bw_shell_loop_depth(sh);
-    if(!depth) {bw_ctx_printf_fd(sh,2,"%s: 不在循环内\n",argv[0]);return result(0);}
+    if(!depth) {bw_ctx_printf_fd(sh,2,"%s: only meaningful in a loop\n",argv[0]);return result(0);}
     if((uintmax_t)n>depth) n=(intmax_t)depth;
     return (BwExecResult){flow,0,(int)n};
 }
@@ -26,7 +26,7 @@ BI(continue) {return jump(sh,argc,argv,BW_FLOW_CONTINUE);}
 BI(shift)
 {
     intmax_t n=1;
-    if(argc>2||(argc==2&&!integer(argv[1],&n,10))) return err(sh,argv[0],"需要整数",1);
+    if(argc>2||(argc==2&&!integer(argv[1],&n,10))) return err(sh,argv[0],"numeric argument required",1);
     if(n<0||(uintmax_t)n>SIZE_MAX) return result(1);
     return result(!bw_shell_shift(sh,(size_t)n));
 }
@@ -43,7 +43,7 @@ BI(eval)
 BI(source)
 {
     int i=1;if(i<argc&&eq(argv[i],"--")) ++i;
-    if(i==argc) return err(sh,argv[0],"缺少文件名",2);
+    if(i==argc) return err(sh,argv[0],"filename argument required",2);
     const char *file=argv[i++];
     BwFd *fd=NULL;BwStrBuf path={0},src={0};
     if(!strchr(file,'/')&&!strchr(file,'\\')) {
@@ -64,7 +64,7 @@ BI(source)
     if(!fd) fd=bw_fd_open(bw_shell_cwd(sh),file,BW_OPEN_READ,NULL);
     bool ok=fd&&bw_bi_read_all(fd,&src);bw_fd_release(fd);
     BwExecResult r=ok?bw_shell_source(sh,str(&src),src.len,file,argv+i,(size_t)(argc-i)):
-        err(sh,file,"无法读取脚本",1);
+        err(sh,file,"cannot read script",1);
     bw_sb_destroy(&path);bw_sb_destroy(&src);return r;
 }
 BI(exec)

@@ -22,10 +22,18 @@ void diagnostic(Tool *t, const char *path, const char *message, int error)
 {
     BwStrBuf b = {0};
     t->failed = true;
-    if (bw_sb_appendf(&b, "%s: %s%s%s", t->name, path ? path : "",
-            path ? ": " : "", message) &&
-        (!error || bw_sb_appendf(&b, " (%s)", strerror(error))) &&
-        bw_sb_push_char(&b, '\n'))
+    bool formatted;
+    if (path && !strcmp(message, "invalid option") && path[0]=='-' && path[1] && !path[2])
+        formatted=bw_sb_appendf(&b, "%s: invalid option -- '%c'",t->name,path[1]);
+    else if (path && !strcmp(message, "invalid option") && path[0]=='-' && path[1]=='-')
+        formatted=bw_sb_appendf(&b, "%s: unrecognized option '%s'",t->name,path);
+    else formatted=bw_sb_appendf(&b, "%s: %s", t->name, message) &&
+        (!path || bw_sb_appendf(&b, " '%s'", path));
+    if (formatted &&
+        (!error || bw_sb_appendf(&b, ": %s", strerror(error))) &&
+        bw_sb_push_char(&b, '\n') &&
+        (!(strstr(message, "option") || strstr(message, "operand") || strstr(message, "predicate")) ||
+         bw_sb_appendf(&b, "Try '%s --help' for more information.\n", t->name)))
         (void)write_all(t->err, b.data, b.len, NULL);
     bw_sb_destroy(&b);
 }
@@ -36,7 +44,7 @@ bool emit(Tool *t, const void *data, size_t len)
     int e = 0;
     if (!write_all(t->out, data, len, &e)) {
         t->output_failed = true;
-        diagnostic(t, NULL, "写入失败", e);
+        diagnostic(t, NULL, "write error", e);
         return false;
     }
     return true;
@@ -49,7 +57,7 @@ BwFd *input(Tool *t, const char *path)
     int e = 0;
     BwFd *fd = !strcmp(path, "-") ? bw_fd_retain(t->in) :
         bw_fd_open_raw(t->cwd, path, BW_OPEN_READ, &e);
-    if (!fd) diagnostic(t, path, "打开失败", e);
+    if (!fd) diagnostic(t, path, "cannot open", e);
     return fd;
 }
 
@@ -57,7 +65,7 @@ ptrdiff_t read_input(Tool *t, BwFd *fd, const char *path, void *buf, size_t len)
 {
     int e = 0;
     ptrdiff_t n = bw_fd_read(fd, buf, len, &e);
-    if (n < 0) diagnostic(t, path, "读取失败", e);
+    if (n < 0) diagnostic(t, path, "read error", e);
     return n;
 }
 
@@ -111,7 +119,7 @@ static void install(Tool *t, const char *dir)
     bool copied[COUNT] = {false};
     size_t created = 0;
     if (!bw_pal_self_exe(&self) || !bw_pal_resolve_path(t->cwd, dir, &target)) {
-        diagnostic(t, dir, "无法解析安装路径", EINVAL);
+        diagnostic(t, dir, "cannot resolve installation path", EINVAL);
         goto done;
     }
     if (!make_directory(t, dir, true)) goto done;
@@ -121,19 +129,19 @@ static void install(Tool *t, const char *dir)
             || !bw_sb_append_cstr(&entries[i], ".exe")
 #endif
         ) {
-            diagnostic(t, dir, "内存不足", ENOMEM);
+            diagnostic(t, dir, "memory exhausted", ENOMEM);
             goto rollback;
         }
         BwStat st;
         if (bw_pal_stat(t->cwd, entries[i].data, false, &st)) {
-            diagnostic(t, entries[i].data, "目标已存在", EEXIST);
+            diagnostic(t, entries[i].data, "destination already exists", EEXIST);
             goto rollback;
         }
     }
     for (size_t i = 0; i < COUNT; ++i) {
         int e = 0;
         if (!bw_pal_hardlink_or_copy(self.data, entries[i].data, &copied[i], &e)) {
-            diagnostic(t, entries[i].data, "安装失败", e);
+            diagnostic(t, entries[i].data, "cannot install", e);
             goto rollback;
         }
         ++created;
@@ -147,7 +155,7 @@ rollback:
     while (created) {
         --created;
         if (!remove_entry(entries[created].data))
-            diagnostic(t, entries[created].data, "回滚删除失败", 0);
+            diagnostic(t, entries[created].data, "cannot remove during rollback", 0);
     }
 done:
     for (size_t i = 0; i < COUNT; ++i) bw_sb_destroy(&entries[i]);
@@ -160,7 +168,7 @@ static int dispatch(int argc, char **argv)
     BwStrBuf cwd = {0};
     Tool t = {"bwtools", NULL, bw_fd_std(0), bw_fd_std(1), bw_fd_std(2), false, false};
     int result = 0;
-    if (!bw_pal_getcwd(&cwd)) diagnostic(&t, NULL, "无法获取当前目录", 0);
+    if (!bw_pal_getcwd(&cwd)) diagnostic(&t, NULL, "cannot get current directory", 0);
     else {
         t.cwd = cwd.data;
         int i = argc ? find_applet(argv[0], true) : -1;
@@ -169,13 +177,21 @@ static int dispatch(int argc, char **argv)
         if (i >= 0) {
             t.name = applets[i].name;
             result = applets[i].fn(&t, argc - skip, argv + skip);
+        } else if (argc == 2 && !strcmp(argv[1], "--help")) {
+            say(&t, "Usage: bwtools COMMAND [ARGS] | --list | --version | --install DIR\n"
+                    "  COMMAND --help  display command usage\n"
+                    "  --install DIR   create command entry points\n"
+                    "Commands:\n");
+            for (size_t j = 0; j < COUNT; ++j) {
+                say(&t, applets[j].name); say(&t, (j+1)%7 ? " " : "\n");
+            }
         } else if (argc == 2 && !strcmp(argv[1], "--list")) {
             for (size_t j = 0; j < COUNT; ++j) { say(&t, applets[j].name); say(&t, "\n"); }
         } else if (argc == 2 && !strcmp(argv[1], "--version")) {
             say(&t, "bwtools 0.1.0 (bash-win)\n");
         } else if (argc == 3 && !strcmp(argv[1], "--install") && argv[2][0]) {
             install(&t, argv[2]);
-        } else diagnostic(&t, NULL, "用法: bwtools --list | --version | --install DIR | COMMAND [ARGS]", 0);
+        } else diagnostic(&t, NULL, " --version | --install DIR | COMMAND [ARGS]|Usage: bwtools --list | --version | --install DIR | COMMAND [ARGS]| --version | --install DIR | COMMAND [ARGS]", 0);
     }
     bw_fd_release(t.in); bw_fd_release(t.out); bw_fd_release(t.err);
     bw_sb_destroy(&cwd);
