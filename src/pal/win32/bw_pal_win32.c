@@ -555,9 +555,12 @@ bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *o
 {
     if (out_copied) *out_copied = false;
     if (!src_path || !dst_path) { err(out_err, EINVAL); return false; }
-    wchar_t *src = wide_path(NULL, src_path, out_err);
-    if (!src) return false;
-    wchar_t *dst = wide_path(NULL, dst_path, out_err);
+    BwStrBuf cwd; bw_sb_init(&cwd);
+    const char *base = bw_pal_getcwd(&cwd) ? cwd.data : NULL;
+    wchar_t *src = wide_path(base, src_path, out_err);
+    if (!src) { bw_sb_destroy(&cwd); return false; }
+    wchar_t *dst = wide_path(base, dst_path, out_err);
+    bw_sb_destroy(&cwd);
     if (!dst) { free(src); return false; }
     BOOL ok = CreateHardLinkW(dst, src, NULL);
     DWORD e = ok ? ERROR_SUCCESS : GetLastError();

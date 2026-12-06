@@ -239,13 +239,15 @@ static BwCodecStatus normalize_prefix(BwStrBuf *b, const char *s)
 
 BwCodecStatus bw_win_resolve_path(const char *cwd, const char *path, bool prefix, BwStrBuf *out)
 {
-    if (!cwd || !path || !out || !valid_utf8(cwd, strlen(cwd)) ||
+    if (!path || !out || (cwd && !valid_utf8(cwd, strlen(cwd))) ||
         !valid_utf8(path, strlen(path))) return BW_CODEC_ERR_INVALID;
     BwStrBuf c, p, full, norm;
     bw_sb_init(&c); bw_sb_init(&p); bw_sb_init(&full); bw_sb_init(&norm);
     BwCodecStatus rc = BW_CODEC_ERR_OOM;
-    rc = normalize_prefix(&c, cwd);
-    if (rc != BW_CODEC_OK) goto done;
+    if (cwd && *cwd) {
+        rc = normalize_prefix(&c, cwd);
+        if (rc != BW_CODEC_OK) goto done;
+    }
     rc = normalize_prefix(&p, path);
     if (rc != BW_CODEC_OK) goto done;
     rc = BW_CODEC_ERR_OOM;
