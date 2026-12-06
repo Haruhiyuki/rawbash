@@ -145,7 +145,13 @@ BwShell *bw_shell_create(void)
     bw_var_set(sh, "OSTYPE", "mswin");
     if (!bw_var_get(sh, "HOME")) {
         const char *home = bw_var_get(sh, "USERPROFILE");
-        if (home) bw_var_set(sh, "HOME", home);
+        if (home && bw_var_set(sh, "HOME", home)) bw_var_set_attr(sh, "HOME", BW_VAR_EXPORT, true);
+    }
+    if (!bw_var_get(sh, "TMPDIR")) {
+        const char *temp = bw_var_get(sh, "TEMP");
+        if (!temp || !*temp) temp = bw_var_get(sh, "TMP");
+        if (temp && *temp && bw_var_set(sh, "TMPDIR", temp))
+            bw_var_set_attr(sh, "TMPDIR", BW_VAR_EXPORT, true);
     }
 #elif defined(__APPLE__)
     bw_var_set(sh, "OSTYPE", "darwin");
@@ -174,6 +180,7 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
     if (!sh) return NULL;
     sh->opts = p->opts; sh->lookup = p->lookup;
     sh->background = bw_background_retain(p->background);
+    sh->bg_current = p->bg_current;
     sh->exec_depth = p->exec_depth; sh->node_depth = p->node_depth;
     sh->job = p->job; sh->cancel = p->cancel;
     sh->job_owner = p->job_owner; sh->cancel_owner = bw_cancel_owner_retain(p->cancel_owner);

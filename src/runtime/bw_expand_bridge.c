@@ -99,6 +99,13 @@ static bool cmdsub(const char *src, size_t len, BwStrBuf *out, int *status, void
     while ((n = bw_fd_read(r, buf, sizeof(buf), NULL)) > 0)
         if (!bw_sb_append(out, buf, (size_t)n)) { ok = false; break; }
     bw_fd_release(r); bw_thread_join(t);
+    if (sh->opts.igncr && out->len) {
+        size_t pos = 0;
+        for (size_t i = 0; i < out->len; ++i)
+            if (out->data[i] != '\r' || (i + 1 < out->len && out->data[i + 1] != '\n'))
+                out->data[pos++] = out->data[i];
+        out->data[pos] = 0; out->len = pos;
+    }
     *status = task.result.status;
     sh->had_cmdsub = true; sh->cmdsub_status = *status;
     return ok && n >= 0 && task.result.flow != BW_FLOW_CANCELLED;

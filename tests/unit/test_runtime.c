@@ -84,6 +84,12 @@ static void cancel_worker(void *ud)
     CancelCase *c = ud; char byte;
     if (bw_fd_read(c->notify, &byte, 1, NULL) == 1) bw_cancel_trigger(c->token);
 }
+static bool record_job(const BwJobInfo *info, void *ud)
+{
+    BwJobInfo *saved = ud;
+    *saved = *info; saved->desc = NULL;
+    return false;
+}
 static BwBuiltinFn lookup(const char *s, size_t n)
 {
     (void)n;
@@ -364,6 +370,24 @@ int main(int argc, char **argv)
     assert(sh && bw_var_set(sh, "PROBE", argv[1]));
     check(sh, "\"$PROBE\" --sleep-ms 10000 &");
     assert(bw_shell_last_bg_pid(sh) != 0 && bw_shell_last_bg_pid(sh) != bw_pal_current_pid());
+    BwJobInfo info = {0};
+    bw_shell_iter_jobs(sh, record_job, &info);
+    assert(info.id == 1 && info.pid == bw_shell_last_bg_pid(sh) && !info.done);
+    assert(bw_shell_kill_job(sh, "%+", BW_SIG_NONE, NULL));
+    assert(bw_shell_kill_job(sh, "%1", BW_SIG_KILL, NULL));
+    const char *target[] = {"%1"};
+    assert(bw_shell_wait(sh, target, 1) == 137);
+    assert(bw_shell_wait(sh, target, 1) == 127);
+    /* 有重定向的原生后台命令仍应异步发布真实 PID。 */
+    check(sh, "\"$PROBE\" --sleep-ms 10000 >/dev/null &");
+    memset(&info, 0, sizeof(info));
+    for (int tries = 0; tries < 200 && !info.pid; ++tries) {
+        bw_shell_iter_jobs(sh, record_job, &info);
+        if (!info.pid) bw_pal_sleep_ms(10, NULL);
+    }
+    assert(info.id == 1 && info.pid && !info.done);
+    assert(bw_shell_kill_job(sh, "%1", BW_SIG_TERM, NULL));
+    assert(bw_shell_wait(sh, target, 1) == 143);
     /* 子 shell 的后台任务由根表持有，子 shell 返回不必等待任务结束。 */
     bw_shell_set_builtin_lookup(sh, lookup);
     BwFd *task_read = NULL, *task_write = NULL, *ready_read = NULL, *ready_write = NULL;

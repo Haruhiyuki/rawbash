@@ -135,13 +135,27 @@ bool bw_pal_getcwd(BwStrBuf *out)
     bool ok = k && k < n && utf8(p, k, out);
     free(p); return ok;
 }
+/* 只接受本 PAL 生成的进程替换管道名；普通设备路径仍由文件系统 codec 拒绝。 */
+static bool procsub_path(const char *path)
+{
+    const char prefix[] = "\\\\.\\pipe\\bash-win-";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return false;
+    const char *p = path + sizeof(prefix) - 1;
+    for (int i = 0; i < 3; ++i) {
+        if (*p < '0' || *p > '9') return false;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (i != 2 && *p++ != '-') return false;
+    }
+    return !*p;
+}
 static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool map_dev_null, int *out_err)
 {
     if (!path) { err(out_err, EINVAL); return NULL; }
     bool dev_null = map_dev_null && bw_is_dev_null_target(path, strlen(path));
-    wchar_t *p = dev_null ? wide("NUL") : wide_path(cwd, path, out_err);
+    bool named_pipe = procsub_path(path);
+    wchar_t *p = dev_null ? wide("NUL") : named_pipe ? wide(path) : wide_path(cwd, path, out_err);
     if (!p) {
-        if (dev_null) err(out_err, ENOMEM);
+        if (dev_null || named_pipe) err(out_err, ENOMEM);
         return NULL;
     }
     DWORD access, creation;
@@ -153,8 +167,10 @@ static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool 
         case BW_OPEN_WRITE_EXCL: access = GENERIC_WRITE; creation = CREATE_NEW; break;
         default: free(p); err(out_err, EINVAL); return NULL;
     }
-    if (dev_null) creation = OPEN_EXISTING;
-    HANDLE h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (dev_null || named_pipe) creation = OPEN_EXISTING;
+    if (named_pipe && mode == BW_OPEN_WRITE_APPEND) access = GENERIC_WRITE;
+    HANDLE h = CreateFileW(p, access, named_pipe ? 0 : FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD e = GetLastError();
     if (!valid_handle(h) && mode == BW_OPEN_WRITE_EXCL && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) {
         h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1266,4 +1282,151 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
     if (registered) bw_cancel_unregister_thread(c->token);
     if (editing) bw_console_enter_edit(c);
     return result;
+}
+
+bool bw_pal_kill(uint32_t pid, BwSignal sig, int *out_err)
+{
+    if (!pid || (sig != BW_SIG_NONE && sig != BW_SIG_HUP && sig != BW_SIG_INT &&
+        sig != BW_SIG_KILL && sig != BW_SIG_TERM)) { err(out_err, EINVAL); return false; }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
+        (sig == BW_SIG_NONE ? 0 : PROCESS_TERMINATE), FALSE, pid);
+    DWORD code, e = h ? ERROR_SUCCESS : GetLastError();
+    bool ok = false;
+    if (h) {
+        if (!GetExitCodeProcess(h, &code)) e = GetLastError();
+        else if (code != STILL_ACTIVE) e = ERROR_INVALID_PARAMETER;
+        else if (sig == BW_SIG_NONE) ok = true;
+        else if (TerminateProcess(h, 128u + (UINT)sig)) ok = true;
+        else e = GetLastError();
+        CloseHandle(h);
+    }
+    err(out_err, ok ? 0 : e == ERROR_INVALID_PARAMETER ? ESRCH :
+        e == ERROR_ACCESS_DENIED ? EPERM : winerr(e));
+    return ok;
+}
+
+struct BwProcSub {
+    HANDLE pipe, abort_event;
+    OVERLAPPED ov;
+    BwCancelToken *cancel;
+    BwFd *pump;
+    BwThread *thread;
+    bool for_read, pending;
+};
+static bool procsub_stopped(BwProcSub *ps)
+{
+    return WaitForSingleObject(ps->abort_event, 0) == WAIT_OBJECT_0 ||
+        bw_cancel_is_set(ps->cancel);
+}
+static bool procsub_complete(BwProcSub *ps, DWORD *n)
+{
+    HANDLE events[3] = {ps->abort_event, ps->ov.hEvent, ps->cancel ? ps->cancel->event : NULL};
+    DWORD count = ps->cancel ? 3 : 2;
+    if (WaitForMultipleObjects(count, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) {
+        (void)CancelIoEx(ps->pipe, &ps->ov);
+        (void)GetOverlappedResult(ps->pipe, &ps->ov, n, TRUE);
+        return false;
+    }
+    return GetOverlappedResult(ps->pipe, &ps->ov, n, FALSE) != 0;
+}
+static bool procsub_transfer(BwProcSub *ps, void *buf, DWORD len, DWORD *n)
+{
+    ResetEvent(ps->ov.hEvent);
+    BOOL ok = ps->for_read ? WriteFile(ps->pipe, buf, len, n, &ps->ov) :
+        ReadFile(ps->pipe, buf, len, n, &ps->ov);
+    return ok || (GetLastError() == ERROR_IO_PENDING && procsub_complete(ps, n));
+}
+static void procsub_worker(void *ud)
+{
+    BwProcSub *ps = ud;
+    DWORD n;
+    bool reg = bw_cancel_register_thread(ps->cancel);
+    bool connected = !ps->pending || procsub_complete(ps, &n);
+    ps->pending = false;
+    if (connected) {
+        char buf[8192];
+        while (!procsub_stopped(ps)) {
+            if (ps->for_read) {
+                ptrdiff_t got = bw_fd_read(ps->pump, buf, sizeof(buf), NULL);
+                if (got <= 0) break;
+                size_t pos = 0;
+                while (pos < (size_t)got && !procsub_stopped(ps)) {
+                    if (!procsub_transfer(ps, buf + pos, (DWORD)((size_t)got - pos), &n) || !n) break;
+                    pos += n;
+                }
+                if (pos != (size_t)got) break;
+            } else {
+                if (!procsub_transfer(ps, buf, sizeof(buf), &n) || !n ||
+                    bw_fd_write(ps->pump, buf, n, NULL) < 0) break;
+            }
+        }
+        if (ps->for_read && !procsub_stopped(ps)) (void)FlushFileBuffers(ps->pipe);
+        (void)DisconnectNamedPipe(ps->pipe);
+    }
+    /* 管道句柄由工作线程独占关闭；关闭方只取消线程同步 I/O，
+     * overlapped 请求由等待 abort_event 的工作线程自行取消并收尾。 */
+    CloseHandle(ps->pipe); ps->pipe = INVALID_HANDLE_VALUE;
+    bw_fd_release(ps->pump); ps->pump = NULL;
+    if (reg) bw_cancel_unregister_thread(ps->cancel);
+}
+BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
+                                BwFd **out_shell_fd, BwStrBuf *out_path, int *out_err)
+{
+    static volatile LONG serial;
+    *out_shell_fd = NULL;
+    BwProcSub *ps = calloc(1, sizeof(*ps));
+    if (!ps) { err(out_err, ENOMEM); return NULL; }
+    ps->pipe = INVALID_HANDLE_VALUE;
+    ps->for_read = for_read; ps->cancel = cancel;
+    BwFd *r = NULL, *w = NULL;
+    int e = 0;
+    wchar_t name[128];
+    swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\bash-win-%lu-%lu-%llu",
+        (unsigned long)GetCurrentProcessId(), (unsigned long)InterlockedIncrement(&serial),
+        (unsigned long long)GetTickCount64());
+    ps->pipe = CreateNamedPipeW(name, (for_read ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) |
+        FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 65536, 65536, 0, NULL);
+    if (!valid_handle(ps->pipe)) { e = winerr(GetLastError()); goto fail; }
+    ps->abort_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ps->ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ps->abort_event || !ps->ov.hEvent) { e = winerr(GetLastError()); goto fail; }
+    if (!bw_fd_pipe(&r, &w, &e)) goto fail;
+    ps->pump = for_read ? r : w;
+    if (!utf8(name, wcslen(name), out_path)) { e = ENOMEM; goto fail; }
+    if (!ConnectNamedPipe(ps->pipe, &ps->ov)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_IO_PENDING) ps->pending = true;
+        else if (error != ERROR_PIPE_CONNECTED) { e = winerr(error); goto fail; }
+    }
+    ps->thread = bw_thread_spawn(procsub_worker, ps);
+    if (!ps->thread) { e = EAGAIN; goto fail; }
+    *out_shell_fd = for_read ? w : r;
+    err(out_err, 0); return ps;
+fail:
+    bw_fd_release(r); bw_fd_release(w);
+    ps->pump = NULL;
+    bw_pal_procsub_close(ps);
+    err(out_err, e); return NULL;
+}
+void bw_pal_procsub_close(BwProcSub *ps)
+{
+    if (!ps) return;
+    if (ps->thread) {
+        SetEvent(ps->abort_event);
+        /* 重复取消同步 I/O，覆盖进入 ReadFile/WriteFile/FlushFileBuffers 的竞态。 */
+        do {
+            (void)CancelSynchronousIo(ps->thread->h);
+        } while (WaitForSingleObject(ps->thread->h, 10) == WAIT_TIMEOUT);
+        bw_thread_join(ps->thread);
+    } else if (ps->pending) {
+        DWORD n;
+        (void)CancelIoEx(ps->pipe, &ps->ov);
+        (void)GetOverlappedResult(ps->pipe, &ps->ov, &n, TRUE);
+    }
+    if (valid_handle(ps->pipe)) CloseHandle(ps->pipe);
+    if (ps->ov.hEvent) CloseHandle(ps->ov.hEvent);
+    if (ps->abort_event) CloseHandle(ps->abort_event);
+    free(ps);
 }

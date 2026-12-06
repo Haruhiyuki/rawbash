@@ -28,6 +28,17 @@ void bw_cancel_reset(BwCancelToken *token);
 bool bw_cancel_register_thread(BwCancelToken *token);
 void bw_cancel_unregister_thread(BwCancelToken *token);
 
+typedef enum {
+    BW_SIG_NONE = 0, BW_SIG_HUP = 1, BW_SIG_INT = 2, BW_SIG_KILL = 9, BW_SIG_TERM = 15
+} BwSignal;
+bool bw_pal_kill(uint32_t pid, BwSignal sig, int *out_err);
+typedef struct BwProcSub BwProcSub;
+/* for_read：子 shell 写，外部命令读；否则方向相反。 */
+BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
+                                BwFd **out_shell_fd, BwStrBuf *out_path, int *out_err);
+/* 外部命令结束后取消未打开或堵塞的通道，并回收泵线程。 */
+void bw_pal_procsub_close(BwProcSub *ps);
+
 typedef struct BwJob BwJob;
 BwJob *bw_job_create(void);
 void bw_job_destroy(BwJob *job);

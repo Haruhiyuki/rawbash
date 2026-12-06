@@ -10,7 +10,7 @@ static const Option shell_options[]={
 static const Option shopts[]={
     OPT("nullglob",0,nullglob),OPT("dotglob",0,dotglob),OPT("globstar",0,globstar),
     OPT("nocaseglob",0,nocaseglob),OPT("nocasematch",0,nocasematch),
-    OPT("cdspell",0,cdspell),OPT("lastpipe",0,lastpipe),OPT("braceexpand",0,braceexpand)
+    OPT("igncr",0,igncr),OPT("cdspell",0,cdspell),OPT("lastpipe",0,lastpipe),OPT("braceexpand",0,braceexpand)
 };
 #undef OPT
 static bool *value(BwShell *sh,const Option *opt) {return (bool *)((char *)bw_shell_opts(sh)+opt->offset);}

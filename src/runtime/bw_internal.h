@@ -51,6 +51,7 @@ struct BwShell {
     const char *const *declaration_argv;
     size_t declaration_count;
     BwFd *bg_notify;
+    BwBackground *bg_current;
 };
 static inline BwExecResult bw_result(int status) {
     return (BwExecResult){BW_FLOW_NORMAL, status & 255, 0};
@@ -85,6 +86,7 @@ void bw_wait_background(BwShell *);
 BwCancelOwner *bw_cancel_owner_retain(BwCancelOwner *);
 void bw_cancel_owner_release(BwCancelOwner *);
 void bw_bg_notify(BwShell *, uint32_t);
+void bw_bg_proc_done(BwShell *, uint32_t);
 bool bw_apply_redirs(BwShell *, const BwNode *, BwFd **, bool *);
 BwBackgroundTable *bw_background_create(void);
 BwBackgroundTable *bw_background_retain(BwBackgroundTable *);

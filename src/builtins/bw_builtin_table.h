@@ -20,6 +20,9 @@
     X("return", return, "return [n]", "Return from a function or sourced script.", "If n is omitted, use the status of the last command.") \
     X("break", break, "break [n]", "Exit an enclosing loop.", "If n is specified, exit n levels of enclosing loops.") \
     X("continue", continue, "continue [n]", "Resume an enclosing loop.", "If n is specified, resume the nth enclosing loop.") \
+    X("jobs", jobs, "jobs [-l|-p]", "List background jobs.", "-l include process IDs; -p print process IDs only.") \
+    X("wait", wait, "wait [id ...]", "Wait for background jobs.", "Accepts a process ID or job specifier; without operands wait for all jobs.") \
+    X("kill", kill, "kill [-s sigspec | -n signum | -sigspec] pid|%job ...", "Send a signal to a process or job.", "-l list or translate signal names; supports HUP, INT, KILL, TERM and 0.") \
     X("shift", shift, "shift [n]", "Shift positional parameters.", "Remove n positional parameters; default n is 1.") \
     X("source", source, "source filename [arguments]", "Execute commands from a file in this shell.", "Optional arguments become positional parameters while the file runs.") \
     X(".", source, ". filename [arguments]", "Execute commands from a file in this shell.", "Optional arguments become positional parameters while the file runs.") \

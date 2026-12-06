@@ -75,3 +75,95 @@ BI(exec)
     if(r.flow==BW_FLOW_NORMAL) r.flow=BW_FLOW_EXIT_SHELL;
     return r;
 }
+
+typedef struct { BwShell *sh; bool long_form, pid_only, failed; } JobOutput;
+static bool print_job(const BwJobInfo *info, void *ud)
+{
+    JobOutput *o = ud;
+    ptrdiff_t n;
+    if (o->pid_only) n = bw_ctx_printf_fd(o->sh, 1, "%lu\n", (unsigned long)info->pid);
+    else if (o->long_form) n = bw_ctx_printf_fd(o->sh, 1, "[%u] %lu %s %s\n", info->id,
+        (unsigned long)info->pid, info->done ? "Done" : "Running", info->desc);
+    else n = bw_ctx_printf_fd(o->sh, 1, "[%u] %s %s\n", info->id,
+        info->done ? "Done" : "Running", info->desc);
+    o->failed = n < 0;
+    return !o->failed;
+}
+BI(jobs)
+{
+    JobOutput o = {sh, false, false, false};
+    for (int i = 1; i < argc; ++i) {
+        if (eq(argv[i], "-l")) o.long_form = true;
+        else if (eq(argv[i], "-p")) o.pid_only = true;
+        else if (!eq(argv[i], "--")) return err(sh, argv[0], "无效选项", 2);
+    }
+    bw_shell_iter_jobs(sh, print_job, &o);
+    return result(o.failed);
+}
+BI(wait)
+{
+    int i = argc > 1 && eq(argv[1], "--") ? 2 : 1;
+    return result(bw_shell_wait(sh, argv + i, (size_t)(argc - i)));
+}
+static const struct { const char *name; BwSignal sig; } signals[] = {
+    {"0", BW_SIG_NONE}, {"HUP", BW_SIG_HUP}, {"INT", BW_SIG_INT},
+    {"KILL", BW_SIG_KILL}, {"TERM", BW_SIG_TERM}
+};
+static bool sig_equal(const char *a, const char *b)
+{
+    for (; *a && *b; ++a, ++b) {
+        char c = *a;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if (c != *b) return false;
+    }
+    return !*a && !*b;
+}
+static bool parse_signal(const char *s, BwSignal *out)
+{
+    intmax_t n;
+    if ((s[0]=='S'||s[0]=='s') && (s[1]=='I'||s[1]=='i') && (s[2]=='G'||s[2]=='g')) s += 3;
+    bool numeric = integer(s, &n, 10);
+    for (size_t i = 0; i < sizeof(signals)/sizeof(*signals); ++i)
+        if ((numeric && n == signals[i].sig) || sig_equal(s, signals[i].name)) {
+            *out = signals[i].sig; return true;
+        }
+    return false;
+}
+BI(kill)
+{
+    BwSignal sig = BW_SIG_TERM;
+    int i = 1;
+    if (i < argc && eq(argv[i], "-l")) {
+        if (++i == argc) return result(bw_ctx_printf_fd(sh, 1, "HUP INT KILL TERM\n") < 0);
+        if (i + 1 != argc) return err(sh, argv[0], "参数过多", 2);
+        intmax_t n;
+        if (integer(argv[i], &n, 10) && n >= 128 && n <= 255) {
+            char buf[16]; snprintf(buf, sizeof(buf), "%d", (int)n - 128);
+            if (!parse_signal(buf, &sig)) return err(sh, argv[0], "无效信号", 1);
+        } else if (!parse_signal(argv[i], &sig)) return err(sh, argv[0], "无效信号", 1);
+        if (!integer(argv[i], &n, 10)) return result(bw_ctx_printf_fd(sh, 1, "%d\n", (int)sig) < 0);
+        for (size_t j = 0; j < sizeof(signals)/sizeof(*signals); ++j)
+            if (signals[j].sig == sig) return result(bw_ctx_printf_fd(sh, 1, "%s\n", signals[j].name) < 0);
+    }
+    if (i < argc && argv[i][0] == '-' && !eq(argv[i], "--")) {
+        const char *s = argv[i++] + 1;
+        bool num = eq(s, "n");
+        if (num || eq(s, "s")) {
+            if (i == argc) return err(sh, argv[0], "缺少信号参数", 2);
+            s = argv[i++];
+        }
+        intmax_t n;
+        if ((num && !integer(s, &n, 10)) || !parse_signal(s, &sig)) return err(sh, argv[0], "无效信号", 1);
+    }
+    if (i < argc && eq(argv[i], "--")) ++i;
+    if (i == argc) return err(sh, argv[0], "缺少进程或作业参数", 2);
+    bool ok = true;
+    for (; i < argc; ++i) {
+        int e = 0;
+        if (!bw_shell_kill_job(sh, argv[i], sig, &e)) {
+            bw_ctx_printf_fd(sh, 2, "kill: %s: %s\n", argv[i], strerror(e));
+            ok = false;
+        }
+    }
+    return result(!ok);
+}

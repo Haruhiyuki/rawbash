@@ -246,6 +246,9 @@ BI(read)
         escaped=false;
     }
     if(limit>=0&&chars>=limit) success=true;
+    if(bw_shell_opts(sh)->igncr&&delim=='\n'&&line.len&&line.data[line.len-1]=='\r') {
+        line.data[--line.len]=0;mask.data[--mask.len]=0;
+    }
     if(ok&&!array&&i==argc) ok=bw_var_set(sh,"REPLY",str(&line));
     else if(ok) {
         const char *ifs=bw_var_get(sh,"IFS");if(!ifs) ifs=" \t\n";

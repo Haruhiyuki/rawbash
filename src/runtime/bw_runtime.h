@@ -19,7 +19,7 @@ typedef enum {
 } BwVarAttr;
 typedef struct {
     bool errexit, nounset, xtrace, pipefail, noglob, noclobber, interactive;
-    bool nullglob, dotglob, globstar, nocaseglob, nocasematch, braceexpand, lastpipe, cdspell;
+    bool nullglob, dotglob, globstar, nocaseglob, nocasematch, braceexpand, lastpipe, cdspell, igncr;
 } BwShellOpts;
 typedef BwExecResult (*BwBuiltinFn)(BwShell *, int, const char *const *);
 typedef BwBuiltinFn (*BwBuiltinLookupFn)(const char *, size_t);
@@ -55,6 +55,11 @@ BwShell *bw_shell_create(void);
 const BwAssign *bw_shell_compound_arg(const BwShell *sh, const char *const *argv, size_t index);
 bool bw_shell_assign_compound(BwShell *sh, const BwAssign *a, bool global);
 void bw_reap_background(BwShell *sh);
+typedef struct { unsigned id; uint32_t pid; bool done; int status; const char *desc; } BwJobInfo;
+typedef bool (*BwJobIterFn)(const BwJobInfo *info, void *ud);
+void bw_shell_iter_jobs(BwShell *sh, BwJobIterFn cb, void *ud);
+int bw_shell_wait(BwShell *sh, const char *const *specs, size_t count);
+bool bw_shell_kill_job(BwShell *sh, const char *spec, BwSignal sig, int *out_err);
 void bw_shell_destroy(BwShell *);
 BwShell *bw_shell_clone_subshell(const BwShell *, bool);
 void bw_shell_set_builtin_lookup(BwShell *, BwBuiltinLookupFn);

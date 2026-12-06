@@ -41,7 +41,7 @@ bool bw_bi_assign(BwShell *, const char *, const char *);
 BI(cd); BI(pwd); BI(type); BI(command); BI(builtin);
 BI(echo); BI(printf); BI(read);
 BI(export); BI(unset); BI(declare); BI(local); BI(readonly);
-BI(exit); BI(return); BI(break); BI(continue); BI(shift); BI(source); BI(eval); BI(exec);
+BI(jobs); BI(wait); BI(kill); BI(exit); BI(return); BI(break); BI(continue); BI(shift); BI(source); BI(eval); BI(exec);
 BI(set); BI(shopt); BI(alias); BI(unalias); BI(trap); BI(history);
 BI(help); BI(test); BI(true); BI(false);
 #endif

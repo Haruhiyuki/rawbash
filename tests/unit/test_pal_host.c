@@ -97,6 +97,103 @@ int main(int argc, char **argv)
     bw_cancel_trigger(t); assert(!bw_pal_wait(p, t, &code, &e) && e == ECANCELED); bw_pal_proc_destroy(p);
     bw_cancel_destroy(t);
 
+    /* 仅以本进程或本测试创建的子进程验证探活及终止语义。 */
+    assert(bw_pal_kill(bw_pal_current_pid(), BW_SIG_NONE, &e) && e == 0);
+    assert(!bw_pal_kill(0, BW_SIG_NONE, &e) && e == EINVAL);
+    assert(!bw_pal_kill(bw_pal_current_pid(), (BwSignal)99, &e) && e == EINVAL);
+    p = spawn(probe, cwd.data, sleep, 3, null, null, job);
+    uint32_t pid = bw_pal_proc_pid(p);
+    assert(bw_pal_kill(pid, BW_SIG_NONE, &e));
+    assert(bw_pal_kill(pid, BW_SIG_TERM, &e));
+    assert(bw_pal_wait(p, NULL, &code, &e) && code == 143);
+    bw_pal_proc_destroy(p);
+    assert(!bw_pal_kill(pid, BW_SIG_NONE, &e) && e == ESRCH);
+
+    /* 两种方向均传递原始字节，且 shell 端无需特殊 I/O。 */
+    BwStrBuf endpoint = {0};
+    BwFd *shell_fd = NULL, *peer = NULL;
+    BwProcSub *ps = bw_pal_procsub_create(true, NULL, &shell_fd, &endpoint, &e);
+    assert(ps && shell_fd && endpoint.len);
+    assert(bw_fd_write(shell_fd, bytes, sizeof(bytes), &e) == (ptrdiff_t)sizeof(bytes));
+    bw_fd_release(shell_fd);
+    peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_READ, &e);
+    assert(peer);
+    bw_sb_clear(&data); read_all(peer, &data); bw_fd_release(peer);
+    assert(data.len == sizeof(bytes) && !memcmp(data.data, bytes, sizeof(bytes)));
+    bw_pal_procsub_close(ps);
+    assert(access(endpoint.data, F_OK) != 0 && errno == ENOENT);
+
+    ps = bw_pal_procsub_create(false, NULL, &shell_fd, &endpoint, &e);
+    assert(ps && shell_fd);
+    peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_WRITE_TRUNC, &e);
+    assert(peer && bw_fd_write(peer, bytes, sizeof(bytes), &e) == (ptrdiff_t)sizeof(bytes));
+    bw_fd_release(peer);
+    bw_sb_clear(&data); read_all(shell_fd, &data); bw_fd_release(shell_fd);
+    assert(data.len == sizeof(bytes) && !memcmp(data.data, bytes, sizeof(bytes)));
+    bw_pal_procsub_close(ps);
+    assert(access(endpoint.data, F_OK) != 0 && errno == ENOENT);
+    /* 空输出也必须传递正常 EOF。 */
+    ps = bw_pal_procsub_create(true, NULL, &shell_fd, &endpoint, &e);
+    assert(ps && shell_fd);
+    bw_fd_release(shell_fd);
+    peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_READ, &e);
+    assert(peer && bw_fd_read(peer, tmp, sizeof(tmp), &e) == 0);
+    bw_fd_release(peer); bw_pal_procsub_close(ps);
+    /* 超过匿名管道与 FIFO 容量的数据须跨两端完整传输。 */
+    for (int direction = 0; direction < 2; ++direction) {
+        ps = bw_pal_procsub_create(direction == 0, NULL, &shell_fd, &endpoint, &e);
+        assert(ps && shell_fd);
+        if (direction == 0) {
+            a = spawn(probe, cwd.data, writer, 4, null, shell_fd, job);
+            bw_fd_release(shell_fd);
+            peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_READ, &e);
+            assert(peer);
+            bw_sb_clear(&data); read_all(peer, &data); bw_fd_release(peer);
+        } else {
+            peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_WRITE_TRUNC, &e);
+            assert(peer);
+            a = spawn(probe, cwd.data, writer, 4, null, peer, job);
+            bw_fd_release(peer);
+            bw_sb_clear(&data); read_all(shell_fd, &data); bw_fd_release(shell_fd);
+        }
+        wait_ok(a);
+        assert(data.len == 200000);
+        for (size_t i = 0; i < data.len; ++i) assert(data.data[i] == 'A');
+        bw_pal_procsub_close(ps);
+        assert(access(endpoint.data, F_OK) != 0 && errno == ENOENT);
+    }
+    /* 已连接的泵即使阻塞在大流量写入，也须可取消回收。 */
+    ps = bw_pal_procsub_create(false, NULL, &shell_fd, &endpoint, &e);
+    assert(ps);
+    peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_WRITE_TRUNC, &e);
+    assert(peer);
+    a = spawn(probe, cwd.data, writer, 4, null, peer, job);
+    bw_fd_release(peer);
+    bw_pal_sleep_ms(30, NULL);
+    bw_pal_procsub_close(ps);
+    bw_fd_release(shell_fd);
+    assert(bw_pal_wait(a, NULL, &code, &e) && code != 0);
+    bw_pal_proc_destroy(a);
+    assert(access(endpoint.data, F_OK) != 0 && errno == ENOENT);
+    for (int i = 0; i < 20; ++i) {
+        ps = bw_pal_procsub_create(i % 2 == 0, NULL, &shell_fd, &endpoint, &e);
+        assert(ps && shell_fd);
+        /* 故意保持 shell 端打开：关闭必须能取消未连接的泵。 */
+        bw_pal_procsub_close(ps);
+        bw_fd_release(shell_fd);
+        assert(access(endpoint.data, F_OK) != 0 && errno == ENOENT);
+    }
+    t = bw_cancel_create(); assert(t);
+    ps = bw_pal_procsub_create(true, t, &shell_fd, &endpoint, &e);
+    assert(ps);
+    peer = bw_fd_open_raw(cwd.data, endpoint.data, BW_OPEN_READ, &e);
+    assert(peer);
+    /* 取消后直接关闭通道；取消并不承诺向被取消的对端送达数据。 */
+    bw_cancel_trigger(t);
+    bw_pal_procsub_close(ps);
+    bw_fd_release(peer); bw_fd_release(shell_fd);
+    bw_cancel_destroy(t); bw_sb_destroy(&endpoint);
+
     char filename[] = "/tmp/bash-win-pal-test-XXXXXX";
     int fd = mkstemp(filename); assert(fd >= 0); close(fd);
     BwFd *f = bw_fd_open(cwd.data, filename, BW_OPEN_WRITE_TRUNC, &e); assert(f);

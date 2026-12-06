@@ -213,6 +213,7 @@ static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
                 int status = 0;
                 if (bw_pal_wait(proc, sh->cancel, &status, &err)) r = bw_result(status);
                 else if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+                bw_bg_proc_done(sh, bw_pal_proc_pid(proc));
                 bw_pal_proc_destroy(proc);
             } else bw_ctx_printf_fd(sh, 2, "bash: %s: %s\n", argv[0], strerror(err?err:EIO));
         }
