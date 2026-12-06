@@ -1,0 +1,620 @@
+#include "pal/bw_pal.h"
+#include "base/bw_utf8.h"
+#include <windows.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
+
+struct BwFd { HANDLE h; volatile LONG refs; };
+typedef struct CancelEntry { HANDLE thread; BwCancelToken *token; struct CancelEntry *next; } CancelEntry;
+struct BwCancelToken { HANDLE event, stop, worker; CRITICAL_SECTION lock; CancelEntry *entries; };
+struct BwJob { HANDLE h; };
+struct BwProc { HANDLE h; DWORD pid; BwJob *job; bool own_job; };
+struct BwThread { HANDLE h; BwThreadFn fn; void *arg; };
+struct BwConsole { HANDLE in; DWORD saved_mode; BwCancelToken *token; bool mode_valid; };
+/* 使用 Win32 TLS，避免 MinGW 的模拟 TLS 引入 libwinpthread 运行时。 */
+static INIT_ONCE cancel_tls_once = INIT_ONCE_STATIC_INIT;
+static DWORD cancel_tls = TLS_OUT_OF_INDEXES;
+static BOOL CALLBACK init_cancel_tls(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+    (void)once; (void)param; (void)context;
+    cancel_tls = TlsAlloc();
+    return cancel_tls != TLS_OUT_OF_INDEXES;
+}
+static CancelEntry *thread_entry(void)
+{
+    if (!InitOnceExecuteOnce(&cancel_tls_once, init_cancel_tls, NULL, NULL)) return NULL;
+    return TlsGetValue(cancel_tls);
+}
+static BwCancelToken *thread_cancel(void)
+{
+    CancelEntry *e = thread_entry();
+    return e ? e->token : NULL;
+}
+static PVOID volatile console_token;
+static volatile LONG console_callbacks;
+
+static void err(int *out, int e) { if (out) *out = e; }
+static int winerr(DWORD e)
+{
+    switch (e) {
+        case ERROR_SUCCESS: return 0;
+        case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_MOD_NOT_FOUND: return ENOENT;
+        case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: case ERROR_PRIVILEGE_NOT_HELD: return EACCES;
+        case ERROR_BAD_EXE_FORMAT: return ENOEXEC;
+        case ERROR_BROKEN_PIPE: case ERROR_NO_DATA: case ERROR_PIPE_NOT_CONNECTED: return EPIPE;
+        case ERROR_OPERATION_ABORTED: return ECANCELED;
+        case ERROR_NOT_ENOUGH_MEMORY: case ERROR_OUTOFMEMORY: return ENOMEM;
+        case ERROR_FILENAME_EXCED_RANGE: return ENAMETOOLONG;
+        case ERROR_INVALID_HANDLE: return EBADF;
+        case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return EEXIST;
+        case ERROR_INVALID_PARAMETER: case ERROR_INVALID_NAME: return EINVAL;
+        case ERROR_DISK_FULL: return ENOSPC;
+        default: return EIO;
+    }
+}
+static int codecerr(BwCodecStatus s)
+{
+    switch (s) {
+        case BW_CODEC_OK: return 0;
+        case BW_CODEC_ERR_OOM: return ENOMEM;
+        case BW_CODEC_ERR_TOO_LONG: return E2BIG;
+        default: return EINVAL;
+    }
+}
+static bool valid_handle(HANDLE h) { return h && h != INVALID_HANDLE_VALUE && h != (HANDLE)(LONG_PTR)-2; }
+static BwFd *wrap(HANDLE h)
+{
+    if (!valid_handle(h)) return NULL;
+    BwFd *f = malloc(sizeof(*f));
+    if (!f) { CloseHandle(h); SetLastError(ERROR_OUTOFMEMORY); return NULL; }
+    f->h = h; f->refs = 1;
+    return f;
+}
+static HANDLE duplicate(HANDLE h, BOOL inherit)
+{
+    HANDLE d = NULL;
+    if (!valid_handle(h) || !DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, 0, inherit, DUPLICATE_SAME_ACCESS)) return NULL;
+    return d;
+}
+static DWORD std_id(int i) { return i == 0 ? STD_INPUT_HANDLE : i == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE; }
+BwFd *bw_fd_std(int i) { return i >= 0 && i <= 2 ? wrap(duplicate(GetStdHandle(std_id(i)), FALSE)) : NULL; }
+BwFd *bw_fd_retain(BwFd *f) { if (f) InterlockedIncrement(&f->refs); return f; }
+void bw_fd_release(BwFd *f) { if (f && InterlockedDecrement(&f->refs) == 0) { CloseHandle(f->h); free(f); } }
+
+static wchar_t *wide(const char *s)
+{
+    uint16_t *w = NULL;
+    if (!s || !bw_utf8_to_utf16(s, strlen(s), &w, NULL)) return NULL;
+    return (wchar_t *)w;
+}
+static bool utf8(const wchar_t *w, size_t n, BwStrBuf *out)
+{
+    bw_sb_clear(out);
+    return bw_utf16_to_utf8((const uint16_t *)w, n, out);
+}
+static wchar_t *wide_path(const char *cwd, const char *path, int *e)
+{
+    BwStrBuf s; bw_sb_init(&s);
+    BwCodecStatus rc = bw_win_resolve_path(cwd, path, true, &s);
+    wchar_t *w = rc == BW_CODEC_OK ? wide(s.data) : NULL;
+    if (!w) err(e, rc == BW_CODEC_OK ? ENOMEM : codecerr(rc));
+    bw_sb_destroy(&s); return w;
+}
+bool bw_pal_resolve_path(const char *cwd, const char *path, BwStrBuf *out)
+{
+    return bw_win_resolve_path(cwd, path, true, out) == BW_CODEC_OK;
+}
+bool bw_pal_getcwd(BwStrBuf *out)
+{
+    DWORD n = GetCurrentDirectoryW(0, NULL);
+    if (!n) return false;
+    wchar_t *p = malloc((size_t)n * sizeof(*p));
+    if (!p) return false;
+    DWORD k = GetCurrentDirectoryW(n, p);
+    bool ok = k && k < n && utf8(p, k, out);
+    free(p); return ok;
+}
+BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
+{
+    if (!path) { err(out_err, EINVAL); return NULL; }
+    wchar_t *p = bw_is_dev_null_target(path, strlen(path)) ? wide("NUL") : wide_path(cwd, path, out_err);
+    if (!p) {
+        if (bw_is_dev_null_target(path, strlen(path))) err(out_err, ENOMEM);
+        return NULL;
+    }
+    DWORD access, creation;
+    switch (mode) {
+        case BW_OPEN_READ: access = GENERIC_READ; creation = OPEN_EXISTING; break;
+        case BW_OPEN_WRITE_TRUNC: access = GENERIC_WRITE; creation = CREATE_ALWAYS; break;
+        case BW_OPEN_WRITE_APPEND: access = FILE_APPEND_DATA; creation = OPEN_ALWAYS; break;
+        case BW_OPEN_RDWR: access = GENERIC_READ|GENERIC_WRITE; creation = OPEN_ALWAYS; break;
+        default: free(p); err(out_err, EINVAL); return NULL;
+    }
+    if (bw_is_dev_null_target(path, strlen(path))) creation = OPEN_EXISTING;
+    HANDLE h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD e = GetLastError(); free(p);
+    BwFd *f = wrap(h);
+    err(out_err, f ? 0 : winerr(valid_handle(h) ? GetLastError() : e)); return f;
+}
+bool bw_fd_pipe(BwFd **r, BwFd **w, int *out_err)
+{
+    *r = NULL; *w = NULL;
+    HANDLE a, b;
+    if (!CreatePipe(&a, &b, NULL, 65536)) { err(out_err, winerr(GetLastError())); return false; }
+    *r = wrap(a); *w = wrap(b);
+    if (!*r || !*w) { bw_fd_release(*r); bw_fd_release(*w); *r = NULL; *w = NULL; err(out_err, ENOMEM); return false; }
+    err(out_err, 0); return true;
+}
+
+/* 控制台回调仅置位 event。独立工作线程反复取消同步 I/O，覆盖置位与进入 ReadFile/WriteFile 间的竞态。 */
+static DWORD WINAPI cancel_worker(LPVOID arg)
+{
+    BwCancelToken *t = arg;
+    HANDLE events[2] = {t->stop, t->event};
+    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0+1) {
+        EnterCriticalSection(&t->lock);
+        if (bw_cancel_is_set(t)) {
+            for (CancelEntry *e = t->entries; e; e = e->next) (void)CancelSynchronousIo(e->thread);
+        }
+        LeaveCriticalSection(&t->lock);
+        if (WaitForSingleObject(t->stop, 10) == WAIT_OBJECT_0) break;
+    }
+    return 0;
+}
+BwCancelToken *bw_cancel_create(void)
+{
+    BwCancelToken *t = calloc(1, sizeof(*t)); if (!t) return NULL;
+    InitializeCriticalSection(&t->lock);
+    t->event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    t->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (t->event && t->stop) t->worker = CreateThread(NULL, 0, cancel_worker, t, 0, NULL);
+    if (!t->worker) { bw_cancel_destroy(t); return NULL; }
+    return t;
+}
+void bw_cancel_destroy(BwCancelToken *t)
+{
+    if (!t) return;
+    if (t->worker) { SetEvent(t->stop); WaitForSingleObject(t->worker, INFINITE); CloseHandle(t->worker); }
+    if (t->event) CloseHandle(t->event);
+    if (t->stop) CloseHandle(t->stop);
+    DeleteCriticalSection(&t->lock); free(t);
+}
+void bw_cancel_trigger(BwCancelToken *t) { if (t) SetEvent(t->event); }
+bool bw_cancel_is_set(const BwCancelToken *t) { return t && WaitForSingleObject(t->event, 0) == WAIT_OBJECT_0; }
+void bw_cancel_reset(BwCancelToken *t)
+{
+    if (!t) return;
+    EnterCriticalSection(&t->lock);
+    ResetEvent(t->event);
+    LeaveCriticalSection(&t->lock);
+}
+bool bw_cancel_register_thread(BwCancelToken *t)
+{
+    if (!t || !InitOnceExecuteOnce(&cancel_tls_once, init_cancel_tls, NULL, NULL) ||
+        TlsGetValue(cancel_tls)) return false;
+    CancelEntry *e = malloc(sizeof(*e)); if (!e) return false;
+    e->token = t;
+    /* GetCurrentThread 是伪句柄，只允许在此处显式转换为真实线程句柄。 */
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &e->thread, 0, FALSE, DUPLICATE_SAME_ACCESS)) { free(e); return false; }
+    if (!TlsSetValue(cancel_tls, e)) { CloseHandle(e->thread); free(e); return false; }
+    EnterCriticalSection(&t->lock);
+    e->next = t->entries; t->entries = e;
+    LeaveCriticalSection(&t->lock);
+    return true;
+}
+void bw_cancel_unregister_thread(BwCancelToken *t)
+{
+    CancelEntry *e = thread_entry();
+    if (!t || !e || e->token != t) return;
+    EnterCriticalSection(&t->lock);
+    CancelEntry **p = &t->entries;
+    while (*p && *p != e) p = &(*p)->next;
+    if (*p) *p = e->next;
+    LeaveCriticalSection(&t->lock);
+    (void)TlsSetValue(cancel_tls, NULL);
+    CloseHandle(e->thread); free(e);
+}
+ptrdiff_t bw_fd_read(BwFd *f, void *buf, size_t n, int *out_err)
+{
+    if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
+    if (bw_cancel_is_set(thread_cancel())) { err(out_err, ECANCELED); return -2; }
+    if (!n) { err(out_err, 0); return 0; }
+    DWORD got = 0, chunk = n > MAXDWORD ? MAXDWORD : (DWORD)n;
+    if (!ReadFile(f->h, buf, chunk, &got, NULL)) {
+        int e = winerr(GetLastError());
+        if (e == EPIPE) { err(out_err, 0); return 0; }
+        err(out_err, e); return e == ECANCELED ? -2 : -1;
+    }
+    err(out_err, 0); return (ptrdiff_t)got;
+}
+ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
+{
+    if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
+    if (bw_cancel_is_set(thread_cancel())) { err(out_err, ECANCELED); return -1; }
+    if (n && bw_fd_is_tty(f)) {
+        uint16_t *text = NULL; size_t count = 0;
+        if (!bw_utf8_to_utf16(buf, n, &text, &count)) { err(out_err, ENOMEM); return -1; }
+        size_t off = 0;
+        while (off < count) {
+            DWORD chunk = count-off > 32768 ? 32768 : (DWORD)(count-off);
+            /* 避免分块时拆开代理对。 */
+            if (off+chunk < count && text[off+chunk-1] >= 0xd800 && text[off+chunk-1] <= 0xdbff) chunk--;
+            DWORD got;
+            if (bw_cancel_is_set(thread_cancel())) { free(text); err(out_err, ECANCELED); return -1; }
+            if (!WriteConsoleW(f->h, text+off, chunk, &got, NULL) || !got) {
+                int e = winerr(GetLastError()); free(text); err(out_err, e ? e : EIO); return -1;
+            }
+            off += got;
+        }
+        free(text); err(out_err, 0); return (ptrdiff_t)n;
+    }
+    size_t pos = 0;
+    while (pos < n) {
+        if (bw_cancel_is_set(thread_cancel())) { err(out_err, ECANCELED); return -1; }
+        DWORD chunk = n-pos > MAXDWORD ? MAXDWORD : (DWORD)(n-pos), got = 0;
+        if (!WriteFile(f->h, (const char *)buf+pos, chunk, &got, NULL)) { err(out_err, winerr(GetLastError())); return -1; }
+        if (!got) { err(out_err, EIO); return -1; }
+        pos += got;
+    }
+    err(out_err, 0); return (ptrdiff_t)n;
+}
+bool bw_fd_is_tty(const BwFd *f) { DWORD m; return f && GetConsoleMode(f->h, &m); }
+
+BwJob *bw_job_create(void)
+{
+    BwJob *j = malloc(sizeof(*j)); if (!j) return NULL;
+    j->h = CreateJobObjectW(NULL, NULL);
+    if (!j->h) { free(j); return NULL; }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {0};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(j->h, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        CloseHandle(j->h); free(j); return NULL;
+    }
+    return j;
+}
+void bw_job_destroy(BwJob *j) { if (j) { CloseHandle(j->h); free(j); } }
+
+BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
+{
+    if (!o || !o->exe_path || !o->cwd || !o->argv || !o->argc) { err(out_err, EINVAL); return NULL; }
+    int e = ENOMEM;
+    BwProc *p = calloc(1, sizeof(*p));
+    wchar_t *exe = NULL, *cwd = NULL;
+    uint16_t *cmdline = NULL, *env = NULL;
+    size_t len;
+    HANDLE inherited[3] = {0}, originals[3] = {0}, streams[3] = {0};
+    unsigned int used = 0;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
+    bool initialized = false, success = false;
+    if (!p) goto done;
+    p->job = o->job;
+    if (!p->job) { p->job = bw_job_create(); p->own_job = true; }
+    if (!p->job) { e = winerr(GetLastError()); if (!e) e = ENOMEM; goto done; }
+    exe = wide_path(o->cwd, o->exe_path, &e);
+    cwd = wide_path(o->cwd, ".", &e);
+    if (!exe || !cwd) goto done;
+    BwCodecStatus status;
+    if (o->is_batch) {
+        wchar_t system[MAX_PATH+1];
+        UINT n = GetSystemDirectoryW(system, MAX_PATH+1);
+        if (!n || n >= MAX_PATH+1) { e = EIO; goto done; }
+        BwStrBuf sys, batch; bw_sb_init(&sys); bw_sb_init(&batch);
+        bool ok = utf8(system, n, &sys) && bw_sb_append_cstr(&sys, "\\cmd.exe") &&
+            utf8(exe, wcslen(exe), &batch);
+        status = ok ? bw_win_encode_cmd_batch(sys.data, batch.data, o->argv+1, o->argc-1, &cmdline, &len) : BW_CODEC_ERR_OOM;
+        free(exe); exe = ok ? wide(sys.data) : NULL;
+        bw_sb_destroy(&sys); bw_sb_destroy(&batch);
+        if (!exe) { e = ENOMEM; goto done; }
+    } else status = bw_win_encode_argv_ucrt(o->argv, o->argc, &cmdline, &len);
+    if (status != BW_CODEC_OK) { e = codecerr(status); goto done; }
+    status = bw_win_build_env_block(o->env, o->env_count, &env, &len);
+    if (status != BW_CODEC_OK) { e = codecerr(status); goto done; }
+    BwFd *fds[3] = {o->fd_in, o->fd_out, o->fd_err};
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = fds[i] ? fds[i]->h : GetStdHandle(std_id(i));
+        unsigned int j;
+        for (j = 0; j < used; j++) if (valid_handle(h) && h == originals[j]) break;
+        if (j == used) {
+            HANDLE d = duplicate(h, TRUE);
+            if (!d && !valid_handle(h)) {
+                SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+                d = CreateFileW(L"NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+            }
+            if (!valid_handle(d)) { e = winerr(GetLastError()); goto done; }
+            originals[used] = h; inherited[used++] = d;
+        }
+        streams[i] = inherited[j];
+    }
+    SIZE_T bytes = 0;
+    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &bytes);
+    attrs = malloc(bytes);
+    if (!attrs) goto done;
+    if (!InitializeProcThreadAttributeList(attrs, 2, 0, &bytes)) { e = winerr(GetLastError()); goto done; }
+    initialized = true;
+    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, used*sizeof(HANDLE), NULL, NULL) ||
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &p->job->h, sizeof(HANDLE), NULL, NULL)) {
+        e = winerr(GetLastError()); goto done;
+    }
+    STARTUPINFOEXW si = {0}; PROCESS_INFORMATION pi = {0};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = streams[0]; si.StartupInfo.hStdOutput = streams[1]; si.StartupInfo.hStdError = streams[2];
+    si.lpAttributeList = attrs;
+    BOOL started = CreateProcessW(exe, (wchar_t *)cmdline, NULL, NULL, TRUE,
+        EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT, env, cwd, &si.StartupInfo, &pi);
+    e = started ? 0 : winerr(GetLastError());
+    /* 无论创建成败，立即关闭本次继承副本。 */
+    for (unsigned int i = 0; i < used; i++) CloseHandle(inherited[i]);
+    used = 0;
+    if (started) { CloseHandle(pi.hThread); p->h = pi.hProcess; p->pid = pi.dwProcessId; success = true; }
+done:
+    for (unsigned int i = 0; i < used; i++) CloseHandle(inherited[i]);
+    if (initialized) DeleteProcThreadAttributeList(attrs);
+    free(attrs); free(exe); free(cwd); free(cmdline); free(env);
+    if (!success && p) { if (p->own_job) bw_job_destroy(p->job); free(p); p = NULL; }
+    err(out_err, e); return p;
+}
+bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
+{
+    if (!p) { err(out_err, EINVAL); return false; }
+    HANDLE events[2] = {p->h, t ? t->event : NULL};
+    DWORD wait = WaitForMultipleObjects(t ? 2 : 1, events, FALSE, INFINITE);
+    if (wait == WAIT_OBJECT_0+1) {
+        if (!TerminateJobObject(p->job->h, 130)) { err(out_err, winerr(GetLastError())); return false; }
+        if (WaitForSingleObject(p->h, INFINITE) != WAIT_OBJECT_0) { err(out_err, winerr(GetLastError())); return false; }
+        err(out_err, ECANCELED); return false;
+    }
+    DWORD value;
+    if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(p->h, &value)) { err(out_err, winerr(GetLastError())); return false; }
+    if (code) *code = (int)value;
+    err(out_err, 0); return true;
+}
+void bw_pal_proc_destroy(BwProc *p) { if (p) { if (p->own_job) bw_job_destroy(p->job); CloseHandle(p->h); free(p); } }
+uint32_t bw_pal_proc_pid(const BwProc *p) { return p ? p->pid : 0; }
+uint32_t bw_pal_current_pid(void) { return GetCurrentProcessId(); }
+
+static DWORD WINAPI thread_main(LPVOID arg) { BwThread *t = arg; t->fn(t->arg); return 0; }
+BwThread *bw_thread_spawn(BwThreadFn fn, void *arg)
+{
+    if (!fn) return NULL;
+    BwThread *t = malloc(sizeof(*t)); if (!t) return NULL;
+    t->fn = fn; t->arg = arg; t->h = CreateThread(NULL, 0, thread_main, t, 0, NULL);
+    if (!t->h) { free(t); return NULL; } return t;
+}
+void bw_thread_join(BwThread *t) { if (t) { WaitForSingleObject(t->h, INFINITE); CloseHandle(t->h); free(t); } }
+
+static bool ext_is(const char *name, const char *ext)
+{
+    size_t n = strlen(name), k = strlen(ext);
+    if (n < k) return false;
+    const char *s = name+n-k;
+    for (size_t i = 0; i < k; i++) {
+        char c = s[i]; if (c >= 'A' && c <= 'Z') c = (char)(c+'a'-'A');
+        if (c != ext[i]) return false;
+    }
+    return true;
+}
+static bool access_file(const wchar_t *p, DWORD access, DWORD flags)
+{
+    HANDLE h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, flags, NULL);
+    if (!valid_handle(h)) return false;
+    CloseHandle(h); return true;
+}
+bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
+{
+    memset(out, 0, sizeof(*out));
+    wchar_t *p = wide_path(cwd, path, NULL); if (!p) return false;
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
+    HANDLE h = CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, flags, NULL);
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = valid_handle(h) && GetFileInformationByHandle(h, &info);
+    if (ok) {
+        DWORD a = info.dwFileAttributes;
+        out->exists = true; out->is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        FILE_ATTRIBUTE_TAG_INFO tag;
+        out->is_symlink = !follow && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+            GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+            (tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT);
+        if (out->is_symlink) out->is_dir = false;
+        out->is_regular = !out->is_dir && !out->is_symlink && GetFileType(h) == FILE_TYPE_DISK;
+        out->size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+        out->readable = access_file(p, GENERIC_READ, flags);
+        out->writable = !(a & FILE_ATTRIBUTE_READONLY) && access_file(p, GENERIC_WRITE, flags);
+        out->executable = out->is_dir ? access_file(p, FILE_TRAVERSE, flags) :
+            out->is_regular && ((ext_is(path, ".exe") || ext_is(path, ".com")) ?
+            access_file(p, FILE_EXECUTE, flags) : out->readable && (ext_is(path, ".cmd") || ext_is(path, ".bat")));
+        if (!out->executable && out->is_regular && out->readable) {
+            HANDLE read = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                NULL, OPEN_EXISTING, flags, NULL);
+            if (valid_handle(read)) {
+                char start[2]; DWORD got;
+                out->executable = ReadFile(read, start, sizeof(start), &got, NULL) &&
+                    got == sizeof(start) && start[0] == '#' && start[1] == '!';
+                CloseHandle(read);
+            }
+        }
+    }
+    if (valid_handle(h)) CloseHandle(h);
+    free(p); return ok;
+}
+bool bw_pal_readdir(const char *cwd, const char *dir, BwDirCallback cb, void *ud)
+{
+    BwStrBuf p, name; bw_sb_init(&p); bw_sb_init(&name);
+    bool ok = false;
+    if (!bw_pal_resolve_path(cwd, dir, &p) ||
+        (p.data[p.len-1] != '\\' && !bw_sb_push_char(&p, '\\')) || !bw_sb_push_char(&p, '*')) goto done;
+    wchar_t *w = wide(p.data); if (!w) goto done;
+    WIN32_FIND_DATAW info; HANDLE h = FindFirstFileW(w, &info); free(w);
+    if (!valid_handle(h)) goto done;
+    do {
+        if (!wcscmp(info.cFileName, L".") || !wcscmp(info.cFileName, L"..")) continue;
+        if (!utf8(info.cFileName, wcslen(info.cFileName), &name)) goto close;
+        if (!cb(name.data, (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0, ud)) { ok = true; goto close; }
+    } while (FindNextFileW(h, &info));
+    ok = GetLastError() == ERROR_NO_MORE_FILES;
+close:
+    FindClose(h);
+done:
+    bw_sb_destroy(&p); bw_sb_destroy(&name); return ok;
+}
+static BwExeKind candidate(const char *cwd, const char *name, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *e)
+{
+    BwStat s;
+    if (!bw_pal_stat(cwd, name, true, &s)) return BW_EXE_NONE;
+    if (!s.is_regular || !s.executable) { *e = EACCES; return BW_EXE_NONE; }
+    BwExeKind kind = BW_EXE_NONE;
+    if (ext_is(name, ".exe") || ext_is(name, ".com")) kind = BW_EXE_NATIVE;
+    else if (ext_is(name, ".bat") || ext_is(name, ".cmd")) kind = BW_EXE_BATCH;
+    else {
+        BwFd *f = bw_fd_open(cwd, name, BW_OPEN_READ, NULL);
+        if (f) {
+            char b[4096]; ptrdiff_t n = bw_fd_read(f, b, sizeof(b), NULL); bw_fd_release(f);
+            if (n > 0 && bw_parse_shebang(b, (size_t)n, interp, arg)) kind = BW_EXE_SHEBANG;
+        }
+    }
+    if (!kind) { *e = EACCES; return kind; }
+    if (!bw_pal_resolve_path(cwd, name, out)) { *e = ENOMEM; return BW_EXE_NONE; }
+    return kind;
+}
+static BwExeKind with_ext(const char *cwd, BwStrBuf *p, const char *ext, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *e)
+{
+    BwExeKind k = candidate(cwd, p->data, out, interp, arg, e);
+    if (k) return k;
+    size_t base = p->len;
+    if (!ext) ext = ".COM;.EXE;.BAT;.CMD";
+    while (*ext) {
+        const char *end = strchr(ext, ';'); size_t n = end ? (size_t)(end-ext) : strlen(ext);
+        if (n && ext[0] == '.') {
+            if (!bw_sb_append(p, ext, n)) { *e = ENOMEM; break; }
+            k = candidate(cwd, p->data, out, interp, arg, e);
+            p->len = base; p->data[base] = 0;
+            if (k) return k;
+        }
+        if (!end) break;
+        ext = end+1;
+    }
+    return BW_EXE_NONE;
+}
+BwExeKind bw_pal_find_exe(const char *cwd, const char *name, const char *path, const char *ext, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *out_err)
+{
+    int e = ENOENT; BwExeKind k = BW_EXE_NONE;
+    bw_sb_clear(out); bw_sb_clear(interp); bw_sb_clear(arg);
+    if (!name || !*name) { err(out_err, e); return k; }
+    BwStrBuf p; bw_sb_init(&p);
+    if (strpbrk(name, "/\\:")) {
+        if (bw_sb_append_cstr(&p, name)) k = with_ext(cwd, &p, ext, out, interp, arg, &e);
+        else e = ENOMEM;
+    } else if (path) {
+        for (;;) {
+            const char *end = strchr(path, ';'); size_t n = end ? (size_t)(end-path) : strlen(path);
+            bw_sb_clear(&p);
+            if ((n && (!bw_sb_append(&p, path, n) || !bw_sb_push_char(&p, '\\'))) || !bw_sb_append_cstr(&p, name)) { e = ENOMEM; break; }
+            k = with_ext(cwd, &p, ext, out, interp, arg, &e);
+            if (k || !end) break;
+            path = end+1;
+        }
+    }
+    bw_sb_destroy(&p); err(out_err, k ? 0 : e); return k;
+}
+void bw_pal_iter_host_env(BwEnvIterFn cb, void *ud)
+{
+    wchar_t *block = GetEnvironmentStringsW(); if (!block) return;
+    BwStrBuf name, value; bw_sb_init(&name); bw_sb_init(&value);
+    for (wchar_t *p = block; *p; p += wcslen(p)+1) {
+        wchar_t *eq = wcschr(p+(*p == L'='), L'=');
+        if (!eq || eq == p) continue;
+        if (!utf8(p, (size_t)(eq-p), &name) || !utf8(eq+1, wcslen(eq+1), &value)) break;
+        const char *key = name.data;
+        if (CompareStringOrdinal(p, (int)(eq-p), L"PATH", 4, TRUE) == CSTR_EQUAL) key = "PATH";
+        cb(key, name.len, value.data ? value.data : "", value.len, ud);
+    }
+    bw_sb_destroy(&name); bw_sb_destroy(&value); FreeEnvironmentStringsW(block);
+}
+
+static BOOL WINAPI ctrl_handler(DWORD type)
+{
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
+    InterlockedIncrement(&console_callbacks);
+    BwCancelToken *t = InterlockedCompareExchangePointer(&console_token, NULL, NULL);
+    if (t) bw_cancel_trigger(t);
+    InterlockedDecrement(&console_callbacks);
+    return t != NULL;
+}
+BwConsole *bw_console_init(BwCancelToken *t)
+{
+    BwConsole *c = calloc(1, sizeof(*c)); if (!c) return NULL;
+    c->in = GetStdHandle(STD_INPUT_HANDLE); c->token = t;
+    c->mode_valid = valid_handle(c->in) && GetConsoleMode(c->in, &c->saved_mode);
+    if (t) {
+        if (InterlockedCompareExchangePointer(&console_token, t, NULL)) { free(c); return NULL; }
+        if (!SetConsoleCtrlHandler(ctrl_handler, TRUE)) { InterlockedExchangePointer(&console_token, NULL); free(c); return NULL; }
+    }
+    return c;
+}
+void bw_console_enter_edit(BwConsole *c)
+{
+    if (c && c->mode_valid) (void)SetConsoleMode(c->in, c->saved_mode|ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT|ENABLE_PROCESSED_INPUT);
+}
+void bw_console_enter_foreground(BwConsole *c)
+{
+    if (c && c->mode_valid) (void)SetConsoleMode(c->in, c->saved_mode);
+}
+void bw_console_destroy(BwConsole *c)
+{
+    if (!c) return;
+    bw_console_enter_foreground(c);
+    if (c->token) {
+        InterlockedExchangePointer(&console_token, NULL);
+        SetConsoleCtrlHandler(ctrl_handler, FALSE);
+        /* 等待已经获取令牌指针的回调完成，避免销毁令牌后访问它。 */
+        while (InterlockedCompareExchange(&console_callbacks, 0, 0)) Sleep(1);
+    }
+    free(c);
+}
+ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
+{
+    bw_sb_clear(out);
+    if (!c) return -1;
+    bool registered = c->token && bw_cancel_register_thread(c->token);
+    ptrdiff_t result = -1;
+    if (c->mode_valid) {
+        uint16_t pending = 0;
+        for (;;) {
+            if (bw_cancel_is_set(thread_cancel())) { result = -2; break; }
+            wchar_t ch; DWORD got = 0;
+            if (!ReadConsoleW(c->in, &ch, 1, &got, NULL)) { result = GetLastError() == ERROR_OPERATION_ABORTED ? -2 : -1; break; }
+            if (!got || ch == L'\n') {
+                if (pending && !bw_utf16_to_utf8(&pending, 1, out)) break;
+                if (out->len && out->data[out->len-1] == '\r') out->data[--out->len] = 0;
+                result = (ptrdiff_t)out->len; break;
+            }
+            uint16_t chars[2] = {pending, (uint16_t)ch};
+            if (pending) {
+                pending = 0;
+                if (ch >= 0xdc00 && ch <= 0xdfff) { if (!bw_utf16_to_utf8(chars, 2, out)) break; continue; }
+                if (!bw_utf16_to_utf8(chars, 1, out)) break;
+            }
+            if (ch >= 0xd800 && ch <= 0xdbff) pending = (uint16_t)ch;
+            else if (!bw_utf16_to_utf8(chars+1, 1, out)) break;
+        }
+    } else {
+        BwFd *f = bw_fd_std(0);
+        if (f) {
+            char ch; ptrdiff_t n;
+            while ((n = bw_fd_read(f, &ch, 1, NULL)) > 0 && ch != '\n') {
+                if (!bw_sb_push_char(out, ch)) { n = -1; break; }
+            }
+            result = n < 0 ? n : (ptrdiff_t)out->len;
+            bw_fd_release(f);
+        }
+    }
+    if (registered) bw_cancel_unregister_thread(c->token);
+    return result;
+}

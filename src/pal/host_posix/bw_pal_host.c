@@ -1,0 +1,388 @@
+#define _POSIX_C_SOURCE 200809L
+#include "pal/bw_pal.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
+struct BwFd { int fd; atomic_uint refs; };
+struct BwCancelToken { int rd, wr; atomic_bool set; };
+struct BwJob { int unused; };
+struct BwProc { pid_t pid; bool waited; int code; };
+struct BwThread { pthread_t thread; BwThreadFn fn; void *arg; };
+struct BwConsole { BwCancelToken *token; };
+static _Thread_local BwCancelToken *current_cancel;
+static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+static void err(int *out, int e) { if (out) *out = e; }
+static BwFd *wrap(int fd)
+{
+    if (fd < 0) return NULL;
+    BwFd *f = malloc(sizeof(*f));
+    if (!f) { close(fd); errno = ENOMEM; return NULL; }
+    f->fd = fd; atomic_init(&f->refs, 1); return f;
+}
+BwFd *bw_fd_std(int i) { return i >= 0 && i <= 2 ? wrap(fcntl(i, F_DUPFD_CLOEXEC, 3)) : NULL; }
+BwFd *bw_fd_retain(BwFd *f) { if (f) atomic_fetch_add(&f->refs, 1); return f; }
+void bw_fd_release(BwFd *f) { if (f && atomic_fetch_sub(&f->refs, 1) == 1) { close(f->fd); free(f); } }
+
+bool bw_pal_getcwd(BwStrBuf *out)
+{
+    size_t n = 256;
+    for (;;) {
+        char *p = malloc(n);
+        if (!p) return false;
+        if (getcwd(p, n)) { bw_sb_clear(out); bool ok = bw_sb_append_cstr(out, p); free(p); return ok; }
+        int e = errno; free(p);
+        if (e != ERANGE || n > SIZE_MAX / 2) return false;
+        n *= 2;
+    }
+}
+
+bool bw_pal_resolve_path(const char *cwd, const char *path, BwStrBuf *out)
+{
+    if (!path || (*path != '/' && (!cwd || *cwd != '/'))) return false;
+    BwStrBuf p, b; bw_sb_init(&p); bw_sb_init(&b);
+    bool ok = false;
+    if (*path != '/' && (!bw_sb_append_cstr(&p, cwd) || !bw_sb_push_char(&p, '/'))) goto done;
+    if (!bw_sb_append_cstr(&p, path) || !bw_sb_push_char(&b, '/')) goto done;
+    for (size_t i = 0; i < p.len;) {
+        while (i < p.len && p.data[i] == '/') i++;
+        size_t j = i;
+        while (i < p.len && p.data[i] != '/') i++;
+        size_t n = i-j;
+        if (!n || (n == 1 && p.data[j] == '.')) continue;
+        if (n == 2 && !memcmp(p.data+j, "..", 2)) {
+            while (b.len > 1 && b.data[b.len-1] != '/') b.len--;
+            if (b.len > 1) b.len--;
+            b.data[b.len] = 0;
+        } else {
+            if (b.len > 1 && !bw_sb_push_char(&b, '/')) goto done;
+            if (!bw_sb_append(&b, p.data+j, n)) goto done;
+        }
+    }
+    bw_sb_clear(out); ok = bw_sb_append(out, b.data, b.len);
+done:
+    bw_sb_destroy(&p); bw_sb_destroy(&b); return ok;
+}
+
+BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err)
+{
+    BwStrBuf p; bw_sb_init(&p);
+    if (!path || !(bw_is_dev_null_target(path, strlen(path)) ? bw_sb_append_cstr(&p, "/dev/null") :
+        bw_pal_resolve_path(cwd, path, &p))) { bw_sb_destroy(&p); err(out_err, EINVAL); return NULL; }
+    int flags;
+    switch (mode) {
+        case BW_OPEN_READ: flags = O_RDONLY; break;
+        case BW_OPEN_WRITE_TRUNC: flags = O_WRONLY|O_CREAT|O_TRUNC; break;
+        case BW_OPEN_WRITE_APPEND: flags = O_WRONLY|O_CREAT|O_APPEND; break;
+        case BW_OPEN_RDWR: flags = O_RDWR|O_CREAT; break;
+        default: bw_sb_destroy(&p); err(out_err, EINVAL); return NULL;
+    }
+    BwFd *fd = wrap(open(p.data, flags|O_CLOEXEC, 0666));
+    err(out_err, fd ? 0 : errno); bw_sb_destroy(&p); return fd;
+}
+static bool raw_pipe(int p[2])
+{
+    if (pipe(p)) return false;
+    for (int i = 0; i < 2; i++) {
+        if (p[i] < 3) {
+            int d = fcntl(p[i], F_DUPFD_CLOEXEC, 3);
+            if (d < 0) goto fail;
+            close(p[i]); p[i] = d;
+        } else if (fcntl(p[i], F_SETFD, FD_CLOEXEC)) goto fail;
+    }
+    return true;
+fail:;
+    int e = errno; close(p[0]); close(p[1]); errno = e; return false;
+}
+bool bw_fd_pipe(BwFd **r, BwFd **w, int *out_err)
+{
+    *r = NULL; *w = NULL;
+    int p[2]; pthread_mutex_lock(&spawn_lock);
+    bool ok = raw_pipe(p); pthread_mutex_unlock(&spawn_lock);
+    if (!ok) { err(out_err, errno); return false; }
+    *r = wrap(p[0]); *w = wrap(p[1]);
+    if (!*r || !*w) { bw_fd_release(*r); bw_fd_release(*w); *r = NULL; *w = NULL; err(out_err, ENOMEM); return false; }
+    err(out_err, 0); return true;
+}
+
+BwCancelToken *bw_cancel_create(void)
+{
+    BwCancelToken *t = malloc(sizeof(*t));
+    if (!t) return NULL;
+    int p[2]; pthread_mutex_lock(&spawn_lock);
+    bool ok = raw_pipe(p); pthread_mutex_unlock(&spawn_lock);
+    if (!ok) { free(t); return NULL; }
+    if (fcntl(p[0], F_SETFL, O_NONBLOCK) || fcntl(p[1], F_SETFL, O_NONBLOCK)) {
+        close(p[0]); close(p[1]); free(t); return NULL;
+    }
+    t->rd = p[0]; t->wr = p[1]; atomic_init(&t->set, false); return t;
+}
+void bw_cancel_destroy(BwCancelToken *t) { if (t) { close(t->rd); close(t->wr); free(t); } }
+void bw_cancel_trigger(BwCancelToken *t)
+{
+    if (t && !atomic_exchange(&t->set, true)) {
+        char c = 1;
+        ssize_t n; do { n = write(t->wr, &c, 1); } while (n < 0 && errno == EINTR);
+    }
+}
+bool bw_cancel_is_set(const BwCancelToken *t) { return t && atomic_load(&t->set); }
+void bw_cancel_reset(BwCancelToken *t)
+{
+    if (!t) return;
+    char buf[64]; while (read(t->rd, buf, sizeof(buf)) > 0) {}
+    atomic_store(&t->set, false);
+}
+bool bw_cancel_register_thread(BwCancelToken *t) { if (!t || current_cancel) return false; current_cancel = t; return true; }
+void bw_cancel_unregister_thread(BwCancelToken *t) { if (current_cancel == t) current_cancel = NULL; }
+static int ready(BwFd *f, short events)
+{
+    if (!current_cancel) return 1;
+    for (;;) {
+        if (bw_cancel_is_set(current_cancel)) return -2;
+        struct pollfd p[2] = {{f->fd, events, 0}, {current_cancel->rd, POLLIN, 0}};
+        int rc = poll(p, 2, -1);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return -1;
+        if (bw_cancel_is_set(current_cancel) || p[1].revents) return -2;
+        if (p[0].revents) return 1;
+    }
+}
+ptrdiff_t bw_fd_read(BwFd *f, void *buf, size_t n, int *out_err)
+{
+    if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
+    if (!n) { err(out_err, 0); return 0; }
+    for (;;) {
+        int rc = ready(f, POLLIN);
+        if (rc < 0) { err(out_err, rc == -2 ? ECANCELED : errno); return rc; }
+        ssize_t r = read(f->fd, buf, n);
+        if (r < 0 && errno == EINTR) continue;
+        err(out_err, r < 0 ? errno : 0); return r;
+    }
+}
+ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
+{
+    if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
+    /* 仅屏蔽本线程 SIGPIPE，并消费本次 write 新产生的信号。 */
+    sigset_t set, old, pending;
+    sigemptyset(&set); sigaddset(&set, SIGPIPE);
+    int e = pthread_sigmask(SIG_BLOCK, &set, &old);
+    if (e) { err(out_err, e); return -1; }
+    bool had = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+    size_t pos = 0; ptrdiff_t result = (ptrdiff_t)n;
+    while (pos < n) {
+        int rc = ready(f, POLLOUT);
+        if (rc < 0) { e = rc == -2 ? ECANCELED : errno; result = -1; break; }
+        size_t chunk = n-pos;
+        if (current_cancel && chunk > 512) chunk = 512;
+        ssize_t r = write(f->fd, (const char *)buf+pos, chunk);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { e = r < 0 ? errno : EIO; result = -1; break; }
+        pos += (size_t)r;
+    }
+    if (e == EPIPE && !had && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
+        int signal_number; (void)sigwait(&set, &signal_number);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL); err(out_err, e); return result;
+}
+bool bw_fd_is_tty(const BwFd *f) { return f && isatty(f->fd); }
+
+BwJob *bw_job_create(void) { return calloc(1, sizeof(BwJob)); }
+void bw_job_destroy(BwJob *j) { free(j); }
+
+static void free_env(char **env, size_t n)
+{
+    if (env) { for (size_t i = 0; i < n; i++) free(env[i]); free(env); }
+}
+
+BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
+{
+    if (!o || !o->exe_path || !o->cwd || !o->argv || !o->argc ||
+        o->argc >= SIZE_MAX/sizeof(char *) || o->env_count >= SIZE_MAX/sizeof(char *) ||
+        (o->env_count && !o->env) || o->is_batch) { err(out_err, EINVAL); return NULL; }
+    BwProc *proc = calloc(1, sizeof(*proc));
+    char **args = calloc(o->argc+1, sizeof(*args));
+    char **env = calloc(o->env_count+1, sizeof(*env));
+    BwStrBuf exe; bw_sb_init(&exe);
+    int e = ENOMEM;
+    if (!proc || !args || !env || !bw_pal_resolve_path(o->cwd, o->exe_path, &exe)) goto fail;
+    for (size_t i = 0; i < o->argc; i++) {
+        if (!o->argv[i]) { e = EINVAL; goto fail; }
+        args[i] = (char *)o->argv[i];
+    }
+    for (size_t i = 0; i < o->env_count; i++) {
+        const BwEnvKV *v = &o->env[i];
+        if (!v->name || !v->name_len || (v->value_len && !v->value) ||
+            (v->value_len > SIZE_MAX-2 || v->name_len > SIZE_MAX-v->value_len-2) || memchr(v->name, '=', v->name_len) ||
+            memchr(v->name, 0, v->name_len) || (v->value_len && memchr(v->value, 0, v->value_len))) {
+            e = EINVAL; goto fail;
+        }
+        env[i] = malloc(v->name_len + v->value_len + 2);
+        if (!env[i]) goto fail;
+        memcpy(env[i], v->name, v->name_len); env[i][v->name_len] = '=';
+        if (v->value_len) memcpy(env[i]+v->name_len+1, v->value, v->value_len);
+        env[i][v->name_len+v->value_len+1] = 0;
+    }
+    int p[2], fds[3] = {o->fd_in ? o->fd_in->fd : 0, o->fd_out ? o->fd_out->fd : 1, o->fd_err ? o->fd_err->fd : 2};
+    pthread_mutex_lock(&spawn_lock);
+    if (!raw_pipe(p)) { e = errno; pthread_mutex_unlock(&spawn_lock); goto fail; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        if (setpgid(0, 0) || chdir(o->cwd)) goto child_fail;
+        for (int i = 0; i < 3; i++) {
+            if (fds[i] != i && dup2(fds[i], i) < 0) goto child_fail;
+        }
+        execve(exe.data, args, env);
+child_fail:
+        e = errno; (void)write(p[1], &e, sizeof(e)); _exit(127);
+    }
+    e = errno; close(p[1]); pthread_mutex_unlock(&spawn_lock);
+    if (pid < 0) { close(p[0]); goto fail; }
+    ssize_t n;
+    do { n = read(p[0], &e, sizeof(e)); } while (n < 0 && errno == EINTR);
+    close(p[0]);
+    if (n != 0) {
+        if (n < 0) { e = errno; kill(-pid, SIGKILL); }
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        goto fail;
+    }
+    proc->pid = pid;
+    free(args); free_env(env, o->env_count); bw_sb_destroy(&exe); err(out_err, 0); return proc;
+fail:
+    free(proc); free(args); free_env(env, o->env_count); bw_sb_destroy(&exe); err(out_err, e); return NULL;
+}
+
+bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
+{
+    if (!p) { err(out_err, EINVAL); return false; }
+    while (!p->waited) {
+        int s;
+        bool cancel = bw_cancel_is_set(t);
+        if (cancel) kill(-p->pid, SIGKILL);
+        pid_t r = waitpid(p->pid, &s, t && !cancel ? WNOHANG : 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) { err(out_err, errno); return false; }
+        if (r == 0) {
+            struct pollfd fd = {t->rd, POLLIN, 0};
+            (void)poll(&fd, 1, 10); continue;
+        }
+        p->waited = true; p->code = WIFEXITED(s) ? WEXITSTATUS(s) : 128+WTERMSIG(s);
+        if (cancel) { err(out_err, ECANCELED); return false; }
+    }
+    if (code) *code = p->code;
+    err(out_err, 0); return true;
+}
+void bw_pal_proc_destroy(BwProc *p)
+{
+    if (p) { if (!p->waited) { kill(-p->pid, SIGKILL); (void)bw_pal_wait(p, NULL, NULL, NULL); } free(p); }
+}
+uint32_t bw_pal_proc_pid(const BwProc *p) { return p ? (uint32_t)p->pid : 0; }
+uint32_t bw_pal_current_pid(void) { return (uint32_t)getpid(); }
+
+static void *thread_main(void *arg) { BwThread *t = arg; t->fn(t->arg); return NULL; }
+BwThread *bw_thread_spawn(BwThreadFn fn, void *arg)
+{
+    if (!fn) return NULL;
+    BwThread *t = malloc(sizeof(*t)); if (!t) return NULL;
+    t->fn = fn; t->arg = arg;
+    if (pthread_create(&t->thread, NULL, thread_main, t)) { free(t); return NULL; }
+    return t;
+}
+void bw_thread_join(BwThread *t) { if (t) { pthread_join(t->thread, NULL); free(t); } }
+
+bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
+{
+    memset(out, 0, sizeof(*out));
+    BwStrBuf p; bw_sb_init(&p);
+    if (!bw_pal_resolve_path(cwd, path, &p)) return false;
+    struct stat s; int rc = follow ? stat(p.data, &s) : lstat(p.data, &s);
+    if (!rc) {
+        out->exists = true; out->is_dir = S_ISDIR(s.st_mode); out->is_regular = S_ISREG(s.st_mode);
+        out->is_symlink = S_ISLNK(s.st_mode); out->size = (uint64_t)s.st_size;
+        out->readable = access(p.data, R_OK) == 0; out->writable = access(p.data, W_OK) == 0;
+        out->executable = access(p.data, X_OK) == 0;
+    }
+    bw_sb_destroy(&p); return rc == 0;
+}
+bool bw_pal_readdir(const char *cwd, const char *path, BwDirCallback cb, void *ud)
+{
+    BwStrBuf p; bw_sb_init(&p);
+    if (!bw_pal_resolve_path(cwd, path, &p)) return false;
+    DIR *d = opendir(p.data); if (!d) { bw_sb_destroy(&p); return false; }
+    bool ok = true;
+    for (;;) {
+        errno = 0; struct dirent *e = readdir(d);
+        if (!e) { ok = errno == 0; break; }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        BwStat s; bool is_dir = bw_pal_stat(p.data, e->d_name, true, &s) && s.is_dir;
+        if (!cb(e->d_name, is_dir, ud)) break;
+    }
+    closedir(d); bw_sb_destroy(&p); return ok;
+}
+static BwExeKind candidate(const char *cwd, const char *name, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *e)
+{
+    BwStat s;
+    if (!bw_pal_stat(cwd, name, true, &s)) return BW_EXE_NONE;
+    if (!s.is_regular || !s.executable) { *e = EACCES; return BW_EXE_NONE; }
+    if (!bw_pal_resolve_path(cwd, name, out)) { *e = ENOMEM; return BW_EXE_NONE; }
+    BwFd *f = bw_fd_open(cwd, name, BW_OPEN_READ, NULL);
+    if (f) {
+        char b[4096]; ptrdiff_t n = bw_fd_read(f, b, sizeof(b), NULL); bw_fd_release(f);
+        if (n > 0 && bw_parse_shebang(b, (size_t)n, interp, arg)) return BW_EXE_SHEBANG;
+    }
+    return BW_EXE_NATIVE;
+}
+BwExeKind bw_pal_find_exe(const char *cwd, const char *name, const char *path, const char *ext, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *out_err)
+{
+    (void)ext;
+    int e = ENOENT; BwExeKind kind = BW_EXE_NONE;
+    bw_sb_clear(out); bw_sb_clear(interp); bw_sb_clear(arg);
+    if (!name || !*name) { err(out_err, ENOENT); return BW_EXE_NONE; }
+    if (strchr(name, '/')) kind = candidate(cwd, name, out, interp, arg, &e);
+    else if (path) {
+        do {
+            const char *end = strchr(path, ':'); size_t n = end ? (size_t)(end-path) : strlen(path);
+            BwStrBuf d; bw_sb_init(&d);
+            if ((n && (!bw_sb_append(&d, path, n) || !bw_sb_push_char(&d, '/'))) || !bw_sb_append_cstr(&d, name)) {
+                bw_sb_destroy(&d); e = ENOMEM; break;
+            }
+            kind = candidate(cwd, d.data, out, interp, arg, &e); bw_sb_destroy(&d);
+            if (kind || !end) break;
+            path = end+1;
+        } while (true);
+    }
+    err(out_err, kind ? 0 : e); return kind;
+}
+void bw_pal_iter_host_env(BwEnvIterFn cb, void *ud)
+{
+    for (char **p = environ; p && *p; p++) {
+        const char *eq = strchr(*p, '=');
+        if (eq && eq != *p) cb(*p, (size_t)(eq-*p), eq+1, strlen(eq+1), ud);
+    }
+}
+BwConsole *bw_console_init(BwCancelToken *t) { BwConsole *c = malloc(sizeof(*c)); if (c) c->token = t; return c; }
+void bw_console_enter_edit(BwConsole *c) { (void)c; }
+void bw_console_enter_foreground(BwConsole *c) { (void)c; }
+void bw_console_destroy(BwConsole *c) { free(c); }
+ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
+{
+    BwFd *f = bw_fd_std(0); if (!f) return -1;
+    bool registered = c && c->token && bw_cancel_register_thread(c->token);
+    bw_sb_clear(out); ptrdiff_t n;
+    char ch;
+    while ((n = bw_fd_read(f, &ch, 1, NULL)) > 0 && ch != '\n') {
+        if (!bw_sb_push_char(out, ch)) { n = -1; break; }
+    }
+    if (registered) bw_cancel_unregister_thread(c->token);
+    bw_fd_release(f); return n < 0 ? n : (ptrdiff_t)out->len;
+}

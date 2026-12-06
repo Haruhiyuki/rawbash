@@ -1,0 +1,74 @@
+#ifndef BW_PAL_H
+#define BW_PAL_H
+#include "pal/bw_pal_codec.h"
+
+typedef struct BwFd BwFd;
+BwFd *bw_fd_std(int std_index);
+BwFd *bw_fd_retain(BwFd *fd);
+void bw_fd_release(BwFd *fd);
+typedef enum { BW_OPEN_READ = 1, BW_OPEN_WRITE_TRUNC, BW_OPEN_WRITE_APPEND, BW_OPEN_RDWR } BwOpenMode;
+BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err);
+bool bw_fd_pipe(BwFd **out_read, BwFd **out_write, int *out_err);
+ptrdiff_t bw_fd_read(BwFd *fd, void *buf, size_t len, int *out_err);
+ptrdiff_t bw_fd_write(BwFd *fd, const void *buf, size_t len, int *out_err);
+bool bw_fd_is_tty(const BwFd *fd);
+
+typedef struct BwCancelToken BwCancelToken;
+BwCancelToken *bw_cancel_create(void);
+void bw_cancel_destroy(BwCancelToken *token);
+void bw_cancel_trigger(BwCancelToken *token);
+bool bw_cancel_is_set(const BwCancelToken *token);
+void bw_cancel_reset(BwCancelToken *token);
+/* 同一线程配对注册与注销；令牌须存活至全部线程退出。 */
+bool bw_cancel_register_thread(BwCancelToken *token);
+void bw_cancel_unregister_thread(BwCancelToken *token);
+
+typedef struct BwJob BwJob;
+BwJob *bw_job_create(void);
+void bw_job_destroy(BwJob *job);
+typedef struct {
+    const char *exe_path;
+    const char *const *argv;
+    size_t argc;
+    const char *cwd;
+    const BwEnvKV *env;
+    size_t env_count;
+    BwFd *fd_in;
+    BwFd *fd_out;
+    BwFd *fd_err;
+    BwJob *job;
+    bool is_batch;
+} BwSpawnOpts;
+
+typedef struct BwProc BwProc;
+BwProc *bw_pal_spawn(const BwSpawnOpts *opts, int *out_err);
+bool bw_pal_wait(BwProc *proc, BwCancelToken *cancel, int *out_exit_code, int *out_err);
+void bw_pal_proc_destroy(BwProc *proc);
+uint32_t bw_pal_proc_pid(const BwProc *proc);
+uint32_t bw_pal_current_pid(void);
+
+typedef struct BwThread BwThread;
+typedef void (*BwThreadFn)(void *arg);
+BwThread *bw_thread_spawn(BwThreadFn fn, void *arg);
+void bw_thread_join(BwThread *t);
+
+typedef struct {
+    bool exists, is_dir, is_regular, is_symlink, readable, writable, executable;
+    uint64_t size;
+} BwStat;
+bool bw_pal_stat(const char *cwd, const char *path, bool follow_symlink, BwStat *out);
+typedef bool (*BwDirCallback)(const char *name, bool is_dir, void *userdata);
+bool bw_pal_readdir(const char *cwd, const char *dir_path, BwDirCallback cb, void *userdata);
+bool bw_pal_getcwd(BwStrBuf *out);
+bool bw_pal_resolve_path(const char *cwd, const char *path, BwStrBuf *out);
+typedef enum { BW_EXE_NONE = 0, BW_EXE_NATIVE, BW_EXE_BATCH, BW_EXE_SHEBANG } BwExeKind;
+BwExeKind bw_pal_find_exe(const char *cwd, const char *name, const char *path_env, const char *pathext_env, BwStrBuf *out_path, BwStrBuf *out_shebang_interp, BwStrBuf *out_shebang_arg, int *out_err);
+typedef void (*BwEnvIterFn)(const char *name, size_t name_len, const char *val, size_t val_len, void *userdata);
+void bw_pal_iter_host_env(BwEnvIterFn cb, void *userdata);
+typedef struct BwConsole BwConsole;
+BwConsole *bw_console_init(BwCancelToken *sigint_token);
+void bw_console_enter_edit(BwConsole *c);
+void bw_console_enter_foreground(BwConsole *c);
+void bw_console_destroy(BwConsole *c);
+ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out);
+#endif

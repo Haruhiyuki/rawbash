@@ -33,3 +33,4 @@ if(BASHWIN_BUILD_TESTS)
 endif()
 
 add_subdirectory(src/base)
+add_subdirectory(src/pal)
