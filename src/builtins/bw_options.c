@@ -26,16 +26,17 @@ bool bw_builtin_set_short(BwShell *sh,char name,bool enable)
         if(name==shell_options[i].short_name&&name) {*value(sh,&shell_options[i])=enable;return true;}
     return false;
 }
+typedef struct {BwShell *sh;bool failed;} ListOutput;
 static bool list_var(const char *name,const BwVar *v,void *ud)
 {
-    BwShell *sh=ud;const char *s=bw_var_value(v);
+    ListOutput *o=ud;BwShell *sh=o->sh;const char *s=bw_var_value(v);
     if(!s) return true;
     BwStrBuf q={0};bool ok=quote(&q,s)&&bw_ctx_printf_fd(sh,1,"%s=%s\n",name,str(&q))>=0;
-    bw_sb_destroy(&q);return ok;
+    bw_sb_destroy(&q);o->failed=!ok;return ok;
 }
 BI(set)
 {
-    if(argc==1) {bw_var_iter(sh,list_var,sh);return result(0);}
+    if(argc==1) {ListOutput o={sh,false};bw_var_iter(sh,list_var,&o);return result(o.failed);}
     bool positional=false;int i=1;
     for(;i<argc;++i) {
         const char *p=argv[i];
@@ -49,8 +50,9 @@ BI(set)
                 else {
                     for(size_t j=0;j<sizeof(shell_options)/sizeof(*shell_options);++j) {
                         const Option *opt=&shell_options[j];
-                        if(enable) bw_ctx_printf_fd(sh,1,"%-16s\t%s\n",opt->name,*value(sh,opt)?"on":"off");
-                        else bw_ctx_printf_fd(sh,1,"set %co %s\n",*value(sh,opt)?'-':'+',opt->name);
+                        ptrdiff_t written=enable?bw_ctx_printf_fd(sh,1,"%-16s\t%s\n",opt->name,*value(sh,opt)?"on":"off"):
+                            bw_ctx_printf_fd(sh,1,"set %co %s\n",*value(sh,opt)?'-':'+',opt->name);
+                        if(written<0) return result(1);
                     }
                 }
                 break;
@@ -102,13 +104,13 @@ BI(shopt)
 }
 static bool print_alias(const char *name,const char *val,void *ud)
 {
-    BwShell *sh=ud;BwStrBuf q={0};bool ok=quote(&q,val)&&bw_ctx_printf_fd(sh,1,"alias %s=%s\n",name,str(&q))>=0;
-    bw_sb_destroy(&q);return ok;
+    ListOutput *o=ud;BwShell *sh=o->sh;BwStrBuf q={0};bool ok=quote(&q,val)&&bw_ctx_printf_fd(sh,1,"alias %s=%s\n",name,str(&q))>=0;
+    bw_sb_destroy(&q);o->failed=!ok;return ok;
 }
 BI(alias)
 {
     int i=1,status=0;if(i<argc&&(eq(argv[i],"-p")||eq(argv[i],"--"))) ++i;
-    if(i==argc) {bw_shell_iter_aliases(sh,print_alias,sh);return result(0);}
+    if(i==argc) {ListOutput o={sh,false};bw_shell_iter_aliases(sh,print_alias,&o);return result(o.failed);}
     for(;i<argc;++i) {
         const char *p=strchr(argv[i],'=');
         if(p) {
@@ -118,7 +120,8 @@ BI(alias)
             bw_sb_destroy(&name);if(!ok) status=1;
         } else {
             const char *val=bw_shell_get_alias(sh,argv[i],strlen(argv[i]));
-            if(!val||!print_alias(argv[i],val,sh)) status=1;
+            ListOutput o={sh,false};
+            if(!val||!print_alias(argv[i],val,&o)) status=1;
         }
     }
     return result(status);
@@ -155,20 +158,21 @@ static const char *signal_name(const char *s)
 }
 static bool print_trap(const char *name,const char *val,void *ud)
 {
-    BwShell *sh=ud;BwStrBuf q={0};bool ok=quote(&q,val)&&bw_ctx_printf_fd(sh,1,"trap -- %s %s%s\n",str(&q),eq(name,"INT")?"SIG":"",name)>=0;
-    bw_sb_destroy(&q);return ok;
+    ListOutput *o=ud;BwShell *sh=o->sh;BwStrBuf q={0};bool ok=quote(&q,val)&&bw_ctx_printf_fd(sh,1,"trap -- %s %s%s\n",str(&q),eq(name,"INT")?"SIG":"",name)>=0;
+    bw_sb_destroy(&q);o->failed=!ok;return ok;
 }
 BI(trap)
 {
-    if(argc==1) {bw_shell_iter_traps(sh,print_trap,sh);return result(0);}
-    if(eq(argv[1],"-l")) {bw_ctx_printf_fd(sh,1," 0) EXIT\t2) SIGINT\tERR\tDEBUG\n");return result(0);}
+    if(argc==1) {ListOutput o={sh,false};bw_shell_iter_traps(sh,print_trap,&o);return result(o.failed);}
+    if(eq(argv[1],"-l")) return result(bw_ctx_printf_fd(sh,1," 0) EXIT\t2) SIGINT\tERR\tDEBUG\n")<0);
     if(eq(argv[1],"-p")) {
-        if(argc==2) bw_shell_iter_traps(sh,print_trap,sh);
+        ListOutput o={sh,false};
+        if(argc==2) bw_shell_iter_traps(sh,print_trap,&o);
         for(int i=2;i<argc;++i) {
             const char *name=signal_name(argv[i]);if(!name) return result(1);
-            const char *val=bw_shell_get_trap(sh,name);if(val) print_trap(name,val,sh);
+            const char *val=bw_shell_get_trap(sh,name);if(val&&!print_trap(name,val,&o)) return result(1);
         }
-        return result(0);
+        return result(o.failed);
     }
     int i=1;if(eq(argv[i],"--")) ++i;
     if(i==argc) return result(2);
@@ -191,6 +195,6 @@ BI(history)
         intmax_t n;if(!integer(argv[1],&n,10)||n<0) return result(2);
         if((uintmax_t)n<len) start=len-(size_t)n;
     }
-    for(size_t i=start;i<len;++i) bw_ctx_printf_fd(sh,1,"%5zu  %s\n",i+1,bw_history_get(h,i,NULL));
+    for(size_t i=start;i<len;++i) if(bw_ctx_printf_fd(sh,1,"%5zu  %s\n",i+1,bw_history_get(h,i,NULL))<0) return result(1);
     return result(0);
 }

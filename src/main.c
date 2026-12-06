@@ -39,15 +39,15 @@ static int stream_script(BwShell *sh,BwFd *fd)
     }
     bw_sb_destroy(&src);return status;
 }
-static int interactive(BwShell *sh)
+static int interactive(BwShell *sh, BwConsole *console)
 {
     BwCancelToken *cancel=bw_shell_get_cancel_token(sh);
-    BwConsole *console=bw_console_init(cancel);
     BwHistory *history=bw_history_create(0);
     bw_shell_set_history(sh,history);
     BwStrBuf src={0},line={0},prompt={0};
     int status=0;
     for(;;) {
+        bw_reap_background(sh);
         const char *ps=bw_var_get(sh,src.len?"PS2":"PS1");
         if(!ps) ps=src.len?"> ":"\\w\\$ ";
         const char *user=bw_var_get(sh,"USER");if(!user) user=bw_var_get(sh,"USERNAME");
@@ -87,7 +87,6 @@ static int interactive(BwShell *sh)
     bw_shell_set_last_status(sh,status);
     bw_shell_run_exit_trap(sh);
     status=bw_shell_last_status(sh);
-    bw_console_destroy(console);
     bw_shell_set_history(sh,NULL);bw_history_destroy(history);
     bw_sb_destroy(&src);bw_sb_destroy(&line);bw_sb_destroy(&prompt);return status;
 }
@@ -119,6 +118,7 @@ static BwExecResult startup(BwShell *sh,bool login,bool norc,bool noprofile)
 static int bw_main_utf8(int argc,char **argv)
 {
     BwShell *sh=bw_shell_create();if(!sh) return 1;
+    BwConsole *console=bw_console_init(bw_shell_get_cancel_token(sh));
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
     const char *cmd=NULL,*file=NULL;bool stdin_mode=false,login=false,norc=false,noprofile=false;int i=1,status=0;
     for(;i<argc;++i) {
@@ -159,7 +159,7 @@ static int bw_main_utf8(int argc,char **argv)
     if(interactive_loop) bw_shell_opts(sh)->interactive=true;
     BwExecResult init=startup(sh,login,norc,noprofile);
     if(init.flow==BW_FLOW_EXIT_SHELL) {status=init.status;goto exit_trap;}
-    if(interactive_loop) {status=interactive(sh);goto done;}
+    if(interactive_loop) {status=interactive(sh,console);goto done;}
     if(cmd) {
         BwExecResult r=bw_shell_eval(sh,cmd,strlen(cmd),"-c");status=r.status;
     } else {
@@ -176,6 +176,7 @@ exit_trap:
 invalid:
     bw_ctx_printf_fd(sh,2,"bash: 无效命令行选项或缺少参数\n");status=2;
 done:
+    bw_console_destroy(console);
     bw_shell_destroy(sh);return status;
 }
 #ifdef _WIN32

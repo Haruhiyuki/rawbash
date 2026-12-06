@@ -1,4 +1,5 @@
 #include "expand/bw_expand.h"
+#include "frontend/bw_lexer.h"
 #include "base/bw_utf8.h"
 #include "pal/bw_pal.h"
 #include <ctype.h>
@@ -6,6 +7,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 
 typedef struct {
     BwStrBuf text,flags;
@@ -28,6 +30,15 @@ static void error(Expand *e,BwExpandStatus s,const char *m) {
     if(e->err) return;
     e->err=s;
     if(e->msg&&e->cap) (void)snprintf(e->msg,e->cap,"%s",m);
+}
+static void unbound(Expand *e,const char *name,size_t len,const char *sub,const char *message) {
+    if(e->err) return;
+    if(e->msg&&e->cap) {
+        int n=len>INT_MAX?INT_MAX:(int)len;
+        if(sub) snprintf(e->msg,e->cap,"%.*s[%s]: %s",n,name,sub,message);
+        else snprintf(e->msg,e->cap,"%.*s: %s",n,name,message);
+    }
+    e->err=BW_EXP_ERR_UNBOUND;
 }
 static void oom(Expand *e) { error(e,BW_EXP_ERR_OOM,"展开内存不足"); }
 static bool checked(Expand *e,bool ok) { if(!ok) oom(e); return ok; }
@@ -77,17 +88,34 @@ static void ifs_join(Expand *e,const BwStrBuf *ifs,BwStrBuf *out) {
 }
 static bool ar_get(const char *s,size_t n,const char *sub,BwStrBuf *b,void *ud) {
     Expand *e=ud; bool set=false;
-    return e->h->get_var&&e->h->get_var(s,n,sub,b,&set,e->h->userdata)&&set;
+    bool ok=e->h->get_var&&e->h->get_var(s,n,sub,b,&set,e->h->userdata);
+    if(ok&&!set&&e->h->nounset) unbound(e,s,n,sub,"unbound variable");
+    return ok&&set;
 }
 static bool ar_set(const char *s,size_t n,const char *sub,int64_t value,void *ud) {
     Expand *e=ud; char buf[32]; int k=snprintf(buf,sizeof buf,"%lld",(long long)value);
     return k>=0&&e->h->set_var&&e->h->set_var(s,n,sub,buf,(size_t)k,e->h->userdata);
 }
+static void scalar(Expand *,const BwWord *,BwStrBuf *,bool,bool);
 static int64_t arithmetic(Expand *e,const char *s,size_t n) {
     int64_t v=0; char msg[128];
     BwArithHooks h={ar_get,ar_set,e,e->h->nounset};
-    if(bw_arith_eval(s,n,&h,&v,msg,sizeof msg)!=BW_ARITH_OK) error(e,BW_EXP_ERR_ARITH,msg);
+    BwArena arena; bw_arena_init(&arena, 4096);
+    BwParseResult result = {0};
+    BwLex lex = {.arena=&arena, .result=&result, .opts={.max_depth=64}};
+    BwStrBuf expanded={0};
+    BwWord *w=bw_lex_span(&lex,s,n,true);
+    if(result.status!=BW_PARSE_OK) error(e,BW_EXP_ERR_ARITH,result.err_msg);
+    else scalar(e,w,&expanded,false,false);
+    if(!e->err&&bw_arith_eval(str(&expanded),expanded.len,&h,&v,msg,sizeof msg)!=BW_ARITH_OK)
+        error(e,BW_EXP_ERR_ARITH,msg);
+    bw_sb_destroy(&expanded); bw_arena_destroy(&arena);
     return v;
+}
+BwExpandStatus bw_expand_arithmetic(BwSlice expr,const BwExpandHooks *hooks,int64_t *out,char *err,size_t cap) {
+    Expand e={hooks,BW_EXP_OK,err,cap,0};
+    *out=arithmetic(&e,expr.data,expr.len);
+    return e.err;
 }
 static void word(Expand *,const BwWord *,Fields *,bool,bool);
 static void join_fields(Expand *e,Fields *f,BwStrBuf *out,bool pattern) {
@@ -177,13 +205,15 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
     unsigned flag=q?QUOTED:SPLIT;
     if(!name) { error(e,BW_EXP_ERR_BAD_SUB,"无效参数"); goto done; }
     if(p->subscript) { scalar(e,p->subscript,&sub,false,false); idx=str(&sub); }
-    if(p->indirect) {
+    bool keys=p->indirect&&is_all(idx);
+    if(p->indirect&&!keys) {
         if(!get(e,name,idx,&ind,&set)||!set||!ind.len) { error(e,BW_EXP_ERR_BAD_SUB,"无效间接参数"); goto done; }
         name=str(&ind); idx=NULL;
     }
     all=is_all(idx)||(!idx&&is_all(name));
     if(all) {
-        if(e->h->get_array_all&&!e->h->get_array_all(name,strlen(name),&list,&set,e->h->userdata))
+        bool (*array)(const char *,size_t,BwStrList *,bool *,void *)=keys?e->h->get_array_keys:e->h->get_array_all;
+        if(array&&!array(name,strlen(name),&list,&set,e->h->userdata))
             error(e,BW_EXP_ERR_BAD_SUB,"无法读取数组");
         BwStrBuf ifs={0}; ifs_get(e,&ifs);
         for(size_t i=0;i<list.count;++i) {
@@ -194,7 +224,7 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
     } else (void)get(e,name,idx,&v,&set);
     if(e->err) goto done;
     if(p->length) {
-        if(!set&&e->h->nounset&&!all) { error(e,BW_EXP_ERR_UNBOUND,"变量未绑定"); goto done; }
+        if(!set&&e->h->nounset&&!all) { unbound(e,name,strlen(name),idx,"unbound variable"); goto done; }
         size_t n=all?list.count:unicode_len(str(&v),v.len);
         if(e->h->get_var_length) {
             size_t got;
@@ -209,7 +239,9 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
         if(plus?!missing:missing) {
             if(p->op==BW_PARAM_QMARK||p->op==BW_PARAM_COLON_QMARK) {
                 scalar(e,p->arg_word,&arg,true,false);
-                error(e,BW_EXP_ERR_UNBOUND,arg.len?str(&arg):"参数未设置或为空"); goto done;
+                unbound(e,name,strlen(name),idx,arg.len?str(&arg):
+                    colon?"parameter null or not set":"parameter not set");
+                goto done;
             }
             if(p->op==BW_PARAM_ASSIGN||p->op==BW_PARAM_COLON_ASSIGN) {
                 scalar(e,p->arg_word,&arg,true,false);
@@ -233,7 +265,7 @@ static void param(Expand *e,const BwParam *p,Fields *f,bool q) {
             goto done;
         }
         if(plus) { append(e,f,"",0,flag,q); goto done; }
-    } else if(!set&&e->h->nounset&&!all) { error(e,BW_EXP_ERR_UNBOUND,"变量未绑定"); goto done; }
+    } else if(!set&&e->h->nounset&&!all) { unbound(e,name,strlen(name),idx,"unbound variable"); goto done; }
     bool at=idx?*idx=='@':*name=='@';
     bool transform=(p->op>=BW_PARAM_TRIM_LEFT&&p->op<=BW_PARAM_SUB_SUFFIX)||p->op>=BW_PARAM_UPPER_ONE;
     if(transform) {

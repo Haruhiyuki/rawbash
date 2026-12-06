@@ -20,7 +20,15 @@ struct BwJob { int unused; };
 struct BwProc { pid_t pid; bool waited; int code; };
 struct BwThread { pthread_t thread; BwThreadFn fn; void *arg; };
 struct BwConsole { BwCancelToken *token; };
-static _Thread_local BwCancelToken *current_cancel;
+static pthread_key_t cancel_key;
+static pthread_once_t cancel_once = PTHREAD_ONCE_INIT;
+static bool cancel_key_valid;
+static void init_cancel_key(void) { cancel_key_valid = pthread_key_create(&cancel_key, NULL) == 0; }
+static BwCancelToken *thread_cancel(void)
+{
+    (void)pthread_once(&cancel_once, init_cancel_key);
+    return cancel_key_valid ? pthread_getspecific(cancel_key) : NULL;
+}
 static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
 static void err(int *out, int e) { if (out) *out = e; }
 static BwFd *wrap(int fd)
@@ -85,9 +93,21 @@ BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_er
         case BW_OPEN_WRITE_TRUNC: flags = O_WRONLY|O_CREAT|O_TRUNC; break;
         case BW_OPEN_WRITE_APPEND: flags = O_WRONLY|O_CREAT|O_APPEND; break;
         case BW_OPEN_RDWR: flags = O_RDWR|O_CREAT; break;
+        case BW_OPEN_WRITE_EXCL: flags = O_WRONLY|O_CREAT|O_EXCL; break;
         default: bw_sb_destroy(&p); err(out_err, EINVAL); return NULL;
     }
-    BwFd *fd = wrap(open(p.data, flags|O_CLOEXEC, 0666));
+    int raw = open(p.data, flags|O_CLOEXEC, 0666);
+    if (raw < 0 && mode == BW_OPEN_WRITE_EXCL && errno == EEXIST) {
+        struct stat st;
+        /* 不截断任何已存在的对象；打开后再次验证实际句柄。 */
+        if (!stat(p.data, &st) && !S_ISREG(st.st_mode)) {
+            raw = open(p.data, O_WRONLY|O_CLOEXEC, 0666);
+            if (raw >= 0 && (fstat(raw, &st) || S_ISREG(st.st_mode))) {
+                close(raw); raw = -1; errno = EEXIST;
+            }
+        }
+    }
+    BwFd *fd = wrap(raw);
     err(out_err, fd ? 0 : errno); bw_sb_destroy(&p); return fd;
 }
 static bool raw_pipe(int p[2])
@@ -114,6 +134,51 @@ bool bw_fd_pipe(BwFd **r, BwFd **w, int *out_err)
     if (!*r || !*w) { bw_fd_release(*r); bw_fd_release(*w); *r = NULL; *w = NULL; err(out_err, ENOMEM); return false; }
     err(out_err, 0); return true;
 }
+
+BwFd *bw_fd_temp_readonly(const void *data, size_t len, int *out_err)
+{
+    BwFd *r = NULL, *w = NULL;
+    bool file = len > 4096;
+    if (!file) {
+        if (!bw_fd_pipe(&r, &w, out_err)) return NULL;
+    } else {
+        char path[] = "/tmp/bash-win-here-XXXXXX";
+        pthread_mutex_lock(&spawn_lock);
+        int raw = mkstemp(path), rd = -1;
+        if (raw >= 0) {
+            /* 获取独立只读句柄后立即删除目录项；核验两者指向同一文件。 */
+            int read_flags = O_RDONLY|O_CLOEXEC;
+#ifdef O_NOFOLLOW
+            read_flags |= O_NOFOLLOW;
+#endif
+            rd = open(path, read_flags);
+            struct stat a, b;
+            bool same = rd >= 0 && !fstat(raw, &a) && !fstat(rd, &b) &&
+                a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+            int removed = unlink(path);
+            if (!same || removed || fcntl(raw, F_SETFD, FD_CLOEXEC)) {
+                close(raw); if (rd >= 0) close(rd);
+                raw = rd = -1; errno = EIO;
+            }
+        }
+        pthread_mutex_unlock(&spawn_lock);
+        if (raw < 0) { err(out_err, errno); return NULL; }
+        w = wrap(raw); r = wrap(rd);
+        if (!w || !r) { bw_fd_release(w); bw_fd_release(r); err(out_err, ENOMEM); return NULL; }
+    }
+    size_t off = 0;
+    while (off < len) {
+        ptrdiff_t n = bw_fd_write(w, (const char *)data + off, len - off, out_err);
+        if (n <= 0) { bw_fd_release(r); bw_fd_release(w); return NULL; }
+        off += (size_t)n;
+    }
+    bw_fd_release(w);
+    if (file && lseek(r->fd, 0, SEEK_SET) < 0) {
+        err(out_err, errno); bw_fd_release(r); return NULL;
+    }
+    err(out_err, 0); return r;
+}
+bool bw_pal_default_path(BwStrBuf *out) { bw_sb_clear(out); return bw_sb_append_cstr(out, "/usr/bin:/bin"); }
 
 BwCancelToken *bw_cancel_create(void)
 {
@@ -142,10 +207,17 @@ void bw_cancel_reset(BwCancelToken *t)
     char buf[64]; while (read(t->rd, buf, sizeof(buf)) > 0) {}
     atomic_store(&t->set, false);
 }
-bool bw_cancel_register_thread(BwCancelToken *t) { if (!t || current_cancel) return false; current_cancel = t; return true; }
-void bw_cancel_unregister_thread(BwCancelToken *t) { if (current_cancel == t) current_cancel = NULL; }
+bool bw_cancel_register_thread(BwCancelToken *t)
+{
+    return t && !thread_cancel() && cancel_key_valid && pthread_setspecific(cancel_key, t) == 0;
+}
+void bw_cancel_unregister_thread(BwCancelToken *t)
+{
+    if (t && thread_cancel() == t) (void)pthread_setspecific(cancel_key, NULL);
+}
 static int ready(BwFd *f, short events)
 {
+    BwCancelToken *current_cancel = thread_cancel();
     if (!current_cancel) return 1;
     for (;;) {
         if (bw_cancel_is_set(current_cancel)) return -2;
@@ -183,7 +255,7 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
         int rc = ready(f, POLLOUT);
         if (rc < 0) { e = rc == -2 ? ECANCELED : errno; result = -1; break; }
         size_t chunk = n-pos;
-        if (current_cancel && chunk > 512) chunk = 512;
+        if (thread_cancel() && chunk > 512) chunk = 512;
         ssize_t r = write(f->fd, (const char *)buf+pos, chunk);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { e = r < 0 ? errno : EIO; result = -1; break; }

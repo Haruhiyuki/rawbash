@@ -44,6 +44,14 @@ static bool get_array(const char *name, size_t len, BwStrList *out, bool *set, v
     *set = bw_find_var(sh, key) != NULL;
     bool ok = bw_var_array_all(sh, key, out); free(key); return ok;
 }
+static bool get_keys(const char *name, size_t len, BwStrList *out, bool *set, void *ud)
+{
+    BwShell *sh = ud;
+    char *key = bw_dup(name, len);
+    if (!key) return false;
+    *set = bw_find_var(sh, key) != NULL;
+    bool ok = bw_var_array_keys(sh, key, out); free(key); return ok;
+}
 static bool special(const char *name, BwStrBuf *out, void *ud)
 {
     BwShell *sh = ud;
@@ -104,33 +112,29 @@ static bool home(const char *user, BwStrBuf *out, void *ud)
 BwExpandHooks bw_hooks(BwShell *sh)
 {
     BwExpandHooks h = {0};
-    h.get_var = get_var; h.set_var = set_var; h.get_array_all = get_array; h.get_special = special;
+    h.get_var = get_var; h.set_var = set_var; h.get_array_all = get_array; h.get_array_keys = get_keys; h.get_special = special;
     h.run_cmdsub = cmdsub; h.get_cwd = cwd; h.get_home = home; h.userdata = sh;
     h.nounset = sh->opts.nounset; h.noglob = sh->opts.noglob; h.nullglob = sh->opts.nullglob;
     h.dotglob = sh->opts.dotglob; h.globstar = sh->opts.globstar;
     h.nocaseglob = sh->opts.nocaseglob; h.braceexpand = sh->opts.braceexpand;
     return h;
 }
-static bool ar_get(const char *name, size_t len, const char *sub, BwStrBuf *out, void *ud)
-{
-    bool set = false; return get_var(name, len, sub, out, &set, ud) && set;
-}
-static bool ar_set(const char *name, size_t len, const char *sub, int64_t value, void *ud)
-{
-    char buf[32]; int n = snprintf(buf, sizeof(buf), "%" PRId64, value);
-    return n >= 0 && set_var(name, len, sub, buf, (size_t)n, ud);
-}
 bool bw_arithmetic(BwShell *sh, BwSlice expr, int64_t *out)
 {
-    BwArithHooks h = {ar_get, ar_set, sh, sh->opts.nounset};
+    BwExpandHooks h = bw_hooks(sh);
     char msg[256];
-    if (bw_arith_eval(expr.data, expr.len, &h, out, msg, sizeof(msg)) == BW_ARITH_OK) return true;
+    BwExpandStatus status = bw_expand_arithmetic(expr, &h, out, msg, sizeof(msg));
+    if (status == BW_EXP_OK) return true;
+    if (status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
     bw_ctx_printf_fd(sh, 2, "%s\n", msg); return false;
 }
 bool bw_word(BwShell *sh, const BwWord *word, BwStrBuf *out)
 {
     BwExpandHooks h = bw_hooks(sh); char msg[256];
-    if (!word || bw_expand_single(word, &h, true, out, msg, sizeof(msg)) == BW_EXP_OK) return true;
+    if (!word) return true;
+    BwExpandStatus status = bw_expand_single(word, &h, true, out, msg, sizeof(msg));
+    if (status == BW_EXP_OK) return true;
+    if (status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
     bw_ctx_printf_fd(sh, 2, "%s\n", msg); return false;
 }
 

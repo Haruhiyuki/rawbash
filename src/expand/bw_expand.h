@@ -14,6 +14,7 @@ typedef struct {
                     const char *val, size_t val_len, void *ud);
     bool (*get_array_all)(const char *name, size_t name_len, BwStrList *out_list,
                           bool *out_is_set, void *ud);
+    bool (*get_array_keys)(const char *name, size_t name_len, BwStrList *out_list, bool *out_is_set, void *ud);
     bool (*get_var_length)(const char *name, size_t name_len, const char *subscript,
                            size_t *out_len, void *ud);
     bool (*get_special)(const char *name, BwStrBuf *out, void *ud);
@@ -27,6 +28,7 @@ typedef enum {
     BW_EXP_OK = 0, BW_EXP_ERR_UNBOUND, BW_EXP_ERR_BAD_SUB, BW_EXP_ERR_ARITH,
     BW_EXP_ERR_CMDSUB, BW_EXP_ERR_READONLY, BW_EXP_ERR_AMBIGUOUS_REDIR, BW_EXP_ERR_OOM
 } BwExpandStatus;
+BwExpandStatus bw_expand_arithmetic(BwSlice expr, const BwExpandHooks *hooks, int64_t *out, char *err, size_t cap);
 BwExpandStatus bw_expand_words(BwWord *const *words, size_t word_count, const BwExpandHooks *hooks,
                                BwStrList *out_fields, char *err_buf, size_t err_cap);
 BwExpandStatus bw_expand_single(const BwWord *word, const BwExpandHooks *hooks, bool allow_tilde,

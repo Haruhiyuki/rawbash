@@ -4,6 +4,15 @@
 #include <stdio.h>
 #include <limits.h>
 
+enum { BW_MAX_EXEC_DEPTH = 64, BW_MAX_NODE_DEPTH = 256 };
+
+static BwExecResult depth_error(BwShell *sh)
+{
+    bw_ctx_printf_fd(sh, 2, "执行深度超限\n");
+    sh->depth_exceeded = true;
+    return (BwExecResult){BW_FLOW_EXIT_SHELL, 1, 0};
+}
+
 static const char *env_override(BwShell *sh, const char *name, const BwEnvKV *extra, size_t n, char **owned)
 {
     for (size_t i = n; i > 0; --i) {
@@ -76,25 +85,31 @@ BwExecResult bw_shell_exec_external(BwShell *sh, const char *const *argv, size_t
 {
     return external(sh, argv, argc, extra, n, 0);
 }
+static bool array_assignment(BwShell *sh, const BwAssign *a, BwVar *target)
+{
+    if (!target || a->subscript) return false;
+    unsigned attr = bw_var_attrs(target);
+    if (attr & BW_VAR_READONLY) return false;
+    if (!a->append) {
+        if (!bw_array_clear_var(target, (attr & BW_VAR_ASSOC_ARRAY) ? BW_VAR_ASSOC_ARRAY : BW_VAR_INDEXED_ARRAY)) return false;
+    }
+    for (size_t i = 0; i < a->array_count; ++i) {
+        BwStrBuf v = {0}; bool ok = bw_word(sh, a->array_elems[i], &v);
+        const char *s = bw_text(&v);
+        const char *end = *s == '[' ? strstr(s, "]=") : NULL;
+        if (ok && end) {
+            char *key = bw_dup(s + 1, (size_t)(end - s - 1));
+            ok = key && bw_array_set_var(sh, target, key, end + 2); free(key);
+        } else if (ok) ok = bw_array_append_var(sh, target, s);
+        bw_sb_destroy(&v); if (!ok) return false;
+    }
+    return true;
+}
 static bool assignment(BwShell *sh, const BwAssign *a)
 {
     if (a->is_array) {
-        unsigned attr = bw_var_get_attr(sh, a->name);
-        if (attr & BW_VAR_READONLY) return false;
-        if (!a->append) {
-            if (!bw_var_array_clear(sh, a->name, (attr & BW_VAR_ASSOC_ARRAY) ? BW_VAR_ASSOC_ARRAY : BW_VAR_INDEXED_ARRAY)) return false;
-        }
-        for (size_t i = 0; i < a->array_count; ++i) {
-            BwStrBuf v = {0}; bool ok = bw_word(sh, a->array_elems[i], &v);
-            const char *s = bw_text(&v);
-            const char *end = *s == '[' ? strstr(s, "]=") : NULL;
-            if (ok && end) {
-                char *key = bw_dup(s + 1, (size_t)(end - s - 1));
-                ok = key && bw_var_array_set(sh, a->name, key, end + 2); free(key);
-            } else if (ok) ok = bw_var_array_append(sh, a->name, s);
-            bw_sb_destroy(&v); if (!ok) return false;
-        }
-        return true;
+        if (!bw_var_set_attr(sh, a->name, 0, true)) return false;
+        return array_assignment(sh, a, bw_find_var(sh, a->name));
     }
     BwStrBuf v = {0}, key = {0}, combined = {0};
     bool ok = bw_word(sh, a->value, &v) && (!a->subscript || bw_word(sh, a->subscript, &key));
@@ -107,8 +122,22 @@ static bool assignment(BwShell *sh, const BwAssign *a)
     if (ok) ok = a->subscript ? bw_var_array_set(sh, a->name, bw_text(&key), value) : bw_var_set(sh, a->name, value);
     bw_sb_destroy(&v); bw_sb_destroy(&key); bw_sb_destroy(&combined); return ok;
 }
+const BwAssign *bw_shell_compound_arg(const BwShell *sh, const char *const *argv, size_t index)
+{
+    if (argv != sh->declaration_argv) return NULL;
+    for (size_t i = 0; i < sh->declaration_count; ++i)
+        if (sh->declaration_assignments[i].declaration_word && sh->declaration_indices[i] == index)
+            return &sh->declaration_assignments[i];
+    return NULL;
+}
+bool bw_shell_assign_compound(BwShell *sh, const BwAssign *a, bool global)
+{
+    return global ? array_assignment(sh, a, bw_find_global_var(sh, a->name)) : assignment(sh, a);
+}
 static BwExecResult invoke_func(BwShell *sh, BwNamed *func, const BwStrList *args, bool suppressed)
 {
+    if (sh->exec_depth >= BW_MAX_EXEC_DEPTH) return depth_error(sh);
+    ++sh->exec_depth;
     BwPersistentAst *ast = bw_ast_retain(func->ast);
     BwStrList old = sh->args;
     bw_strlist_init(&sh->args);
@@ -119,6 +148,7 @@ static BwExecResult invoke_func(BwShell *sh, BwNamed *func, const BwStrList *arg
     BwExecResult r = ok ? bw_shell_exec_node(sh, bw_ast_root(ast), suppressed) : bw_result(1);
     --sh->in_func_depth; bw_vars_pop(sh);
     bw_strlist_destroy(&sh->args); sh->args = old; bw_ast_release(ast);
+    --sh->exec_depth;
     if (r.flow == BW_FLOW_RETURN) r.flow = BW_FLOW_NORMAL;
     return r;
 }
@@ -127,25 +157,39 @@ static BwExecResult simple(BwShell *sh, const BwNode *node, bool suppressed)
     sh->had_cmdsub = false;
     BwStrList args = {0}; BwExpandHooks hooks = bw_hooks(sh); char msg[256];
     BwExecResult r = bw_result(1);
-    BwFd *saved[BW_MAX_FDS]; BwHere *writers = NULL;
+    BwFd *saved[BW_MAX_FDS] = {0}; bool changed[BW_MAX_FDS] = {0};
     bool redirect = node->redir_count != 0;
     bool redirected = false;
-    BwExpandStatus expand_status = bw_expand_words(node->as.simple.words, node->as.simple.word_count,
-                                                    &hooks, &args, msg, sizeof(msg));
+    size_t count = node->as.simple.assignment_count;
+    size_t *indices = count ? calloc(count, sizeof(*indices)) : NULL;
+    if (count && !indices) goto done;
+    BwExpandStatus expand_status = BW_EXP_OK;
+    for (size_t i = 0; i < node->as.simple.word_count && expand_status == BW_EXP_OK; ++i) {
+        const BwAssign *decl = NULL;
+        for (size_t j = 0; j < count; ++j)
+            if (node->as.simple.assignments[j].declaration_word == i + 1) {
+                indices[j] = args.count; decl = &node->as.simple.assignments[j]; break;
+            }
+        if (decl) {
+            if (!bw_strlist_push(&args, decl->name, strlen(decl->name))) goto done;
+        } else expand_status = bw_expand_words(node->as.simple.words + i, 1, &hooks, &args, msg, sizeof(msg));
+    }
     if (expand_status != BW_EXP_OK) {
         bw_ctx_printf_fd(sh, 2, "%s\n", msg);
-        if (expand_status == BW_EXP_ERR_UNBOUND && !sh->opts.interactive) r.flow = BW_FLOW_EXIT_SHELL;
+        if (expand_status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
         goto done;
     }
     if (redirect) {
-        for (int i = 0; i < BW_MAX_FDS; ++i) saved[i] = bw_fd_retain(sh->fds[i]);
         redirected = true;
-        if (!bw_apply_redirs(sh, node, &writers)) goto done;
+        if (!bw_apply_redirs(sh, node, saved, changed)) goto done;
     }
-    bool temp = args.count && node->as.simple.assignment_count;
+    bool temp = false;
+    for (size_t i = 0; i < count; ++i)
+        if (!node->as.simple.assignments[i].declaration_word && args.count) temp = true;
     if (temp) ++sh->scope;
     for (size_t i = 0; i < node->as.simple.assignment_count; ++i) {
         const BwAssign *a = &node->as.simple.assignments[i];
+        if (a->declaration_word) continue;
         if ((temp && !bw_var_temp(sh, a->name)) || !assignment(sh, a) ||
             (temp && !bw_var_set_attr(sh, a->name, BW_VAR_EXPORT, true))) goto restore;
     }
@@ -161,7 +205,17 @@ static BwExecResult simple(BwShell *sh, const BwNode *node, bool suppressed)
     if (func) r = invoke_func(sh, func, &args, suppressed);
     else if (!strcmp(args.items[0], "exec") && args.count == 1) {
         sh->preserve_fds = true; r = bw_result(0);
-    } else if (builtin && args.count <= INT_MAX) r = builtin(sh, (int)args.count, (const char *const *)args.items);
+    } else if (builtin && args.count <= INT_MAX) {
+        const BwAssign *old_assign = sh->declaration_assignments;
+        const size_t *old_indices = sh->declaration_indices;
+        const char *const *old_argv = sh->declaration_argv;
+        size_t old_count = sh->declaration_count;
+        sh->declaration_assignments = node->as.simple.assignments; sh->declaration_indices = indices;
+        sh->declaration_argv = (const char *const *)args.items; sh->declaration_count = count;
+        r = builtin(sh, (int)args.count, sh->declaration_argv);
+        sh->declaration_assignments = old_assign; sh->declaration_indices = old_indices;
+        sh->declaration_argv = old_argv; sh->declaration_count = old_count;
+    }
     else if (!strcmp(args.items[0], "exec")) {
         r = bw_shell_exec_external(sh, (const char *const *)(args.items + 1), args.count - 1, NULL, 0);
         if (r.flow == BW_FLOW_NORMAL) r.flow = BW_FLOW_EXIT_SHELL;
@@ -171,15 +225,13 @@ restore:
 done:
     if (redirected) {
         bool keep = sh->preserve_fds;
-        if (keep) { bw_keep_here(sh, writers); writers = NULL; }
-        for (int i = 0; i < BW_MAX_FDS; ++i) {
+        for (int i = 0; i < BW_MAX_FDS; ++i) if (changed[i]) {
             if (!keep) bw_ctx_set_fd(sh, i, saved[i]);
             bw_fd_release(saved[i]);
         }
     }
     sh->preserve_fds = false;
-    bw_finish_here(writers);
-    bw_strlist_destroy(&args); return r;
+    free(indices); bw_strlist_destroy(&args); return r;
 }
 static bool loop_flow(BwExecResult *r, bool *stop)
 {
@@ -198,7 +250,14 @@ static BwExecResult loop_exec(BwShell *sh, const BwNode *n, bool suppressed)
     if (n->kind == BW_NODE_FOR) {
         BwStrList list = {0}; BwExpandHooks h = bw_hooks(sh); char msg[256];
         bool ok = true;
-        if (n->as.for_stmt.has_in) ok = bw_expand_words(n->as.for_stmt.items, n->as.for_stmt.item_count, &h, &list, msg, sizeof(msg)) == BW_EXP_OK;
+        if (n->as.for_stmt.has_in) {
+            BwExpandStatus status = bw_expand_words(n->as.for_stmt.items, n->as.for_stmt.item_count, &h, &list, msg, sizeof(msg));
+            ok = status == BW_EXP_OK;
+            if (!ok) {
+                bw_ctx_printf_fd(sh, 2, "%s\n", msg);
+                if (status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
+            }
+        }
         else for (size_t i = 0; i < sh->args.count && ok; ++i)
             ok = bw_strlist_push(&list, sh->args.items[i], strlen(sh->args.items[i]));
         if (!ok) r = bw_result(1);
@@ -324,29 +383,32 @@ BwExecResult bw_shell_exec_node(BwShell *sh, const BwNode *node, bool suppressed
     if (!node) return bw_result(0);
     suppressed |= sh->suppress;
     if (bw_cancel_is_set(sh->cancel)) return (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+    if (sh->node_depth >= BW_MAX_NODE_DEPTH) return depth_error(sh);
+    ++sh->node_depth;
     bool registered = bw_cancel_register_thread(sh->cancel);
     bool old_suppress = sh->suppress; sh->suppress = suppressed;
-    BwFd *saved[BW_MAX_FDS]; BwHere *writers = NULL;
+    BwFd *saved[BW_MAX_FDS] = {0}; bool changed[BW_MAX_FDS] = {0};
     bool redirect = node->redir_count && node->kind != BW_NODE_FUNC_DEF && node->kind != BW_NODE_SIMPLE;
-    if (redirect) for (int i = 0; i < BW_MAX_FDS; ++i) saved[i] = bw_fd_retain(sh->fds[i]);
     sh->preserve_fds = false;
     BwExecResult r;
-    if (redirect && !bw_apply_redirs(sh, node, &writers)) r = bw_result(1);
+    if (redirect && !bw_apply_redirs(sh, node, saved, changed)) r = bw_result(1);
     else {
         r = node->kind == BW_NODE_SIMPLE ? bw_exec_trap(sh, "DEBUG", bw_result(sh->last_status)) : bw_result(0);
         if (r.flow == BW_FLOW_NORMAL) r = bw_exec_inner(sh, node, suppressed);
     }
     if (redirect) {
-        bool keep = sh->preserve_fds;
-        if (keep) { bw_keep_here(sh, writers); writers = NULL; }
-        for (int i = 0; i < BW_MAX_FDS; ++i) {
-            if (!keep) bw_ctx_set_fd(sh, i, saved[i]);
+        for (int i = 0; i < BW_MAX_FDS; ++i) if (changed[i]) {
+            bw_ctx_set_fd(sh, i, saved[i]);
             bw_fd_release(saved[i]);
         }
     }
-    sh->preserve_fds = false; bw_finish_here(writers);
+    sh->preserve_fds = false;
     sh->suppress = old_suppress;
     if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+    if (sh->expansion_fatal) {
+        sh->expansion_fatal = false;
+        r = sh->opts.interactive ? bw_result(1) : (BwExecResult){BW_FLOW_EXIT_SHELL, 127, 0};
+    }
     sh->last_status = r.status;
     if (node->kind == BW_NODE_SIMPLE || node->kind == BW_NODE_COND || node->kind == BW_NODE_ARITH_CMD || node->kind == BW_NODE_SUBSHELL)
         bw_record_pipeline(sh, &r.status, 1);
@@ -357,11 +419,14 @@ BwExecResult bw_shell_exec_node(BwShell *sh, const BwNode *node, bool suppressed
         if (r.flow == BW_FLOW_NORMAL && sh->opts.errexit) r.flow = BW_FLOW_EXIT_SHELL;
     }
     if (registered) bw_cancel_unregister_thread(sh->cancel);
+    --sh->node_depth;
     return r;
 }
 static const char *alias(const char *s, size_t n, void *ud) { return bw_shell_get_alias(ud, s, n); }
 BwExecResult bw_shell_eval(BwShell *sh, const char *src, size_t len, const char *source_name)
 {
+    if (sh->exec_depth >= BW_MAX_EXEC_DEPTH) return depth_error(sh);
+    ++sh->exec_depth;
     BwArena arena; bw_arena_init(&arena, 4096);
     BwParseOpts opts = {alias, sh, true, 0};
     BwParseResult p = bw_parse_script(&arena, src, len, &opts);
@@ -373,7 +438,12 @@ BwExecResult bw_shell_eval(BwShell *sh, const char *src, size_t len, const char 
         r = bw_result(2);
     }
     if (reg) bw_cancel_unregister_thread(sh->cancel);
-    bw_arena_destroy(&arena); sh->last_status = r.status;
+    bw_arena_destroy(&arena); --sh->exec_depth;
+    if (!sh->exec_depth && sh->depth_exceeded) {
+        if (sh->opts.interactive) r = bw_result(1);
+        sh->depth_exceeded = false;
+    }
+    sh->last_status = r.status;
     if (r.flow == BW_FLOW_CANCELLED && reg && sh->own_job) {
         bw_cancel_reset(sh->cancel);
         r = bw_exec_trap(sh, "INT", r);

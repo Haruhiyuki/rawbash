@@ -15,9 +15,9 @@ struct BwFd { HANDLE h; volatile LONG refs; };
 typedef struct CancelEntry { HANDLE thread; BwCancelToken *token; struct CancelEntry *next; } CancelEntry;
 struct BwCancelToken { HANDLE event, stop, worker; CRITICAL_SECTION lock; CancelEntry *entries; };
 struct BwJob { HANDLE h; };
-struct BwProc { HANDLE h; DWORD pid; BwJob *job; bool own_job; };
+struct BwProc { HANDLE h; DWORD pid; BwJob *task_job; };
 struct BwThread { HANDLE h; BwThreadFn fn; void *arg; };
-struct BwConsole { HANDLE in; DWORD saved_mode; BwCancelToken *token; bool mode_valid; };
+struct BwConsole { HANDLE in; DWORD saved_mode; BwCancelToken *token; bool mode_valid, editing; };
 /* 使用 Win32 TLS，避免 MinGW 的模拟 TLS 引入 libwinpthread 运行时。 */
 static INIT_ONCE cancel_tls_once = INIT_ONCE_STATIC_INIT;
 static DWORD cancel_tls = TLS_OUT_OF_INDEXES;
@@ -135,11 +135,19 @@ BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_er
         case BW_OPEN_WRITE_TRUNC: access = GENERIC_WRITE; creation = CREATE_ALWAYS; break;
         case BW_OPEN_WRITE_APPEND: access = FILE_APPEND_DATA; creation = OPEN_ALWAYS; break;
         case BW_OPEN_RDWR: access = GENERIC_READ|GENERIC_WRITE; creation = OPEN_ALWAYS; break;
+        case BW_OPEN_WRITE_EXCL: access = GENERIC_WRITE; creation = CREATE_NEW; break;
         default: free(p); err(out_err, EINVAL); return NULL;
     }
     if (bw_is_dev_null_target(path, strlen(path))) creation = OPEN_EXISTING;
     HANDLE h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD e = GetLastError(); free(p);
+    DWORD e = GetLastError();
+    if (!valid_handle(h) && mode == BW_OPEN_WRITE_EXCL && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) {
+        h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (valid_handle(h) && GetFileType(h) == FILE_TYPE_DISK) {
+            CloseHandle(h); h = INVALID_HANDLE_VALUE;
+        }
+    }
+    free(p);
     BwFd *f = wrap(h);
     err(out_err, f ? 0 : winerr(valid_handle(h) ? GetLastError() : e)); return f;
 }
@@ -151,6 +159,63 @@ bool bw_fd_pipe(BwFd **r, BwFd **w, int *out_err)
     *r = wrap(a); *w = wrap(b);
     if (!*r || !*w) { bw_fd_release(*r); bw_fd_release(*w); *r = NULL; *w = NULL; err(out_err, ENOMEM); return false; }
     err(out_err, 0); return true;
+}
+
+BwFd *bw_fd_temp_readonly(const void *data, size_t len, int *out_err)
+{
+    BwFd *r = NULL, *w = NULL;
+    if (len <= 4096) {
+        if (!bw_fd_pipe(&r, &w, out_err)) return NULL;
+    } else {
+        wchar_t dir[MAX_PATH+1], name[MAX_PATH+1];
+        DWORD n = GetTempPathW(MAX_PATH+1, dir);
+        if (!n || n >= MAX_PATH+1) { err(out_err, EIO); return NULL; }
+        static volatile LONG serial;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        DWORD e = ERROR_FILE_EXISTS;
+        /* 非零编号只生成路径；CREATE_NEW 原子取得文件，不打开任何现有路径。 */
+        for (unsigned i = 0; i < 256; ++i) {
+            UINT id = ((UINT)GetCurrentProcessId() + (UINT)InterlockedIncrement(&serial)) & 0xffffu;
+            if (!id) continue;
+            if (!GetTempFileNameW(dir, L"bwh", id, name)) { e = GetLastError(); break; }
+            h = CreateFileW(name, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_DELETE,
+                NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            if (valid_handle(h)) break;
+            e = GetLastError();
+            if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS) break;
+        }
+        if (!valid_handle(h)) { err(out_err, winerr(e)); return NULL; }
+        w = wrap(h);
+        if (!w) { err(out_err, ENOMEM); return NULL; }
+    }
+    size_t off = 0;
+    while (off < len) {
+        ptrdiff_t n = bw_fd_write(w, (const char *)data + off, len - off, out_err);
+        if (n <= 0) { bw_fd_release(r); bw_fd_release(w); return NULL; }
+        off += (size_t)n;
+    }
+    if (!r) {
+        LARGE_INTEGER zero = {0};
+        if (!SetFilePointerEx(w->h, zero, NULL, FILE_BEGIN)) {
+            err(out_err, winerr(GetLastError())); bw_fd_release(w); return NULL;
+        }
+        /* 降低返回句柄的权限，避免 heredoc 的读取端可被用于写入。 */
+        HANDLE read = NULL;
+        if (!DuplicateHandle(GetCurrentProcess(), w->h, GetCurrentProcess(), &read,
+            FILE_GENERIC_READ, FALSE, 0)) {
+            err(out_err, winerr(GetLastError())); bw_fd_release(w); return NULL;
+        }
+        r = wrap(read);
+        if (!r) { err(out_err, ENOMEM); bw_fd_release(w); return NULL; }
+    }
+    bw_fd_release(w); err(out_err, 0); return r;
+}
+bool bw_pal_default_path(BwStrBuf *out)
+{
+    wchar_t system[MAX_PATH+1], windows[MAX_PATH+1];
+    UINT n = GetSystemDirectoryW(system, MAX_PATH+1), k = GetWindowsDirectoryW(windows, MAX_PATH+1);
+    return n && n <= MAX_PATH && k && k <= MAX_PATH && utf8(system, n, out) &&
+        bw_sb_push_char(out, ';') && bw_utf16_to_utf8((const uint16_t *)windows, k, out);
 }
 
 /* 控制台回调仅置位 event。独立工作线程反复取消同步 I/O，覆盖置位与进入 ReadFile/WriteFile 间的竞态。 */
@@ -294,9 +359,9 @@ BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
     bool initialized = false, success = false;
     if (!p) goto done;
-    p->job = o->job;
-    if (!p->job) { p->job = bw_job_create(); p->own_job = true; }
-    if (!p->job) { e = winerr(GetLastError()); if (!e) e = ENOMEM; goto done; }
+    /* 根 Job 托管全部子进程，独立任务 Job 仅用于取消本次进程树。 */
+    p->task_job = bw_job_create();
+    if (!p->task_job) { e = winerr(GetLastError()); if (!e) e = ENOMEM; goto done; }
     exe = wide_path(o->cwd, o->exe_path, &e);
     cwd = wide_path(o->cwd, ".", &e);
     if (!exe || !cwd) goto done;
@@ -338,8 +403,9 @@ BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
     if (!attrs) goto done;
     if (!InitializeProcThreadAttributeList(attrs, 2, 0, &bytes)) { e = winerr(GetLastError()); goto done; }
     initialized = true;
+    HANDLE jobs[2] = {o->job ? o->job->h : p->task_job->h, p->task_job->h};
     if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, used*sizeof(HANDLE), NULL, NULL) ||
-        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &p->job->h, sizeof(HANDLE), NULL, NULL)) {
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, (o->job ? 2u : 1u)*sizeof(HANDLE), NULL, NULL)) {
         e = winerr(GetLastError()); goto done;
     }
     STARTUPINFOEXW si = {0}; PROCESS_INFORMATION pi = {0};
@@ -358,7 +424,7 @@ done:
     for (unsigned int i = 0; i < used; i++) CloseHandle(inherited[i]);
     if (initialized) DeleteProcThreadAttributeList(attrs);
     free(attrs); free(exe); free(cwd); free(cmdline); free(env);
-    if (!success && p) { if (p->own_job) bw_job_destroy(p->job); free(p); p = NULL; }
+    if (!success && p) { bw_job_destroy(p->task_job); free(p); p = NULL; }
     err(out_err, e); return p;
 }
 bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
@@ -367,7 +433,7 @@ bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
     HANDLE events[2] = {p->h, t ? t->event : NULL};
     DWORD wait = WaitForMultipleObjects(t ? 2 : 1, events, FALSE, INFINITE);
     if (wait == WAIT_OBJECT_0+1) {
-        if (!TerminateJobObject(p->job->h, 130)) { err(out_err, winerr(GetLastError())); return false; }
+        if (!TerminateJobObject(p->task_job->h, 130)) { err(out_err, winerr(GetLastError())); return false; }
         if (WaitForSingleObject(p->h, INFINITE) != WAIT_OBJECT_0) { err(out_err, winerr(GetLastError())); return false; }
         err(out_err, ECANCELED); return false;
     }
@@ -376,7 +442,7 @@ bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
     if (code) *code = (int)value;
     err(out_err, 0); return true;
 }
-void bw_pal_proc_destroy(BwProc *p) { if (p) { if (p->own_job) bw_job_destroy(p->job); CloseHandle(p->h); free(p); } }
+void bw_pal_proc_destroy(BwProc *p) { if (p) { bw_job_destroy(p->task_job); CloseHandle(p->h); free(p); } }
 uint32_t bw_pal_proc_pid(const BwProc *p) { return p ? p->pid : 0; }
 uint32_t bw_pal_current_pid(void) { return GetCurrentProcessId(); }
 
@@ -560,11 +626,12 @@ BwConsole *bw_console_init(BwCancelToken *t)
 }
 void bw_console_enter_edit(BwConsole *c)
 {
-    if (c && c->mode_valid) (void)SetConsoleMode(c->in, c->saved_mode|ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT|ENABLE_PROCESSED_INPUT);
+    if (c && c->mode_valid && !c->editing)
+        c->editing = SetConsoleMode(c->in, c->saved_mode|ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT|ENABLE_PROCESSED_INPUT) != FALSE;
 }
 void bw_console_enter_foreground(BwConsole *c)
 {
-    if (c && c->mode_valid) (void)SetConsoleMode(c->in, c->saved_mode);
+    if (c && c->editing && SetConsoleMode(c->in, c->saved_mode)) c->editing = false;
 }
 void bw_console_destroy(BwConsole *c)
 {

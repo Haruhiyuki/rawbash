@@ -1,69 +1,34 @@
 #include "runtime/bw_internal.h"
 #include <stdio.h>
 
-struct BwHere {
-    BwThread *thread;
-    BwFd *write;
-    BwCancelToken *cancel;
-    BwCancelOwner *owner;
-    BwStrBuf body;
-    BwHere *next;
-};
-static void here_writer(void *ud)
+static bool here(BwShell *sh, const BwRedir *r, int fd)
 {
-    BwHere *h = ud;
-    bool reg = bw_cancel_register_thread(h->cancel);
-    size_t off = 0;
-    while (off < h->body.len) {
-        ptrdiff_t n = bw_fd_write(h->write, h->body.data + off, h->body.len - off, NULL);
-        if (n <= 0) break;
-        off += (size_t)n;
-    }
-    bw_fd_release(h->write);
-    if (reg) bw_cancel_unregister_thread(h->cancel);
-}
-void bw_finish_here(BwHere *h)
-{
-    while (h) {
-        BwHere *next = h->next;
-        bw_thread_join(h->thread);
-        bw_cancel_owner_release(h->owner);
-        bw_sb_destroy(&h->body); free(h); h = next;
-    }
-}
-void bw_keep_here(BwShell *sh, BwHere *h)
-{
-    if (!h) return;
-    BwHere *tail = h;
-    while (tail->next) tail = tail->next;
-    tail->next = sh->persistent_here; sh->persistent_here = h;
-}
-static bool here(BwShell *sh, const BwRedir *r, int fd, BwHere **head)
-{
-    BwHere *h = calloc(1, sizeof(*h));
-    if (!h) return false;
+    BwStrBuf body = {0};
     BwExpandHooks hooks = bw_hooks(sh);
     char error[256];
-    bool ok = r->kind == BW_REDIR_HERESTRING ?
-        bw_word(sh, r->target, &h->body) && bw_sb_push_char(&h->body, '\n') :
-        bw_expand_heredoc(r->heredoc_body, &hooks, &h->body, error, sizeof(error)) == BW_EXP_OK;
-    BwFd *read = NULL;
-    if (ok) ok = bw_fd_pipe(&read, &h->write, NULL);
-    if (ok) {
-        h->cancel = sh->cancel;
-        h->owner = bw_cancel_owner_retain(sh->cancel_owner);
-        h->thread = bw_thread_spawn(here_writer, h);
-        ok = h->thread != NULL;
+    BwExpandStatus status = BW_EXP_OK;
+    bool ok;
+    if (r->kind == BW_REDIR_HERESTRING)
+        ok = bw_word(sh, r->target, &body) && bw_sb_push_char(&body, '\n');
+    else {
+        status = bw_expand_heredoc(r->heredoc_body, &hooks, &body, error, sizeof(error));
+        ok = status == BW_EXP_OK;
+        if (!ok) {
+            bw_ctx_printf_fd(sh, 2, "%s\n", error);
+            if (status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
+        }
     }
-    if (!ok) {
-        bw_fd_release(read); bw_fd_release(h->write); bw_cancel_owner_release(h->owner);
-        bw_sb_destroy(&h->body); free(h); return false;
-    }
+    BwFd *read = ok ? bw_fd_temp_readonly(body.data, body.len, NULL) : NULL;
+    bw_sb_destroy(&body);
+    if (!read) return false;
     bw_ctx_set_fd(sh, fd, read); bw_fd_release(read);
-    h->next = *head; *head = h;
     return true;
 }
-bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwHere **writers)
+static void save_fd(BwShell *sh, int fd, BwFd **saved, bool *changed)
+{
+    if (!changed[fd]) { saved[fd] = bw_fd_retain(sh->fds[fd]); changed[fd] = true; }
+}
+bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *changed)
 {
     for (size_t i = 0; i < node->redir_count; ++i) {
         const BwRedir *r = &node->redirs[i];
@@ -77,12 +42,17 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwHere **writers)
             }
         }
         if (fd < 0 || fd >= BW_MAX_FDS) goto error;
+        save_fd(sh, fd, saved, changed);
+        if (r->kind == BW_REDIR_BOTH || r->kind == BW_REDIR_BOTH_APPEND)
+            save_fd(sh, 2, saved, changed);
         if (r->kind == BW_REDIR_HEREDOC || r->kind == BW_REDIR_HEREDOC_STRIP || r->kind == BW_REDIR_HERESTRING) {
-            if (!here(sh, r, fd, writers)) goto error;
+            if (!here(sh, r, fd)) goto error;
             continue;
         }
         BwStrBuf target = {0}; BwExpandHooks h = bw_hooks(sh); char msg[256];
-        if (bw_expand_redir(r->target, &h, &target, msg, sizeof(msg)) != BW_EXP_OK) {
+        BwExpandStatus status = bw_expand_redir(r->target, &h, &target, msg, sizeof(msg));
+        if (status != BW_EXP_OK) {
+            if (status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
             bw_ctx_printf_fd(sh, 2, "%s\n", msg); bw_sb_destroy(&target); return false;
         }
         const char *path = bw_text(&target);
@@ -101,9 +71,8 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwHere **writers)
             if (r->kind == BW_REDIR_IN) mode = BW_OPEN_READ;
             else if (r->kind == BW_REDIR_APPEND || r->kind == BW_REDIR_BOTH_APPEND) mode = BW_OPEN_WRITE_APPEND;
             else if (r->kind == BW_REDIR_RDWR) mode = BW_OPEN_RDWR;
-            BwStat st;
-            if (sh->opts.noclobber && (r->kind == BW_REDIR_OUT || r->kind == BW_REDIR_BOTH) &&
-                bw_pal_stat(sh->cwd, path, true, &st) && st.is_regular) ok = false;
+            if (sh->opts.noclobber && (r->kind == BW_REDIR_OUT || r->kind == BW_REDIR_BOTH))
+                mode = BW_OPEN_WRITE_EXCL;
             BwFd *f = ok ? bw_fd_open(sh->cwd, path, mode, NULL) : NULL;
             if (!f) ok = false;
             else {
@@ -117,5 +86,6 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwHere **writers)
     }
     return true;
 error:
-    bw_ctx_printf_fd(sh, 2, "重定向失败\n"); return false;
+    if (!sh->expansion_fatal) bw_ctx_printf_fd(sh, 2, "重定向失败\n");
+    return false;
 }

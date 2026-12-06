@@ -104,7 +104,24 @@ int main(int argc, char **argv)
     assert(bw_fd_write(f, "z", 1, &e) == 1); bw_fd_release(f);
     f = bw_fd_open(cwd.data, filename, BW_OPEN_READ, &e); assert(f);
     bw_sb_clear(&data); read_all(f, &data); bw_fd_release(f); assert(data.len == sizeof(bytes)+1 && data.data[sizeof(bytes)] == 'z');
+    /* 独占创建不得覆盖已有内容，空设备仍允许写入。 */
+    assert(!bw_fd_open(cwd.data, filename, BW_OPEN_WRITE_EXCL, &e) && e == EEXIST);
+    f = bw_fd_open(cwd.data, filename, BW_OPEN_READ, &e); assert(f);
+    bw_sb_clear(&data); read_all(f, &data); bw_fd_release(f);
+    assert(data.len == sizeof(bytes)+1 && data.data[sizeof(bytes)] == 'z');
     assert(unlink(filename) == 0);
+    f = bw_fd_open(cwd.data, filename, BW_OPEN_WRITE_EXCL, &e); assert(f);
+    bw_fd_release(f); assert(unlink(filename) == 0);
+    f = bw_fd_open(cwd.data, "/dev/null", BW_OPEN_WRITE_EXCL, &e); assert(f); bw_fd_release(f);
+    /* 临时读流兼顾短内容和超过管道容量的内容，均可直接读取至 EOF。 */
+    f = bw_fd_temp_readonly(bytes, sizeof(bytes), &e); assert(f);
+    bw_sb_clear(&data); read_all(f, &data); bw_fd_release(f);
+    assert(data.len == sizeof(bytes) && !memcmp(data.data, bytes, sizeof(bytes)));
+    char *large = malloc(128 * 1024); assert(large); memset(large, 'x', 128 * 1024);
+    f = bw_fd_temp_readonly(large, 128 * 1024, &e); assert(f);
+    assert(bw_fd_write(f, "x", 1, &e) < 0);
+    bw_sb_clear(&data); read_all(f, &data); bw_fd_release(f);
+    assert(data.len == 128 * 1024 && !memcmp(data.data, large, data.len)); free(large);
     bw_fd_release(null); bw_job_destroy(job); bw_sb_destroy(&cwd); bw_sb_destroy(&data);
     return 0;
 }

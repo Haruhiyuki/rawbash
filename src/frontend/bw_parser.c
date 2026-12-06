@@ -269,17 +269,27 @@ static bool alias_expand(Parser *p) {
 static BwNode *simple(Parser *p) {
     BwNode *n=node(p,BW_NODE_SIMPLE);
     if(!n) return NULL;
-    bool command_seen=false;
+    bool command_seen=false, declaration=false;
     while(ok(p)) {
-        p->lex.assignment_mode=!command_seen;
+        p->lex.assignment_mode=!command_seen||declaration;
         if(kind(p)==TK_REDIR) { redir(p,n); continue; }
         if(kind(p)!=TK_WORD) break;
         BwToken t=*token(p);
         size_t id,sub,subend,eq; bool app;
+        if(declaration && assign_info(&t,&id,&sub,&subend,&eq,&app) &&
+            eq+1==t.len && p->lex.pos<p->lex.len && p->lex.src[p->lex.pos]=='(') {
+            assignment(p,n,t,id,sub,subend,eq,app);
+            if(!ok(p)) break;
+            n->as.simple.assignments[n->as.simple.assignment_count-1].declaration_word=n->as.simple.word_count+1;
+            BwWord **slot=BW_PUSH(&p->lex,n->as.simple.words,n->as.simple.word_count,BwWord *);
+            if(slot) *slot=t.word;
+            continue;
+        }
         if(!command_seen && assign_info(&t,&id,&sub,&subend,&eq,&app)) {
             assignment(p,n,t,id,sub,subend,eq,app); continue;
         }
         if((!command_seen || p->token_alias_next) && alias_expand(p)) continue;
+        if(!command_seen) declaration=raw_is(&t,"declare")||raw_is(&t,"local")||raw_is(&t,"readonly");
         BwWord *w=word(p);
         BwWord **slot=BW_PUSH(&p->lex,n->as.simple.words,n->as.simple.word_count,BwWord *);
         if(slot) *slot=w;

@@ -22,7 +22,7 @@ typedef struct BwNamed {
     struct BwNamed *next;
 } BwNamed;
 typedef struct BwBackground BwBackground;
-typedef struct BwHere BwHere;
+typedef struct BwBackgroundTable BwBackgroundTable;
 typedef struct BwJobOwner BwJobOwner;
 typedef struct BwCancelOwner BwCancelOwner;
 struct BwShell {
@@ -43,8 +43,13 @@ struct BwShell {
     bool had_cmdsub;
     size_t scope, source_depth, in_func_depth, loop_depth, subshell_depth;
     uint32_t last_bg_pid;
-    BwBackground *background;
-    BwHere *persistent_here;
+    BwBackgroundTable *background;
+    size_t exec_depth, node_depth;
+    bool expansion_fatal, depth_exceeded;
+    const BwAssign *declaration_assignments;
+    const size_t *declaration_indices;
+    const char *const *declaration_argv;
+    size_t declaration_count;
     BwFd *bg_notify;
 };
 static inline BwExecResult bw_result(int status) {
@@ -53,6 +58,10 @@ static inline BwExecResult bw_result(int status) {
 static inline const char *bw_text(const BwStrBuf *b) { return b->data ? b->data : ""; }
 char *bw_dup(const char *s, size_t n);
 BwVar *bw_find_var(const BwShell *, const char *);
+BwVar *bw_find_global_var(const BwShell *, const char *);
+bool bw_array_clear_var(BwVar *, unsigned);
+bool bw_array_set_var(BwShell *, BwVar *, const char *, const char *);
+bool bw_array_append_var(BwShell *, BwVar *, const char *);
 bool bw_var_shadow(BwShell *, const char *);
 bool bw_var_temp(BwShell *, const char *);
 bool bw_var_array_clear(BwShell *, const char *, unsigned);
@@ -76,9 +85,11 @@ void bw_wait_background(BwShell *);
 BwCancelOwner *bw_cancel_owner_retain(BwCancelOwner *);
 void bw_cancel_owner_release(BwCancelOwner *);
 void bw_bg_notify(BwShell *, uint32_t);
-bool bw_apply_redirs(BwShell *, const BwNode *, BwHere **);
-void bw_finish_here(BwHere *);
-void bw_keep_here(BwShell *, BwHere *);
+bool bw_apply_redirs(BwShell *, const BwNode *, BwFd **, bool *);
+BwBackgroundTable *bw_background_create(void);
+BwBackgroundTable *bw_background_retain(BwBackgroundTable *);
+void bw_background_release(BwBackgroundTable *);
+void bw_reap_background(BwShell *);
 bool bw_pattern_word(BwShell *, const BwWord *, BwStrBuf *, bool);
 void bw_record_pipeline(BwShell *, const int *, size_t);
 #endif

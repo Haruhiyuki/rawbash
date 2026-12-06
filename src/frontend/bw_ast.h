@@ -72,6 +72,7 @@ typedef struct {
     BwWord *subscript;
     bool append;
     bool is_array;
+    size_t declaration_word; /* 声明参数的词索引加一；零表示普通赋值。 */
     BwWord *value;
     BwWord **array_elems;
     size_t array_count;

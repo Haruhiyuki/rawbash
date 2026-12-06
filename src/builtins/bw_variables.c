@@ -92,6 +92,7 @@ static BwExecResult declarations(BwShell *sh,int argc,const char *const *argv,Mo
         return result(show_vars(sh,argc,argv,i,add,prefix));
     }
     for(;i<argc;++i) {
+        const BwAssign *compound=bw_shell_compound_arg(sh,argv,(size_t)i);
         const char *equal=strchr(argv[i],'=');size_t len=equal?(size_t)(equal-argv[i]):strlen(argv[i]);
         BwStrBuf name={0},base={0};bool ok=bw_sb_append(&name,argv[i],len);
         const char *bracket=strchr(str(&name),'[');
@@ -99,11 +100,16 @@ static BwExecResult declarations(BwShell *sh,int argc,const char *const *argv,Mo
         bool local=(mode==LOCAL||mode==DECLARE)&&!global&&bw_shell_func_depth(sh);
         if(ok&&local) ok=bw_var_declare_local(sh,base.data);
         if(ok&&global&&!bracket) {
-            ok=bw_var_declare_global(sh,base.data,equal?equal+1:NULL,add,remove);
+            if(compound) {
+                ok=bw_var_declare_global(sh,base.data,NULL,add&~(unsigned)BW_VAR_READONLY,remove)&&
+                    bw_shell_assign_compound(sh,compound,true);
+                if(ok&&(add&BW_VAR_READONLY)) ok=bw_var_declare_global(sh,base.data,NULL,BW_VAR_READONLY,0);
+            } else ok=bw_var_declare_global(sh,base.data,equal?equal+1:NULL,add,remove);
         } else if(ok) {
             if(remove) ok=bw_var_set_attr(sh,base.data,remove,false);
             if(ok&&(add&~(unsigned)BW_VAR_READONLY)) ok=bw_var_set_attr(sh,base.data,add&~(unsigned)BW_VAR_READONLY,true);
-            if(ok&&equal) ok=bw_bi_assign(sh,name.data,equal+1);
+            if(ok&&compound) ok=bw_shell_assign_compound(sh,compound,false);
+            else if(ok&&equal) ok=bw_bi_assign(sh,name.data,equal+1);
             if(ok&&(add&BW_VAR_READONLY)) ok=bw_var_set_attr(sh,base.data,BW_VAR_READONLY,true);
             if(ok&&!equal&&!add&&!remove) ok=bw_var_set_attr(sh,base.data,0,true);
         }

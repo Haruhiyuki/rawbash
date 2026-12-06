@@ -6,8 +6,9 @@ typedef struct BwFd BwFd;
 BwFd *bw_fd_std(int std_index);
 BwFd *bw_fd_retain(BwFd *fd);
 void bw_fd_release(BwFd *fd);
-typedef enum { BW_OPEN_READ = 1, BW_OPEN_WRITE_TRUNC, BW_OPEN_WRITE_APPEND, BW_OPEN_RDWR } BwOpenMode;
+typedef enum { BW_OPEN_READ = 1, BW_OPEN_WRITE_TRUNC, BW_OPEN_WRITE_APPEND, BW_OPEN_RDWR, BW_OPEN_WRITE_EXCL } BwOpenMode;
 BwFd *bw_fd_open(const char *cwd, const char *path, BwOpenMode mode, int *out_err);
+BwFd *bw_fd_temp_readonly(const void *data, size_t len, int *out_err);
 bool bw_fd_pipe(BwFd **out_read, BwFd **out_write, int *out_err);
 ptrdiff_t bw_fd_read(BwFd *fd, void *buf, size_t len, int *out_err);
 ptrdiff_t bw_fd_write(BwFd *fd, const void *buf, size_t len, int *out_err);
@@ -59,6 +60,7 @@ typedef struct {
 bool bw_pal_stat(const char *cwd, const char *path, bool follow_symlink, BwStat *out);
 typedef bool (*BwDirCallback)(const char *name, bool is_dir, void *userdata);
 bool bw_pal_readdir(const char *cwd, const char *dir_path, BwDirCallback cb, void *userdata);
+bool bw_pal_default_path(BwStrBuf *out);
 bool bw_pal_getcwd(BwStrBuf *out);
 bool bw_pal_resolve_path(const char *cwd, const char *path, BwStrBuf *out);
 typedef enum { BW_EXE_NONE = 0, BW_EXE_NATIVE, BW_EXE_BATCH, BW_EXE_SHEBANG } BwExeKind;

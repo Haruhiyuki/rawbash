@@ -120,6 +120,7 @@ BwShell *bw_shell_create(void)
     bw_strlist_init(&sh->args);
     sh->opts.braceexpand = true;
     sh->job_owner = job_owner_create(); sh->own_job = true;
+    sh->background = bw_background_create();
     sh->cancel_owner = cancel_owner_create(NULL);
     if (sh->job_owner) sh->job = sh->job_owner->job;
     if (sh->cancel_owner) sh->cancel = sh->cancel_owner->token;
@@ -129,7 +130,7 @@ BwShell *bw_shell_create(void)
     if (sh->cwd) sh->pwd = bw_dup(sh->cwd, strlen(sh->cwd));
     sh->arg0 = bw_dup("bash", 4);
     for (int i = 0; i < 3; ++i) sh->fds[i] = bw_fd_std(i);
-    if (!sh->cwd || !sh->pwd || !sh->arg0 || !sh->cancel || !sh->job) {
+    if (!sh->cwd || !sh->pwd || !sh->arg0 || !sh->cancel || !sh->job || !sh->background) {
         bw_shell_destroy(sh); return NULL;
     }
     bw_pal_iter_host_env(host_env, sh);
@@ -158,8 +159,8 @@ void bw_shell_destroy(BwShell *sh)
     if (!sh) return;
     bw_fd_release(sh->bg_notify);
     for (int i = 0; i < BW_MAX_FDS; ++i) bw_fd_release(sh->fds[i]);
-    bw_wait_background(sh);
-    bw_finish_here(sh->persistent_here);
+    if (sh->own_job) bw_wait_background(sh);
+    bw_background_release(sh->background);
     bw_vars_free(sh->vars);
     bw_named_free(sh->aliases); bw_named_free(sh->funcs); bw_named_free(sh->traps);
     bw_strlist_destroy(&sh->args); free(sh->arg0); free(sh->cwd); free(sh->pwd);
@@ -172,6 +173,8 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
     BwShell *sh = calloc(1, sizeof(*sh));
     if (!sh) return NULL;
     sh->opts = p->opts; sh->lookup = p->lookup;
+    sh->background = bw_background_retain(p->background);
+    sh->exec_depth = p->exec_depth; sh->node_depth = p->node_depth;
     sh->job = p->job; sh->cancel = p->cancel;
     sh->job_owner = p->job_owner; sh->cancel_owner = bw_cancel_owner_retain(p->cancel_owner);
     if (sh->job_owner) atomic_fetch_add_explicit(&sh->job_owner->refs, 1, memory_order_relaxed);
@@ -183,9 +186,13 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
     bw_strlist_init(&sh->args);
     bw_shell_set_args(sh, p->arg0, (const char *const *)p->args.items, p->args.count);
     if (!sh->cwd || !sh->pwd || !sh->arg0 || !bw_vars_clone(sh, p) ||
-        !bw_named_clone(&sh->aliases, p->aliases) || !bw_named_clone(&sh->funcs, p->funcs) ||
-        !bw_named_clone(&sh->traps, p->traps)) {
+        !bw_named_clone(&sh->aliases, p->aliases) || !bw_named_clone(&sh->funcs, p->funcs)) {
         bw_shell_destroy(sh); return NULL;
+    }
+    for (BwNamed *t = p->traps; t; t = t->next) {
+        if (t->value && !*t->value && !bw_named_set(&sh->traps, t->name, "", NULL)) {
+            bw_shell_destroy(sh); return NULL;
+        }
     }
     for (int i = 0; i < BW_MAX_FDS; ++i) sh->fds[i] = bw_fd_retain(p->fds[i]);
     return sh;
@@ -241,14 +248,10 @@ bool bw_shell_shift(BwShell *sh, size_t n)
 }
 void bw_shell_set_cancel_token(BwShell *sh, BwCancelToken *tok)
 {
-    if (tok == sh->cancel) return;
+    if (tok && tok == sh->cancel) return;
     BwCancelOwner *owner = cancel_owner_create(tok);
     if (!owner) return;
-    /* 主循环在空闲时挂接令牌；旧后台任务先使用原令牌完成清理。 */
-    if (sh->background) {
-        bw_cancel_trigger(sh->cancel);
-        bw_wait_background(sh);
-    }
+    /* 后台任务拥有独立令牌，替换前台令牌不影响它们。 */
     bw_cancel_owner_release(sh->cancel_owner);
     sh->cancel_owner = owner; sh->cancel = owner->token;
 }

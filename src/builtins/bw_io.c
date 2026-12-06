@@ -129,8 +129,9 @@ static bool field_number(const char **p,int *n,int argc,const char *const *argv,
     }
     *n=0;
     while(isdigit((unsigned char)**p)) {
-        if(*n>(INT_MAX-(**p-'0'))/10) return false;
-        *n=*n*10+**p-'0';++*p;
+        int digit=**p-'0';
+        if(*n>(INT_MAX-digit)/10) return false;
+        *n=*n*10+digit;++*p;
     }
     return true;
 }
@@ -248,6 +249,10 @@ BI(read)
     if(ok&&!array&&i==argc) ok=bw_var_set(sh,"REPLY",str(&line));
     else if(ok) {
         const char *ifs=bw_var_get(sh,"IFS");if(!ifs) ifs=" \t\n";
+        size_t ifs_len=strlen(ifs)+1;
+        char *copy=malloc(ifs_len);
+        if(!copy) {bw_sb_destroy(&line);bw_sb_destroy(&mask);return result(1);}
+        memcpy(copy,ifs,ifs_len);ifs=copy;
         if(array) ok=ident(array)&&bw_var_array_clear(sh,array,BW_VAR_INDEXED_ARRAY);
         size_t pos=0;
         while(pos<line.len&&mask.data[pos]=='0'&&ifs_space(line.data[pos],ifs)) ++pos;
@@ -268,6 +273,7 @@ BI(read)
             if(ok) ok=array?bw_var_array_append(sh,array,str(&field)):bw_bi_assign(sh,argv[i++],str(&field));
             bw_sb_destroy(&field);
         }
+        free(copy);
     }
     bw_sb_destroy(&line);bw_sb_destroy(&mask);
     return result(!ok||!success);

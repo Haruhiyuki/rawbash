@@ -137,7 +137,11 @@ static void run(Match *m,const Task *t,size_t pos,Captures *c,unsigned depth) {
         if(pos<m->n) {
             bool ok=n->k==DOT; uint32_t cp;
             size_t k=bw_utf8_decode(m->s+pos,m->n-pos,&cp);
-            if(n->k==CLASS) (void)bw_class_match(m->p->p+n->pos,n->n,cp,m->nc,false,&ok);
+            if(n->k==CLASS) {
+                if(n->n>RX_STEPS-m->steps) {m->limit=true;return;}
+                m->steps+=n->n;
+                (void)bw_class_match(m->p->p+n->pos,n->n,cp,m->nc,false,&ok);
+            }
             if(ok) run(m,t->next,pos+k,c,depth+1);
         }
         break;

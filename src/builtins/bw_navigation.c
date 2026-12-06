@@ -34,26 +34,19 @@ static bool keyword(const char *s)
     for(size_t i=0;i<sizeof(names)/sizeof(*names);++i) if(eq(s,names[i])) return true;
     return false;
 }
-static const char *default_path(void)
-{
-#ifdef _WIN32
-    return "C:\\Windows\\System32;C:\\Windows";
-#else
-    return "/usr/bin:/bin";
-#endif
-}
 static int describe(BwShell *sh,const char *name,bool terse,bool all,bool path_only,bool command_v,bool standard)
 {
     bool found=false;
     const char *alias=bw_shell_get_alias(sh,name,strlen(name));
-    const char *kind=NULL; BwStrBuf path={0},interp={0},arg={0},q={0};
+    const char *kind=NULL; BwStrBuf path={0},interp={0},arg={0},q={0},default_path={0};
+    if(standard&&!bw_pal_default_path(&default_path)) {bw_sb_destroy(&default_path);return 1;}
     for(int j=0;j<5;++j) {
         kind=NULL;
         if(j==0 && !path_only && alias) kind="alias";
         if(j==1 && !path_only && keyword(name)) kind="keyword";
         if(j==2 && !path_only && bw_shell_has_func(sh,name,strlen(name))) kind="function";
         if(j==3 && !path_only && bw_shell_lookup_builtin(sh,name)) kind="builtin";
-        if(j==4 && bw_pal_find_exe(bw_shell_cwd(sh),name,standard?default_path():bw_var_get(sh,"PATH"),
+        if(j==4 && bw_pal_find_exe(bw_shell_cwd(sh),name,standard?str(&default_path):bw_var_get(sh,"PATH"),
             bw_var_get(sh,"PATHEXT"),&path,&interp,&arg,NULL)!=BW_EXE_NONE) kind="file";
         if(!kind) continue;
         found=true;
@@ -68,7 +61,7 @@ static int describe(BwShell *sh,const char *name,bool terse,bool all,bool path_o
         else bw_ctx_printf_fd(sh,1,"%s is a %s%s\n",name,j==3?"shell ":"",kind);
         if(!all) break;
     }
-    bw_sb_destroy(&path);bw_sb_destroy(&interp);bw_sb_destroy(&arg);bw_sb_destroy(&q);
+    bw_sb_destroy(&path);bw_sb_destroy(&interp);bw_sb_destroy(&arg);bw_sb_destroy(&q);bw_sb_destroy(&default_path);
     return found?0:1;
 }
 BI(type)
@@ -104,9 +97,11 @@ BI(command)
     if(i==argc) return result(0);
     BwBuiltinFn fn=bw_shell_lookup_builtin(sh,argv[i]);
     if(fn) return fn(sh,argc-i,argv+i);
-    const char *path=default_path();
-    BwEnvKV extra={"PATH",4,path,strlen(path)};
-    return bw_shell_exec_external(sh,argv+i,(size_t)(argc-i),standard?&extra:NULL,standard?1:0);
+    BwStrBuf path={0};
+    if(standard&&!bw_pal_default_path(&path)) {bw_sb_destroy(&path);return result(1);}
+    BwEnvKV extra={"PATH",4,str(&path),path.len};
+    BwExecResult r=bw_shell_exec_external(sh,argv+i,(size_t)(argc-i),standard?&extra:NULL,standard?1:0);
+    bw_sb_destroy(&path);return r;
 }
 BI(builtin)
 {
