@@ -70,5 +70,6 @@ BwConsole *bw_console_init(BwCancelToken *sigint_token);
 void bw_console_enter_edit(BwConsole *c);
 void bw_console_enter_foreground(BwConsole *c);
 void bw_console_destroy(BwConsole *c);
+/* 读取一行 UTF-8（保留末尾 LF/CRLF）；>0 为字节数，0 为 EOF，-2 为取消，-1 为错误。 */
 ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out);
 #endif

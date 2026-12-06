@@ -592,7 +592,7 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
             if (!ReadConsoleW(c->in, &ch, 1, &got, NULL)) { result = GetLastError() == ERROR_OPERATION_ABORTED ? -2 : -1; break; }
             if (!got || ch == L'\n') {
                 if (pending && !bw_utf16_to_utf8(&pending, 1, out)) break;
-                if (out->len && out->data[out->len-1] == '\r') out->data[--out->len] = 0;
+                if (got && !bw_sb_push_char(out, '\n')) break;
                 result = (ptrdiff_t)out->len; break;
             }
             uint16_t chars[2] = {pending, (uint16_t)ch};
@@ -608,8 +608,9 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
         BwFd *f = bw_fd_std(0);
         if (f) {
             char ch; ptrdiff_t n;
-            while ((n = bw_fd_read(f, &ch, 1, NULL)) > 0 && ch != '\n') {
+            while ((n = bw_fd_read(f, &ch, 1, NULL)) > 0) {
                 if (!bw_sb_push_char(out, ch)) { n = -1; break; }
+                if (ch == '\n') break;
             }
             result = n < 0 ? n : (ptrdiff_t)out->len;
             bw_fd_release(f);

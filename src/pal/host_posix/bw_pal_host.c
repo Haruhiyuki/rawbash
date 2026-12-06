@@ -380,8 +380,9 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
     bool registered = c && c->token && bw_cancel_register_thread(c->token);
     bw_sb_clear(out); ptrdiff_t n;
     char ch;
-    while ((n = bw_fd_read(f, &ch, 1, NULL)) > 0 && ch != '\n') {
+    while ((n = bw_fd_read(f, &ch, 1, NULL)) > 0) {
         if (!bw_sb_push_char(out, ch)) { n = -1; break; }
+        if (ch == '\n') break;
     }
     if (registered) bw_cancel_unregister_thread(c->token);
     bw_fd_release(f); return n < 0 ? n : (ptrdiff_t)out->len;
