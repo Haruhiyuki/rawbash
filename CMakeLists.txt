@@ -34,3 +34,4 @@ endif()
 
 add_subdirectory(src/base)
 add_subdirectory(src/pal)
+add_subdirectory(src/frontend)
