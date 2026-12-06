@@ -8,6 +8,10 @@ set(CMAKE_C_EXTENSIONS OFF)
 option(BASHWIN_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer (host builds)" OFF)
 option(BASHWIN_BUILD_TESTS "Build unit and probe test targets" ON)
 
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 add_library(bashwin_warnings INTERFACE)
 if(MSVC)
     target_compile_options(bashwin_warnings INTERFACE /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS)
@@ -25,4 +29,5 @@ endif()
 
 if(BASHWIN_BUILD_TESTS)
     enable_testing()
+    add_subdirectory(tests/probe)
 endif()

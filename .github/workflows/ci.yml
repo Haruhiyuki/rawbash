@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-asan:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装构建工具
+        run: |
+          brew install ninja bash
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+      - name: 配置
+        run: cmake -S . -B build -G Ninja -DBASHWIN_ENABLE_ASAN=ON
+      - name: 构建
+        run: cmake --build build
+      - name: 测试
+        run: ctest --test-dir build --output-on-failure
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: 检查 Ninja
+        run: ninja --version
+      - name: 配置
+        run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=cl
+      - name: 构建
+        run: cmake --build build
+      - name: 测试
+        run: ctest --test-dir build --output-on-failure
+      - name: 检查正式产物 DLL 依赖
+        shell: pwsh
+        run: |
+          $images = @(Get-ChildItem build -Recurse -File -Filter bash.exe)
+          if ($images.Count -eq 0) {
+            Write-Host 'M0 尚无 bash.exe，跳过正式产物导入表检查。'
+          }
+          foreach ($image in $images) {
+            $output = @(dumpbin /dependents $image.FullName)
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin 检查失败：$($image.FullName)"
+            }
+            $output | Write-Host
+            $imports = @($output | ForEach-Object {
+              if ($_ -match '^\s*([^\s]+\.dll)\s*$') { $Matches[1] }
+            })
+            if ($imports.Count -eq 0) {
+              throw "未读取到 DLL 导入项：$($image.FullName)"
+            }
+            foreach ($dll in $imports) {
+              if ($dll -notmatch '^(kernel32|advapi32|msvcrt|ucrtbase|api-ms-win-crt-[a-z0-9-]+)\.dll$') {
+                throw "检测到白名单外的 DLL：$dll"
+              }
+            }
+          }
+
+  windows-mingw:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-binutils
+      # 仅用 MSYS2 分发原生 MinGW 工具链，不链接其 POSIX 兼容运行时。
+      - name: 配置
+        shell: msys2 {0}
+        run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=gcc
+      - name: 构建
+        shell: msys2 {0}
+        run: cmake --build build
+      - name: 测试
+        shell: msys2 {0}
+        run: ctest --test-dir build --output-on-failure
+      - name: 检查正式产物 PE 导入表
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r -d '' image; do
+            found=1
+            imports="$(objdump -p "$image")"
+            printf '%s\n' "$imports"
+            dlls="$(printf '%s\n' "$imports" | awk '/DLL Name:/ {print $3}')"
+            if [[ -z "$dlls" ]]; then
+              echo "未读取到 DLL 导入项：$image" >&2
+              exit 1
+            fi
+            while IFS= read -r dll; do
+              case "${dll,,}" in
+                kernel32.dll|advapi32.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-crt-*.dll) ;;
+                *)
+                  echo "检测到白名单外的 DLL：$dll" >&2
+                  exit 1
+                  ;;
+              esac
+            done <<< "$dlls"
+          done < <(find build -type f -iname bash.exe -print0)
+          if [[ "$found" == 0 ]]; then
+            echo 'M0 尚无 bash.exe，跳过正式产物导入表检查。'
+          fi
