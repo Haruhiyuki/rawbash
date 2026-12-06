@@ -1,0 +1,36 @@
+#ifndef BW_LINEEDIT_H
+#define BW_LINEEDIT_H
+
+#include "base/bw_strbuf.h"
+#include "pal/bw_pal.h"
+
+typedef struct BwHistory BwHistory;
+
+/* 上限为 0 时使用默认的 500 条；索引 0 为最旧记录。 */
+BwHistory *bw_history_create(size_t max_entries);
+void bw_history_destroy(BwHistory *h);
+bool bw_history_add(BwHistory *h, const char *line, size_t len);
+size_t bw_history_len(const BwHistory *h);
+const char *bw_history_get(const BwHistory *h, size_t index, size_t *out_len);
+void bw_history_clear(BwHistory *h);
+
+typedef struct {
+    const char *cwd;
+    const char *user;
+    const char *host;
+    int last_status;
+} BwPromptCtx;
+
+/* 替换 out 内容；Windows 无 POSIX UID，\$ 固定渲染为 $。 */
+bool bw_prompt_render(const char *ps_fmt, const BwPromptCtx *ctx, BwStrBuf *out);
+
+typedef enum {
+    BW_LINE_OK = 0, BW_LINE_EOF, BW_LINE_INTERRUPTED, BW_LINE_ERROR
+} BwLineStatus;
+
+/* 替换 out_line 内容；仅交互控制台记录历史，不重置调用方令牌。 */
+BwLineStatus bw_lineedit_read(BwConsole *console, BwFd *fd_in, BwFd *fd_out,
+                             const char *prompt, BwHistory *hist,
+                             BwCancelToken *cancel, BwStrBuf *out_line);
+
+#endif
