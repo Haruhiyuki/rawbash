@@ -1,4 +1,5 @@
 #include "lineedit/bw_lineedit.h"
+#include "lineedit/bw_complete.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -67,7 +68,7 @@ static void test_prompt(void)
 {
     BwStrBuf out;
     bw_sb_init(&out);
-    BwPromptCtx ctx = {"C:\\work\\项目", "user", "host.example.org", 2};
+    BwPromptCtx ctx = {"C:\\work\\项目", "user", "host.example.org", 2, NULL};
     assert(bw_prompt_render("\\[\x1b[32m\\]\\u@\\h \\w (\\W)\\[\x1b[0m\\]\\n\\$ \\\\", &ctx, &out));
     assert(!strcmp(out.data, "\x1b[32muser@host C:\\work\\项目 (项目)\x1b[0m\n$ \\"));
     ctx.cwd = "C:\\";
@@ -82,9 +83,23 @@ static void test_prompt(void)
     assert(bw_prompt_render("\\\\", &ctx, &out) && !strcmp(out.data, "\\"));
     assert(bw_prompt_render("\\[\\]", &ctx, &out) && !strcmp(out.data, ""));
     /* 动态字段中的终端控制码必须脱敏，避免目录名或用户名注入 CSI。 */
-    BwPromptCtx dirty = {"/tmp/\x1b[2Jdir", "u\x1b[31m", "h\x07.local", 0};
+    BwPromptCtx dirty = {"/tmp/\x1b[2Jdir", "u\x1b[31m", "h\x07.local", 0, NULL};
     assert(bw_prompt_render("\\[\x1b[32m\\]\\u@\\h:\\w\\[\x1b[0m\\]\\$ ", &dirty, &out));
     assert(!strcmp(out.data, "\x1b[32mu?[31m@h?:/tmp/?[2Jdir\x1b[0m$ "));
+    ctx.home = "/home/user/";
+    ctx.cwd = "/home/user";
+    assert(bw_prompt_render("\\w", &ctx, &out) && !strcmp(out.data, "~"));
+    ctx.cwd = "/home/user/projects";
+    assert(bw_prompt_render("\\w", &ctx, &out) && !strcmp(out.data, "~/projects"));
+    ctx.cwd = "/home/username";
+    assert(bw_prompt_render("\\w", &ctx, &out) && !strcmp(out.data, "/home/username"));
+    ctx.home = "C:/Users/User/";
+    ctx.cwd = "c:\\users\\USER\\项目";
+    assert(bw_prompt_render("\\w", &ctx, &out) && !strcmp(out.data, "~\\项目"));
+    ctx.cwd = "c:\\users\\USER";
+    assert(bw_prompt_render("\\w", &ctx, &out) && !strcmp(out.data, "~"));
+    ctx.cwd = "c:\\users\\USER2";
+    assert(bw_prompt_render("\\w", &ctx, &out) && !strcmp(out.data, "c:\\users\\USER2"));
     bw_sb_destroy(&out);
 }
 
@@ -312,6 +327,68 @@ static void test_history_keys(void)
     bw_history_destroy(h);
 }
 
+static void test_history_file(void)
+{
+    BwStrBuf cwd = {0}, dir = {0};
+    assert(bw_pal_temp_dir(&cwd));
+    assert(bw_pal_mktemp(cwd.data, "rawbash-history-XXXXXX", true, &dir, NULL));
+    const char *file = "历史 文件";
+    BwStrBuf full = {0};
+    assert(bw_pal_resolve_path(cwd.data, dir.data, &full));
+    BwHistory *first = bw_history_create(10), *second = bw_history_create(10);
+    assert(first && second);
+    assert(bw_history_load_file(first, full.data, file));
+    BwFd *fd = bw_fd_open_raw(full.data, file, BW_OPEN_WRITE_EXCL, NULL);
+    assert(fd);
+    const char initial[] = "echo one\r\n \t\n echo two\necho three\necho three";
+    assert(bw_fd_write(fd, initial, sizeof(initial) - 1, NULL) == (ptrdiff_t)(sizeof(initial) - 1));
+    bw_fd_release(fd);
+    assert(bw_history_load_file(first, full.data, file));
+    assert(bw_history_load_file(second, full.data, file));
+    assert(bw_history_len(first) == 3);
+    expect_history(first, 0, "echo one");
+    expect_history(first, 2, "echo three");
+    const BwKeyEvent up[] = {K(UP), K(ENTER)};
+    key_expect(up, COUNT(up), first, NULL, "echo three");
+    assert(bw_history_add(first, "new first", 9));
+    assert(bw_history_add(first, "new first", 9));
+    assert(bw_history_add(second, "new second", 10));
+    assert(bw_history_save_file(first, full.data, file, 4));
+    assert(bw_history_save_file(second, full.data, file, 4));
+    assert(bw_history_save_file(first, full.data, file, 4));
+    BwHistory *check = bw_history_create(10);
+    assert(check && bw_history_load_file(check, full.data, file));
+    assert(bw_history_len(check) == 4);
+    expect_history(check, 0, " echo two");
+    expect_history(check, 1, "echo three");
+    expect_history(check, 2, "new first");
+    expect_history(check, 3, "new second");
+    assert(bw_history_add(check, "discard me", 10));
+    bw_history_clear(check);
+    assert(bw_history_add(check, "new after clear", 15));
+    assert(bw_history_save_file(check, full.data, file, 2));
+    bw_history_clear(first);
+    assert(bw_history_load_file(first, full.data, file));
+    assert(bw_history_len(first) == 2);
+    expect_history(first, 0, "new second");
+    expect_history(first, 1, "new after clear");
+    assert(bw_history_add(first, "one\ntwo\nthree", 13));
+    assert(bw_history_save_file(first, full.data, file, 2));
+    bw_history_clear(check);
+    assert(bw_history_load_file(check, full.data, file));
+    assert(bw_history_len(check) == 2);
+    expect_history(check, 0, "two");
+    expect_history(check, 1, "three");
+    bw_history_destroy(first);
+    bw_history_destroy(second);
+    bw_history_destroy(check);
+    assert(bw_pal_unlink(full.data, file, false, NULL));
+    assert(bw_pal_rmdir(cwd.data, dir.data, NULL));
+    bw_sb_destroy(&cwd);
+    bw_sb_destroy(&dir);
+    bw_sb_destroy(&full);
+}
+
 typedef struct { BwCompKind expected; unsigned calls; const char *last_prefix; } CompletionTest;
 static void complete(BwCompKind kind, const char *prefix, size_t n,
                      BwCompAddFn add, void *ctx, void *userdata)
@@ -358,7 +435,7 @@ static void capture_keys(const BwKeyEvent *keys, size_t n, const char *prompt,
 static void test_completion(void)
 {
     CompletionTest t = {BW_COMP_COMMAND, 0, "ec"};
-    BwLineEditOpts opts = {complete, &t, NULL, false, false};
+    BwLineEditOpts opts = {complete, &t, NULL, false, false, false};
     const BwKeyEvent command[] = {C('e'), C('c'), K(TAB), K(ENTER)};
     key_expect(command, COUNT(command), NULL, &opts, "echo ");
     assert(t.calls == 1);
@@ -419,7 +496,7 @@ static void complete_mixed_case(BwCompKind kind, const char *prefix, size_t n,
 }
 static void test_case_insensitive_completion(void)
 {
-    BwLineEditOpts opts = {complete_mixed_case, NULL, NULL, false, true};
+    BwLineEditOpts opts = {complete_mixed_case, NULL, NULL, false, true, false};
     const BwKeyEvent command[] = {C('m'), C('y'), C('t'), K(TAB), K(ENTER)};
     key_expect(command, COUNT(command), NULL, &opts, "MyTool ");
     const BwKeyEvent command_multi[] = {C('p'), C('r'), K(TAB), K(TAB), K(ENTER)};
@@ -434,6 +511,50 @@ static void test_case_insensitive_completion(void)
     const BwKeyEvent upper_variable[] = {C('$'), C('H'), C('O'), K(TAB), K(ENTER)};
     key_expect(upper_variable, COUNT(upper_variable), NULL, &opts, "$HOME ");
 }
+
+static void complete_path_candidate(BwCompKind kind, const char *prefix, size_t n,
+                                    BwCompAddFn add, void *ctx, void *userdata)
+{
+    (void)prefix; (void)n;
+    assert(kind == BW_COMP_PATH);
+    const char *candidate = userdata;
+    assert(add(candidate, candidate[strlen(candidate) - 1] == '/', ctx));
+}
+
+static void expect_completion(const char *input, const char *candidate, bool win,
+                              const char *expected)
+{
+    BwLineEditOpts opts = {complete_path_candidate, (void *)candidate, NULL, false, win, win};
+    BwStrBuf line = {0}, listing = {0};
+    assert(bw_sb_append_cstr(&line, input));
+    size_t cursor = line.len;
+    assert(bw_complete_apply(&line, &cursor, &opts, false, 80, &listing));
+    assert(!strcmp(line.data, expected) && cursor == line.len);
+    bw_sb_destroy(&line);
+    bw_sb_destroy(&listing);
+}
+
+static void test_path_quoting(void)
+{
+    expect_completion("x my", "my folder/", false, "x my\\ folder/");
+    expect_completion("x my\\ folder/hel", "my folder/hello world.txt", false,
+                      "x my\\ folder/hello\\ world.txt ");
+    expect_completion("x 'my", "my folder/", false, "x 'my folder/");
+    expect_completion("x 'my folder/hel", "my folder/hello world.txt", false,
+                      "x 'my folder/hello world.txt' ");
+    expect_completion("x C:\\my", "C:\\my folder/", true, "x 'C:\\my folder/");
+    expect_completion("x 'C:\\my folder\\hel", "C:\\my folder\\hello world.txt", true,
+                      "x 'C:\\my folder\\hello world.txt' ");
+    expect_completion("x C:\\my", "C:\\my folder\\hello world.txt", true,
+                      "x 'C:\\my folder\\hello world.txt' ");
+    expect_completion("x \"my", "my $file`(1).txt", false, "x \"my \\$file\\`(1).txt\" ");
+    expect_completion("x my", "my friend's.txt", true, "x \"my friend's.txt\" ");
+    expect_completion("x 'my", "my friend's.txt", true, "x 'my friend'\\''s.txt' ");
+    expect_completion("x 'my", "my friend's/", true, "x 'my friend'\\''s/");
+    expect_completion("x 'my friend'\\''s/hel", "my friend's/hello.txt", true,
+                      "x 'my friend'\\''s/hello.txt' ");
+    expect_completion("x \\$file", "$file name", false, "x \\$file\\ name ");
+}
 static void test_default_path(void)
 {
     BwStrBuf dir = {0}, cwd = {0}, name = {0};
@@ -445,11 +566,22 @@ static void test_default_path(void)
     assert(fd);
     bw_fd_release(fd);
     assert(bw_pal_mkdir(dir.data, "folder", NULL));
-    BwLineEditOpts opts = {NULL, NULL, dir.data, false, false};
+    assert(bw_pal_mkdir(dir.data, "my folder", NULL));
+    fd = bw_fd_open_raw(dir.data, "my folder/hello world.txt", BW_OPEN_WRITE_EXCL, NULL);
+    assert(fd);
+    bw_fd_release(fd);
+    BwLineEditOpts opts = {NULL, NULL, dir.data, false, false, false};
     const BwKeyEvent k[] = {C('x'), C(' '), C(0x4e2d), K(TAB), K(ENTER)};
     key_expect(k, COUNT(k), NULL, &opts, "x 中文\\ name ");
     const BwKeyEvent folder[] = {C('.'), C('/'), C('f'), K(TAB), K(ENTER)};
     key_expect(folder, COUNT(folder), NULL, &opts, "./folder/");
+    const BwKeyEvent nested[] = {C('x'), C(' '), C('m'), C('y'), K(TAB), C('h'), K(TAB), K(ENTER)};
+    key_expect(nested, COUNT(nested), NULL, &opts, "x my\\ folder/hello\\ world.txt ");
+    opts.backslash_is_sep = true;
+    key_expect(nested, COUNT(nested), NULL, &opts, "x 'my folder/hello world.txt' ");
+    opts.backslash_is_sep = false;
+    assert(bw_pal_unlink(dir.data, "my folder/hello world.txt", false, NULL));
+    assert(bw_pal_rmdir(dir.data, "my folder", NULL));
     assert(bw_pal_mkdir(dir.data, "Documents", NULL));
     fd = bw_fd_open_raw(dir.data, "MyAlpha", BW_OPEN_WRITE_EXCL, NULL);
     assert(fd);
@@ -509,8 +641,10 @@ int main(void)
     test_cancel();
     test_emacs();
     test_history_keys();
+    test_history_file();
     test_completion();
     test_case_insensitive_completion();
+    test_path_quoting();
     test_default_path();
     test_render();
     return 0;

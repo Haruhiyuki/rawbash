@@ -3,6 +3,7 @@
 #include "base/bw_utf8.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,6 +16,8 @@ struct BwHistory {
     HistoryEntry *entries;
     size_t len;
     size_t max_entries;
+    size_t cap;
+    size_t loaded;
 };
 
 BwHistory *bw_history_create(size_t max_entries)
@@ -23,12 +26,14 @@ BwHistory *bw_history_create(size_t max_entries)
     if (max_entries > SIZE_MAX / sizeof(HistoryEntry)) return NULL;
     BwHistory *h = malloc(sizeof(*h));
     if (!h) return NULL;
-    h->entries = calloc(max_entries, sizeof(*h->entries));
+    h->cap = max_entries < 16 ? max_entries : 16;
+    h->entries = calloc(h->cap, sizeof(*h->entries));
     if (!h->entries) {
         free(h);
         return NULL;
     }
     h->len = 0;
+    h->loaded = 0;
     h->max_entries = max_entries;
     return h;
 }
@@ -38,6 +43,7 @@ void bw_history_clear(BwHistory *h)
     if (!h) return;
     for (size_t i = 0; i < h->len; i++) free(h->entries[i].line);
     h->len = 0;
+    h->loaded = 0;
 }
 
 void bw_history_destroy(BwHistory *h)
@@ -65,7 +71,14 @@ bool bw_history_add(BwHistory *h, const char *line, size_t len)
     if (h->len == h->max_entries) {
         free(h->entries[0].line);
         h->len--;
+        if (h->loaded) h->loaded--;
         memmove(h->entries, h->entries + 1, h->len * sizeof(*h->entries));
+    } else if (h->len == h->cap) {
+        size_t cap = h->cap > h->max_entries / 2 ? h->max_entries : h->cap * 2;
+        HistoryEntry *entries = realloc(h->entries, cap * sizeof(*entries));
+        if (!entries) { free(copy); return false; }
+        h->entries = entries;
+        h->cap = cap;
     }
     h->entries[h->len++] = (HistoryEntry){copy, len};
     return true;
@@ -82,6 +95,113 @@ const char *bw_history_get(const BwHistory *h, size_t index, size_t *out_len)
     if (!h || index >= h->len) return NULL;
     if (out_len) *out_len = h->entries[index].len;
     return h->entries[index].line;
+}
+
+static bool history_read(BwHistory *h, const char *cwd, const char *path, bool *exists)
+{
+    BwStat st = {0};
+    if (bw_pal_stat(cwd, path, true, &st) && !st.is_regular) return false;
+    int err = 0;
+    BwFd *fd = bw_fd_open_raw(cwd, path, BW_OPEN_READ, &err);
+    *exists = fd != NULL;
+    if (!fd) return err == ENOENT;
+    BwStrBuf line = {0};
+    char buf[4096];
+    ptrdiff_t n = 0;
+    bool ok = true;
+    while (ok && (n = bw_fd_read(fd, buf, sizeof(buf), NULL)) > 0) {
+        for (size_t i = 0; ok && i < (size_t)n; i++) {
+            if (buf[i] == '\n') {
+                size_t len = line.len;
+                if (len && line.data[len - 1] == '\r') len--;
+                ok = bw_history_add(h, line.data, len);
+                bw_sb_clear(&line);
+            } else {
+                ok = bw_sb_push_char(&line, buf[i]);
+            }
+        }
+    }
+    if (ok && n == 0 && line.len) ok = bw_history_add(h, line.data, line.len);
+    bw_sb_destroy(&line);
+    bw_fd_release(fd);
+    return ok && n == 0;
+}
+
+bool bw_history_load_file(BwHistory *h, const char *cwd, const char *path)
+{
+    if (!h || !path || !*path) return false;
+    bool exists = false;
+    bool ok = history_read(h, cwd, path, &exists);
+    h->loaded = h->len;
+    return ok;
+}
+
+static bool history_write(BwFd *fd, const char *line, size_t len)
+{
+    while (len) {
+        ptrdiff_t n = bw_fd_write(fd, line, len, NULL);
+        if (n <= 0) return false;
+        line += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static bool history_merge_lines(BwHistory *h, const HistoryEntry *entry)
+{
+    size_t start = 0;
+    for (size_t i = 0; i < entry->len; i++) {
+        if (entry->line[i] != '\n') continue;
+        size_t len = i - start;
+        if (len && entry->line[i - 1] == '\r') len--;
+        if (!bw_history_add(h, entry->line + start, len)) return false;
+        start = i + 1;
+    }
+    return bw_history_add(h, entry->line + start, entry->len - start);
+}
+
+bool bw_history_save_file(BwHistory *h, const char *cwd, const char *path, size_t max_lines)
+{
+    if (!h || !path || !*path || !max_lines) return false;
+    BwHistory *merged = bw_history_create(max_lines);
+    BwStrBuf target = {0}, lock = {0}, tmpl = {0}, temp = {0};
+    bool ok = false, locked = false, exists = false;
+    if (!merged || !bw_pal_realpath(cwd, path, false, &target, NULL) ||
+        !bw_sb_append_cstr(&lock, target.data) || !bw_sb_append_cstr(&lock, ".rawbash-lock") ||
+        !bw_sb_append_cstr(&tmpl, target.data) || !bw_sb_append_cstr(&tmpl, ".XXXXXX")) goto done;
+    /* 串行合并并原子替换；避免两个正常退出的会话相互覆盖。 */
+    for (size_t i = 0; i < 100; i++) {
+        int err = 0;
+        locked = bw_pal_mkdir(cwd, lock.data, &err);
+        if (locked || err != EEXIST) break;
+        bw_pal_sleep_ms(10, NULL);
+    }
+    if (!locked || !history_read(merged, cwd, target.data, &exists)) goto done;
+    for (size_t i = h->loaded; i < h->len; i++) {
+        if (!history_merge_lines(merged, &h->entries[i])) goto done;
+    }
+    BwFd *fd = bw_pal_mktemp_open(cwd, tmpl.data, &temp, NULL);
+    if (!fd) goto done;
+    ok = true;
+    for (size_t i = 0; ok && i < merged->len; i++) {
+        const HistoryEntry *entry = &merged->entries[i];
+        ok = history_write(fd, entry->line, entry->len) && history_write(fd, "\n", 1);
+    }
+    bw_fd_release(fd);
+    if (ok) {
+        ok = exists ? bw_pal_replace_file(cwd, target.data, temp.data, NULL, NULL) :
+            bw_pal_rename(cwd, temp.data, target.data, false, NULL);
+    }
+    if (!ok) bw_pal_unlink(cwd, temp.data, false, NULL);
+    else h->loaded = h->len;
+done:
+    if (locked) bw_pal_rmdir(cwd, lock.data, NULL);
+    bw_sb_destroy(&target);
+    bw_sb_destroy(&lock);
+    bw_sb_destroy(&tmpl);
+    bw_sb_destroy(&temp);
+    bw_history_destroy(merged);
+    return ok;
 }
 
 static bool is_separator(char c)
@@ -118,6 +238,32 @@ static bool append_basename(BwStrBuf *out, const char *cwd)
     return append_sanitized(out, cwd + start, end - start);
 }
 
+static bool append_workdir(BwStrBuf *out, const char *cwd, const char *home)
+{
+    if (!home || !*home) return append_sanitized(out, cwd, strlen(cwd));
+    bool win = (isalpha((unsigned char)home[0]) && home[1] == ':') ||
+        (home[0] == '\\' && home[1] == '\\');
+    size_t n = strlen(home);
+    while (n > 1 && (home[n - 1] == '/' || (win && home[n - 1] == '\\'))) n--;
+    size_t i = 0;
+    while (i < n && cwd[i]) {
+        unsigned char a = (unsigned char)cwd[i], b = (unsigned char)home[i];
+        if (win) {
+            if (is_separator((char)a) && is_separator((char)b)) { i++; continue; }
+            a = (unsigned char)tolower(a);
+            b = (unsigned char)tolower(b);
+        }
+        if (a != b) break;
+        i++;
+    }
+    if (i != n || (cwd[i] && cwd[i] != '/' && !(win && cwd[i] == '\\') &&
+                   !(n == 1 && home[0] == '/'))) return append_sanitized(out, cwd, strlen(cwd));
+    if (!bw_sb_push_char(out, '~')) return false;
+    if ((cwd[i] == '/' || (win && cwd[i] == '\\')) && !cwd[i + 1]) return true;
+    if (n == 1 && home[0] == '/' && cwd[i] && !bw_sb_push_char(out, '/')) return false;
+    return append_sanitized(out, cwd + i, strlen(cwd + i));
+}
+
 bool bw_prompt_render(const char *ps_fmt, const BwPromptCtx *ctx, BwStrBuf *out)
 {
     if (!out) return false;
@@ -132,7 +278,7 @@ bool bw_prompt_render(const char *ps_fmt, const BwPromptCtx *ctx, BwStrBuf *out)
             ok = bw_sb_push_char(out, *p);
         } else {
             switch (*++p) {
-            case 'w': ok = append_sanitized(out, cwd, strlen(cwd)); break;
+            case 'w': ok = append_workdir(out, cwd, ctx->home); break;
             case 'W': ok = append_basename(out, cwd); break;
             case 'u': ok = append_sanitized(out, user, strlen(user)); break;
             case 'h': ok = append_sanitized(out, host, strcspn(host, ".")); break;

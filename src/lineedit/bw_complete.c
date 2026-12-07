@@ -66,7 +66,7 @@ static bool add(const char *text, bool dir, void *ud)
     for (size_t i = 0, n = strlen(text); i < n;) {
         uint32_t cp;
         i += bw_utf8_decode(text + i, n - i, &cp);
-        if (bw_wcwidth(cp) < 0) {
+        if (bw_wcwidth(cp) < 0 && cp != '\t') {
             bw_sb_destroy(&normalized);
             return true;
         }
@@ -123,7 +123,8 @@ static bool path_entry(const char *name, bool dir, void *ud)
 static void default_path(Candidates *c, const BwLineEditOpts *opts)
 {
     size_t n = c->prefix_len;
-    while (n && c->prefix[n-1] != '/' && c->prefix[n-1] != '\\') n--;
+    while (n && c->prefix[n-1] != '/' &&
+           !(opts && opts->backslash_is_sep && c->prefix[n-1] == '\\')) n--;
     BwStrBuf cwd = {0}, dir = {0};
     const char *base = opts ? opts->cwd : NULL;
     if (!base && bw_pal_getcwd(&cwd)) base = cwd.data;
@@ -136,11 +137,24 @@ static void default_path(Candidates *c, const BwLineEditOpts *opts)
 }
 
 static bool separator(char c) { return c && strchr("|&;(", c) != NULL; }
-static bool escape_needed(char c) { return c && strchr(" \t\n\\\"'`$&;|()<>*?[]{}!#", c) != NULL; }
+static bool escape_needed(char c) { return c && strchr(" \t\n\\\"'`$&;|()<>*?[]{}!#~", c) != NULL; }
 static bool escaped_append(BwStrBuf *b, const char *s, size_t n, bool variable)
 {
     for (size_t i = 0; i < n; i++) {
         if (!variable && escape_needed(s[i]) && !bw_sb_push_char(b, '\\')) return false;
+        if (!bw_sb_push_char(b, s[i])) return false;
+    }
+    return true;
+}
+
+static bool quoted_append(BwStrBuf *b, const char *s, size_t n, char quote)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (quote == '\'' && s[i] == '\'') {
+            if (!bw_sb_append_cstr(b, "'\\''")) return false;
+            continue;
+        }
+        if (quote == '"' && strchr("$`\\\"", s[i]) && !bw_sb_push_char(b, '\\')) return false;
         if (!bw_sb_push_char(b, s[i])) return false;
     }
     return true;
@@ -162,8 +176,9 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
                        bool list, int width, BwStrBuf *listing)
 {
     size_t start = 0;
-    bool command = true, token = false;
-    char quote = 0;
+    bool command = true, token = false, variable_start = false;
+    bool win_path = opts && opts->backslash_is_sep;
+    char quote = 0, quote_style = 0;
     BwStrBuf prefix = {0}, replacement = {0};
     Candidates c = {0};
     bool ok = false;
@@ -173,26 +188,40 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
         if (!quote && (isspace((unsigned char)ch) || separator(ch))) {
             if (token) command = false;
             if (separator(ch) || ch == '\n') command = true;
-            token = false; start = i + 1; bw_sb_clear(&prefix);
+            token = false; start = i + 1; quote_style = 0; variable_start = false; bw_sb_clear(&prefix);
         } else {
             token = true;
-            if (ch == '\\' && quote != '\'' && i + 1 < *cursor &&
-                escape_needed(line->data[i+1])) ch = line->data[++i];
-            else if (ch == quote) { quote = 0; continue; }
-            else if (!quote && (ch == '\'' || ch == '"')) { quote = ch; continue; }
+            bool escaped = false;
+            if (ch == '\\' && i + 1 < *cursor &&
+                ((!quote && !win_path) ||
+                 (quote == '"' && strchr("$`\\\"\n", line->data[i+1])) ||
+                 (!quote && quote_style == '\'' && i > start &&
+                  line->data[i-1] == '\'' && line->data[i+1] == '\''))) {
+                ch = line->data[++i];
+                escaped = true;
+            } else if (ch == quote) { quote = 0; continue; }
+            else if (!quote && (ch == '\'' || ch == '"')) {
+                quote = ch;
+                if (!quote_style) quote_style = ch;
+                continue;
+            }
+            if (!prefix.len) variable_start = ch == '$' && !escaped && quote != '\'';
             if (!bw_sb_push_char(&prefix, ch)) goto done;
         }
     }
     c.prefix = str(&prefix); c.prefix_len = prefix.len;
     BwCompKind kind = BW_COMP_PATH;
-    if (c.prefix[0] == '$') {
+    if (variable_start) {
         kind = BW_COMP_VAR;
         c.var_marker = c.prefix[1] == '{' ? 2 : 1;
     } else if (command && !strchr(c.prefix, '/') && !strchr(c.prefix, '\\')) kind = BW_COMP_COMMAND;
     c.icase = kind != BW_COMP_VAR && opts && opts->case_insensitive_fs;
     if (opts && opts->complete)
         opts->complete(kind, c.prefix, c.prefix_len, add, &c, opts->complete_userdata);
-    if (!c.len && kind != BW_COMP_VAR) default_path(&c, opts);
+    if (!c.len && kind != BW_COMP_VAR) {
+        kind = BW_COMP_PATH;
+        default_path(&c, opts);
+    }
     if (c.failed) goto done;
     if (!c.len) { ok = true; goto done; }
     qsort(c.items, c.len, sizeof(*c.items), compare);
@@ -213,15 +242,32 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
     while (common && ((unsigned char)c.items[0].text[common] & 0xc0) == 0x80) common--;
     if (count == 1 || common > prefix.len) {
         size_t offset = count > 1 && c.icase ? prefix.len : 0;
-        if (offset && !escaped_append(&replacement, prefix.data, offset, false)) goto done;
-        if (!escaped_append(&replacement, c.items[0].text + offset, common - offset, kind == BW_COMP_VAR)) goto done;
+        char use_quote = kind != BW_COMP_VAR ? quote_style : 0;
+        if (!use_quote && kind == BW_COMP_PATH && win_path) {
+            for (size_t i = 0; i < common; i++) {
+                if (escape_needed(c.items[0].text[i])) {
+                    use_quote = memchr(c.items[0].text, '\'', common) ? '"' : '\'';
+                    break;
+                }
+            }
+        }
+        if (use_quote) {
+            if (!bw_sb_push_char(&replacement, use_quote)) goto done;
+            if (offset && !quoted_append(&replacement, prefix.data, offset, use_quote)) goto done;
+            if (!quoted_append(&replacement, c.items[0].text + offset, common - offset, use_quote)) goto done;
+        } else {
+            if (offset && !escaped_append(&replacement, prefix.data, offset, false)) goto done;
+            if (!escaped_append(&replacement, c.items[0].text + offset, common - offset, kind == BW_COMP_VAR)) goto done;
+        }
         if (count == 1) {
             if (c.items[0].dir) {
-                if (!common || c.items[0].text[common-1] != '/')
+                if (!common || (c.items[0].text[common-1] != '/' &&
+                                !(win_path && c.items[0].text[common-1] == '\\')))
                     if (!bw_sb_push_char(&replacement, '/')) goto done;
             } else {
                 if (c.var_marker == 2 && common && c.items[0].text[common-1] != '}')
                     if (!bw_sb_push_char(&replacement, '}')) goto done;
+                if (use_quote && !bw_sb_push_char(&replacement, use_quote)) goto done;
                 if (!bw_sb_push_char(&replacement, ' ')) goto done;
             }
         }

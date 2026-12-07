@@ -188,17 +188,61 @@ static void shell_complete_provider(BwCompKind kind, const char *prefix, size_t 
         path = end + 1;
     }
 }
+static size_t history_limit(BwShell *sh, const char *name, size_t fallback)
+{
+    const char *value = bw_var_get(sh, name);
+    size_t limit = 0;
+    if (!value || !*value) return fallback;
+    for (; *value; value++) {
+        if (*value < '0' || *value > '9') return fallback;
+        size_t digit = (size_t)(*value - '0');
+        if (limit > (SIZE_MAX - digit) / 10) return fallback;
+        limit = limit * 10 + digit;
+    }
+    return limit ? limit : fallback;
+}
+
+static bool history_path(BwShell *sh, const char *cwd, BwStrBuf *out)
+{
+    const char *file = bw_var_get(sh, "HISTFILE");
+    if (file) return *file && bw_pal_resolve_path(cwd, file, out);
+    const char *home = bw_var_get(sh, "HOME");
+    if (!home || !*home) return false;
+    BwStrBuf path = {0};
+    bool ok = bw_sb_append_cstr(&path, home) && bw_sb_append_cstr(&path, "/.bash_history") &&
+        bw_pal_resolve_path(cwd, path.data, out);
+    bw_sb_destroy(&path);
+    return ok;
+}
+
+static void terminal_cwd(BwShell *sh, BwFd *in, BwFd *out)
+{
+    if (!bw_fd_is_tty(in) || !bw_fd_is_tty(out) || !bw_var_get(sh, "WT_SESSION")) return;
+    const char *cwd = bw_shell_cwd(sh);
+    /* 控制字符不能进入终端 OSC 参数。 */
+    for (size_t i = 0, len = strlen(cwd); i < len;) {
+        uint32_t cp = 0;
+        i += bw_utf8_decode(cwd + i, len - i, &cp);
+        if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return;
+    }
+    bw_ctx_printf_fd(sh, 2, "\033]9;9;%s\033\\", cwd);
+}
+
 static int interactive(BwShell *sh, BwConsole *console)
 {
     BwCancelToken *cancel=bw_shell_get_cancel_token(sh);
-    BwHistory *history=bw_history_create(0);
+    BwHistory *history=bw_history_create(history_limit(sh,"HISTSIZE",1000));
+    BwStrBuf history_cwd={0}, history_file={0};
+    if (bw_sb_append_cstr(&history_cwd,bw_shell_cwd(sh)) &&
+        history_path(sh,history_cwd.data,&history_file))
+        (void)bw_history_load_file(history,history_cwd.data,history_file.data);
     bw_shell_set_history(sh,history);
     BwStrBuf src={0},line={0},prompt={0};
     BwLineEditOpts le_opts={shell_complete_provider,sh,bw_shell_cwd(sh),true,
 #ifdef _WIN32
-        true
+        true,true
 #else
-        false
+        false,false
 #endif
     };
     int status=0;
@@ -208,11 +252,12 @@ static int interactive(BwShell *sh, BwConsole *console)
         const char *host=bw_var_get(sh,"HOSTNAME");if(!host) host=bw_var_get(sh,"COMPUTERNAME");
         const char *ps=bw_var_get(sh,src.len?"PS2":"PS1");
         if(!ps) ps=src.len?"> ":((user&&*user&&host&&*host)?"\\u@\\h:\\w\\$ ":"\\w\\$ ");
-        BwPromptCtx pc={bw_shell_pwd(sh),user,host,status};
+        BwPromptCtx pc={bw_shell_pwd(sh),user,host,status,bw_var_get(sh,"HOME")};
         if(!bw_prompt_render(ps,&pc,&prompt)) {status=1;break;}
         le_opts.cwd=bw_shell_cwd(sh);
         if(console) bw_console_enter_edit(console);
         BwFd *in=bw_ctx_get_fd(sh,0),*out=bw_ctx_get_fd(sh,2);
+        terminal_cwd(sh,in,out);
         if(!console||!bw_fd_is_tty(in)) bw_ctx_write_fd(sh,2,text(&prompt),prompt.len);
         BwLineStatus ls=bw_lineedit_read_ex(console,in,out,text(&prompt),history,cancel,&le_opts,&line);
         if(ls==BW_LINE_INTERRUPTED) {
@@ -246,6 +291,11 @@ static int interactive(BwShell *sh, BwConsole *console)
     bw_shell_set_last_status(sh,status);
     bw_shell_run_exit_trap(sh);
     status=bw_shell_last_status(sh);
+    bw_sb_clear(&history_file);
+    if (history_cwd.len && history_path(sh,history_cwd.data,&history_file))
+        (void)bw_history_save_file(history,history_cwd.data,history_file.data,
+                                  history_limit(sh,"HISTFILESIZE",2000));
+    bw_sb_destroy(&history_cwd);bw_sb_destroy(&history_file);
     bw_shell_set_history(sh,NULL);bw_history_destroy(history);
     bw_sb_destroy(&src);bw_sb_destroy(&line);bw_sb_destroy(&prompt);return status;
 }
@@ -283,10 +333,10 @@ static int bw_main_utf8(int argc,char **argv)
     for(;i<argc;++i) {
         const char *p=argv[i];
         if(!strcmp(p,"--")) {++i;break;}
-        if(!strcmp(p,"--version")) {bw_ctx_printf_fd(sh,1,"GNU bash, version 5.2 (rawbash 0.1.0)\n");goto done;}
+        if(!strcmp(p,"--version")) {bw_ctx_printf_fd(sh,1,"GNU bash, version 5.2 (rawbash " RAWBASH_VERSION ")\n");goto done;}
         if(!strcmp(p,"--help")) {
             bw_ctx_printf_fd(sh,1,
-                "GNU bash, version 5.2 (rawbash 0.1.0)\n"
+                "GNU bash, version 5.2 (rawbash " RAWBASH_VERSION ")\n"
                 "Usage:\tbash [option ...] [script-file [arg ...]]\n"
                 "\tbash [option ...] -c command_string [command_name [arg ...]]\n"
                 "Options:\n"

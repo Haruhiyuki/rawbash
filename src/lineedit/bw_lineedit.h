@@ -13,12 +13,16 @@ bool bw_history_add(BwHistory *h, const char *line, size_t len);
 size_t bw_history_len(const BwHistory *h);
 const char *bw_history_get(const BwHistory *h, size_t index, size_t *out_len);
 void bw_history_clear(BwHistory *h);
+/* 加载已有记录；保存时合并磁盘记录与本次会话新增记录。 */
+bool bw_history_load_file(BwHistory *h, const char *cwd, const char *path);
+bool bw_history_save_file(BwHistory *h, const char *cwd, const char *path, size_t max_lines);
 
 typedef struct {
     const char *cwd;
     const char *user;
     const char *host;
     int last_status;
+    const char *home;
 } BwPromptCtx;
 
 /* 替换 out 内容；Windows 无 POSIX UID，\$ 固定渲染为 $。 */
@@ -44,6 +48,7 @@ typedef struct {
     const char *cwd;
     bool no_history_add;
     bool case_insensitive_fs;
+    bool backslash_is_sep;
 } BwLineEditOpts;
 /* 调用方负责编辑与前台模式的切换；非 TTY 输入不回显。 */
 BwLineStatus bw_lineedit_read_ex(BwConsole *console, BwFd *fd_in, BwFd *fd_out,
