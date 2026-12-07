@@ -5,7 +5,7 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const SERVER_INFO = { name: 'rawbash', version: '0.2.0' };
+const SERVER_INFO = { name: 'rawbash', version: '0.2.1' };
 const DEFAULT_PROTOCOL = '2024-11-05';
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 const MAX_OUTPUT_BYTES = 512 * 1024;
