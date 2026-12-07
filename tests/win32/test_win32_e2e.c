@@ -364,6 +364,7 @@ typedef void (WINAPI *ClosePseudoConsoleFn)(HANDLE);
 
 typedef struct {
     HANDLE read_pipe;
+    CRITICAL_SECTION lock;
     Bytes output;
     int ok;
 } ConsoleReader;
@@ -373,21 +374,29 @@ static DWORD WINAPI drain_console(void *param)
     ConsoleReader *reader = param;
     char buffer[2048];
     DWORD got;
+    EnterCriticalSection(&reader->lock);
     reader->ok = 1;
+    LeaveCriticalSection(&reader->lock);
     for (;;) {
         if (!ReadFile(reader->read_pipe, buffer, sizeof(buffer), &got, NULL)) {
             DWORD error = GetLastError();
-            if (error != ERROR_BROKEN_PIPE && error != ERROR_HANDLE_EOF) reader->ok = 0;
+            if (error != ERROR_BROKEN_PIPE && error != ERROR_HANDLE_EOF) {
+                EnterCriticalSection(&reader->lock);
+                reader->ok = 0;
+                LeaveCriticalSection(&reader->lock);
+            }
             break;
         }
         if (!got) break;
+        EnterCriticalSection(&reader->lock);
         size_t room = CAPACITY - 1 - reader->output.length;
         size_t copy = got < room ? got : room;
         memcpy(reader->output.bytes + reader->output.length, buffer, copy);
         reader->output.length += copy;
+        reader->output.bytes[reader->output.length] = 0;
         if (copy != got) reader->ok = 0;
+        LeaveCriticalSection(&reader->lock);
     }
-    reader->output.bytes[reader->output.length] = 0;
     return 0;
 }
 
@@ -444,7 +453,7 @@ static void test_conpty(void)
     PROCESS_INFORMATION pi = {0};
     ConsoleReader reader = {0};
     SIZE_T size = 0;
-    int initialized = 0, ok = 0;
+    int initialized = 0, lock_init = 0, ok = 0;
     DWORD status = 1;
     wchar_t *command = make_command(NULL);
     if (!command || !CreatePipe(&input_read, &input_write, NULL, 0) ||
@@ -454,10 +463,17 @@ static void test_conpty(void)
     close_handle(input_read); input_read = NULL;
     close_handle(output_write); output_write = NULL;
     reader.read_pipe = output_read;
+    InitializeCriticalSection(&reader.lock);
+    lock_init = 1;
     drain = CreateThread(NULL, 0, drain_console, &reader, 0, NULL);
     if (!drain) goto done;
 
     si.StartupInfo.cb = sizeof(si);
+    /* 防止父进程被重定向的标准管道被复制到子进程 PEB，强制绑定到新建的 ConPTY 控制台句柄。 */
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = NULL;
+    si.StartupInfo.hStdOutput = NULL;
+    si.StartupInfo.hStdError = NULL;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     si.lpAttributeList = malloc(size);
     if (!si.lpAttributeList ||
@@ -468,10 +484,33 @@ static void test_conpty(void)
     if (!CreateProcessW(bash_path, command, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT,
                         NULL, workspace, &si.StartupInfo, &pi)) goto done;
     close_handle(pi.hThread); pi.hThread = NULL;
-    const char input[] = "echo CONPTY_OK\r\nexit 0\r\n";
+    /* 等待 bash.exe 打印首个提示符，避免 Windows 11 ConPTY 初始化阶段丢失提前写入的按键。 */
+    ULONGLONG start_deadline = GetTickCount64() + 5000;
+    while (GetTickCount64() < start_deadline) {
+        int ready = 0;
+        EnterCriticalSection(&reader.lock);
+        ready = strstr(reader.output.bytes, "test>") != NULL;
+        LeaveCriticalSection(&reader.lock);
+        if (ready || WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) break;
+        Sleep(15);
+    }
+    const char cmd1[] = "echo CONPTY_OK\r\n";
     DWORD written = 0;
-    if (!WriteFile(input_write, input, sizeof(input) - 1, &written, NULL) ||
-        written != sizeof(input) - 1) goto done;
+    if (!WriteFile(input_write, cmd1, sizeof(cmd1) - 1, &written, NULL) ||
+        written != sizeof(cmd1) - 1) goto done;
+    /* 等待 ConPTY 渲染帧输出独立标记，再发送 exit，避免 ClosePseudoConsole 截断未刷出的帧。 */
+    ULONGLONG marker_deadline = GetTickCount64() + 5000;
+    while (GetTickCount64() < marker_deadline) {
+        int seen = 0;
+        EnterCriticalSection(&reader.lock);
+        seen = console_has_marker(&reader.output);
+        LeaveCriticalSection(&reader.lock);
+        if (seen || WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) break;
+        Sleep(15);
+    }
+    const char cmd2[] = "exit 0\r\n";
+    if (!WriteFile(input_write, cmd2, sizeof(cmd2) - 1, &written, NULL) ||
+        written != sizeof(cmd2) - 1) goto done;
     ok = wait_shell(pi.hProcess, 10000, &status) && status == 0;
 done:
     if (pi.hProcess && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT) {
@@ -496,6 +535,7 @@ done:
         }
         close_handle(drain);
     }
+    if (lock_init) DeleteCriticalSection(&reader.lock);
     close_handle(output_read);
     if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
     free(si.lpAttributeList);
@@ -509,7 +549,9 @@ done:
 static void test_bwtools(void)
 {
     expect("bwtools 注册表", L"\"$BW_TEST_TOOLS\" --list", 0,
-           "basename\ncat\ndirname\nhead\nls\nmkdir\ntail\nwc\n", "");
+           "basename\ncat\ncp\ncut\ndiff\ndirname\nenv\nfind\ngrep\nhead\nls\nmkdir\n"
+           "mktemp\nmv\nrealpath\nrm\nrmdir\nsed\nseq\nsleep\nsort\ntail\ntee\ntouch\n"
+           "tr\nuniq\nwc\nxargs\n", "");
     expect("bwtools 递归目录与 Windows 路径",
            L"\"$BW_TEST_TOOLS\" mkdir -p '工具 空格/sub'; "
            L"\"$BW_TEST_TOOLS\" basename 'C:\\foo\\bar.txt' .txt; "

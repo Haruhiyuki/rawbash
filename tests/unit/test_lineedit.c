@@ -459,7 +459,7 @@ static void test_default_path(void)
     key_expect(doc, COUNT(doc), NULL, &opts, "Documents/");
     const BwKeyEvent path_multi[] = {C('x'), C(' '), C('m'), C('y'), K(TAB), K(TAB), K(ENTER)};
     BwStrBuf render = {0};
-    capture_keys(path_multi, COUNT(path_multi), "$ ", NULL, &opts, "x My", &render);
+    capture_keys(path_multi, COUNT(path_multi), "$ ", NULL, &opts, "x my", &render);
     assert(strstr(render.data, "MyAlpha  myBeta"));
     bw_sb_destroy(&render);
     assert(bw_pal_unlink(dir.data, "MyAlpha", false, NULL));

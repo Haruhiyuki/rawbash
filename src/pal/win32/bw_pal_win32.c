@@ -566,7 +566,12 @@ bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
 {
     memset(out, 0, sizeof(*out));
     if (path && procsub_path(path)) {
-        if (!procsub_registered(path)) return false;
+        if (!procsub_registered(path)) {
+            wchar_t *w = wide(path);
+            bool alive = w && (WaitNamedPipeW(w, 0) || GetLastError() == ERROR_SEM_TIMEOUT);
+            free(w);
+            if (!alive) return false;
+        }
         out->exists = out->readable = out->writable = true;
         return true;
     }
@@ -1140,9 +1145,13 @@ void bw_console_enter_edit(BwConsole *c)
     mode |= ENABLE_EXTENDED_FLAGS;
     c->editing = SetConsoleMode(c->in, mode) != FALSE;
     if (c->editing) {
+        /* stdout 与 stderr 可能指向同一控制台屏幕缓冲，必须先全部快照再修改。 */
+        for (size_t i = 0; i < 2; i++) {
+            if (c->output_valid[i] && GetConsoleMode(c->outputs[i], &cur))
+                c->output_modes[i] = cur;
+        }
         for (size_t i = 0; i < 2; i++) {
             if (!c->output_valid[i]) continue;
-            if (GetConsoleMode(c->outputs[i], &cur)) c->output_modes[i] = cur;
             DWORD vt = c->output_modes[i] | ENABLE_PROCESSED_OUTPUT |
                        ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
             if (SetConsoleMode(c->outputs[i], vt) ||
@@ -1156,7 +1165,7 @@ void bw_console_enter_edit(BwConsole *c)
 void bw_console_enter_foreground(BwConsole *c)
 {
     if (!c) return;
-    for (size_t i = 0; i < 2; i++) {
+    for (int i = 1; i >= 0; i--) {
         if (c->output_dirty[i] && SetConsoleMode(c->outputs[i], c->output_modes[i]))
             c->output_dirty[i] = false;
     }
@@ -1432,10 +1441,8 @@ static void procsub_worker(void *ud)
             }
         }
         if (ps->for_read && !procsub_stopped(ps)) (void)FlushFileBuffers(ps->pipe);
-        (void)DisconnectNamedPipe(ps->pipe);
     }
-    /* 管道句柄由工作线程独占关闭；关闭方只取消线程同步 I/O，
-     * overlapped 请求由等待 abort_event 的工作线程自行取消并收尾。 */
+    /* 单实例命名管道不调用 DisconnectNamedPipe，直接关闭服务端句柄使客户端获得标准 EOF (ERROR_BROKEN_PIPE)。 */
     CloseHandle(ps->pipe); ps->pipe = INVALID_HANDLE_VALUE;
     bw_fd_release(ps->pump); ps->pump = NULL;
     if (reg) bw_cancel_unregister_thread(ps->cancel);
