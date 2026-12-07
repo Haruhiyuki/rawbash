@@ -582,13 +582,16 @@ static void test_bwtools(void)
     SetEnvironmentVariableW(L"BW_TEST_BIN", NULL);
 }
 
-static int setup(void)
+static int setup(int argc, char **argv)
 {
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, BASH_EXE_PATH, -1,
+    const char *bash_arg = argc >= 4 ? argv[1] : BASH_EXE_PATH;
+    const char *probe_arg = argc >= 4 ? argv[2] : PROBE_EXE_PATH;
+    const char *tools_arg = argc >= 4 ? argv[3] : BWTOOLS_EXE_PATH;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bash_arg, -1,
                              bash_path, (int)COUNT(bash_path)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, PROBE_EXE_PATH, -1,
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, probe_arg, -1,
                              probe_path, (int)COUNT(probe_path)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, BWTOOLS_EXE_PATH, -1,
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tools_arg, -1,
                              bwtools_path, (int)COUNT(bwtools_path))) return 0;
     wchar_t temp[MAX_PATH], unique[MAX_PATH];
     DWORD length = GetTempPathW(MAX_PATH, temp);
@@ -619,9 +622,9 @@ static void cleanup(void)
     if (!RemoveDirectoryW(workspace)) report("清理临时目录", win_error("RemoveDirectoryW"));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    if (!setup()) { win_error("初始化 Win32 端到端测试"); return 1; }
+    if (!setup(argc, argv)) { win_error("初始化 Win32 端到端测试"); return 1; }
     test_argv();
     test_environment();
     test_redirections();
