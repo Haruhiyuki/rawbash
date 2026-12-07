@@ -1,6 +1,6 @@
 ---
 name: rawbash
-description: Use rawbash — native Windows GNU Bash 5.2 (rawbash.exe) and its 28 Win32-native companion utilities (bwtools) — on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
+description: Use rawbash - native Windows GNU Bash 5.2 (rawbash.exe) and its 28 Win32-native companion utilities (bwtools) - on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
 ---
 
 # rawbash (Native Windows GNU Bash 5.2)
@@ -14,14 +14,37 @@ Prefer `rawbash` (avoids colliding with `C:\Windows\System32\bash.exe` WSL stubs
 - Standard Unix-style text/file workflows (`find`, `grep`, `sed`, `diff`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `seq`, `ls`, `rm`, `cp`, `mv`, `mkdir`, `mktemp`, `realpath`, `tee`);
 - Process substitution (`diff <(sort a.txt) <(sort b.txt)`), heredocs, and `git` automation.
 
-Invoke `rawbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\rawbash\bin\rawbash.exe"` (or `"$env:LOCALAPPDATA\rawbash\bin\rawbash.exe"` in PowerShell).
+Invoke `rawbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\rawbash\bin\rawbash.exe"` (or `& "$env:LOCALAPPDATA\rawbash\bin\rawbash.exe"` in PowerShell).
+
+## Invoking from Windows PowerShell 5.1
+
+Set both encodings in each PowerShell process before invoking rawbash. PowerShell decodes native stdout using `[Console]::OutputEncoding` and encodes piped stdin using `$OutputEncoding` (ASCII by default in 5.1).
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
+rawbash -c 'git status --short'
+
+# Quote-heavy single line (double single quotes inside a PS single-quoted string)
+'printf ''%s\n'' "a b"' | rawbash -s
+
+# Multi-line script: start the closing delimiter in column 1
+@'
+name="a b"
+printf '%s\n' "$name"
+'@ | rawbash -euo pipefail -s
+```
+
+Use `-c` for simple commands and a single-quoted string or here-string piped to `-s` for Bash scripts containing nested quotes or `$` expansions. This bypasses PowerShell 5.1's native argument quoting. rawbash parses CRLF script input directly, so no newline conversion or `igncr` is needed.
+
+For scripts that need stdin for data, use a script file. Keep binary pipelines and redirections inside rawbash. When reading UTF-8 files in PowerShell 5.1, use `Get-Content -LiteralPath $path -Encoding UTF8`.
 
 ## Critical Rules (Unlike Git Bash / MSYS2)
 
-1. **Zero path rewriting — never use `/c/Users/...`:**
+1. **Zero path rewriting - never use `/c/Users/...`:**
    - Use standard relative paths (`src/app.ts`) or native Windows paths (`C:/Users/...` or `C:\Users\...`).
    - Flags and slash arguments (`/F`, `/c`, `/api/v1`) are passed untouched to external executables.
    - `/dev/null` maps to `NUL` **only** as a redirection target (`>/dev/null 2>&1`).
+   - `bwtools` treats `tee /dev/stderr` and `tee /dev/stdout` as file paths. Use Bash redirection `>&2` for stderr and normal stdout for stdout.
 2. **Tool precedence:**
    - The 28 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
    - Every `bwtools` utility supports `--help` and standard exit codes.
