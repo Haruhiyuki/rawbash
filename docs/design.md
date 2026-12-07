@@ -14,7 +14,7 @@ This document records the core invariants, Win32 implementation choices, and exp
 ### Process Spawning & Command-Line Encoding (`src/pal/bw_pal_codec.c`, `src/pal/win32/`)
 
 - **Native executables (`.exe` / `.com`)**: resolved to an absolute path passed via `lpApplicationName`. UTF-16 command lines are encoded with the exact inverse of MSVC/UCRT argv parsing (empty arguments as `""`, embedded quotes, `2n` backslash doubling before quotes and at closing quotes, Unicode). Enforces the 32,767 UTF-16 code-unit limit before spawning.
-- **Batch wrappers (`.bat` / `.cmd`)**: executed via `%SystemRoot%\System32\cmd.exe /d /v:off /s /c`. Path validation permits parentheses so standard paths such as `C:\Program Files (x86)\...` work; caller arguments reject control characters and `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) and enforce the 8,191-character limit before spawning.
+- **Batch wrappers (`.bat` / `.cmd`)**: executed via `%SystemRoot%\System32\cmd.exe /d /v:off /s /c`. Path validation permits parentheses so standard paths such as `C:\Program Files (x86)\...` work; caller arguments reject control characters (except horizontal tab `\t`, which is quoted) and `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) and enforce the 8,191-character limit before spawning.
 - **Shebang scripts (`#!`)**: parsed in the PAL and dispatched to the resolved interpreter without relying on file associations.
 
 ### Job Object Process-Tree Ownership
@@ -32,14 +32,14 @@ This document records the core invariants, Win32 implementation choices, and exp
 
 ### Subshells, Pipelines, Jobs & Cancellation (Without `fork()`)
 
-- Subshells clone `ShellContext` state (copy-on-write/refcounted variable maps, virtual FD refs, cwd, options) and run in worker threads.
+- Subshells clone `ShellContext` state (deep-copying shell variables and arrays via `bw_vars_clone`, while retaining refcounted virtual FD handles, ASTs, and Job/process references) and run in worker threads.
 - Pipelines launch all stages concurrently, release coordinator copies of intermediate pipe ends before waiting, and record `PIPESTATUS` and `pipefail`.
 - Cancellation never calls `TerminateThread`: blocking I/O registers a `BwCancelToken` and wakes via `CancelSynchronousIo` or waitable events.
 - Background jobs (`&`) track per-shell ownership (`owner_id`) and hold direct `BwProc` references so `kill %job` signals the exact handle without PID-reuse races. `kill -0` uses `WaitForSingleObject(h, 0)` on `SYNCHRONIZE` handles rather than `GetExitCodeProcess == STILL_ACTIVE` (which collides with exit code 259).
 
 ### Process Substitution (`<(cmd)` / `>(cmd)`)
 
-- **Windows**: creates a single-instance Named Pipe (`\\.\pipe\bash-win-<pid>-<seq>-<64bit-random>`) with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit DACL granting access only to the current process's `TokenUser` SID. Client opens enforce `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`.
+- **Windows**: creates a single-instance Named Pipe (`\\.\pipe\bash-win-<r|w>-<pid>-<seq>-<64bit-random>`) with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit DACL granting access only to the current process's `TokenUser` SID. Client opens enforce `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. `bw_pal_stat` uses `NMPWAIT_NOWAIT` for non-blocking cross-process liveness checks and reports accurate read/write direction.
 - **Internal pumping**: the subshell always writes/reads a synchronous anonymous pipe while an overlapped pump thread bridges to the Named Pipe, preventing child processes from inheriting overlapped handles and allowing immediate abort when an endpoint is never opened (e.g., `echo <(echo hi)`).
 - **Lifecycle**: endpoints are scoped to their enclosing command. Normal `>(cmd)` completion drains buffered bytes before signalling EOF. Persisting a process substitution across commands via `exec 3< <(cmd)` is rejected.
 
@@ -65,5 +65,5 @@ This document records the core invariants, Win32 implementation choices, and exp
 
 ## 4. Verification Matrix
 
-- **macOS / Linux (`BASHWIN_ENABLE_ASAN=ON`)**: 20 CTest targets covering base structures, Win32 codec algorithms, POSIX PAL, lexer/parser, expander, line editor, runtime, CLI builtins, all 28 `bwtools` commands, and 82 GNU Bash differential tests.
+- **macOS / Linux (`BASHWIN_ENABLE_ASAN=ON`)**: 19 C unit/CLI test targets covering base structures, Win32 codec algorithms, POSIX PAL, lexer/parser, expander, line editor, runtime, CLI builtins, and all 28 `bwtools` commands; plus `difftest_gnu_bash` (82 differential cases, registered when GNU Bash 5+ is present on `PATH`, verified against GNU Bash 5.2). Run `ctest --test-dir build-host -N` to confirm `difftest_gnu_bash` is registered.
 - **Windows (`windows-latest` CI — MSVC + MinGW UCRT64)**: native unit suites, `tests/win32/test_win32_e2e.c` (ConPTY, Job Object tree kill, probe E2E), and automated PE import-table whitelist enforcement (`kernel32.dll`, `advapi32.dll`, `msvcrt.dll`, `ucrtbase.dll`, `api-ms-win-crt-*.dll`).

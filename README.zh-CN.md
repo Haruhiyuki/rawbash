@@ -8,8 +8,8 @@
 
 | 产物 | 体积（x86_64, stripped） | 说明 |
 |---|---|---|
-| `bash.exe` | ~316 KB | GNU Bash 5.2 兼容 Shell，含 38 个内建命令与交互行编辑器 |
-| `bwtools.exe` | ~241 KB | 可选单文件多调用工具包，包含 28 个常用 POSIX 命令 |
+| `bash.exe` | ~322 KB | GNU Bash 5.2 兼容 Shell，含 38 个内建命令与交互行编辑器 |
+| `bwtools.exe` | ~217 KB | 可选单文件多调用工具包，包含 28 个常用 POSIX 命令 |
 
 ## 设计出发点
 
@@ -70,9 +70,9 @@ $env:PATH = "$env:PATH;C:\tools\bwtools-bin"
 - **不支持 `Ctrl+Z` / `SIGTSTP` 挂起与 `fg`/`bg`**：Windows 内核没有与 POSIX 终端作业挂起等价的安全机制。
 - **不保留脱离 Shell 的孤儿后台进程**：因启用 Job Object `KILL_ON_JOB_CLOSE`，`bash.exe` 退出时其拉起的子进程树会一并终止。
 - **不向外部进程注入高位 FD 3+**：Shell 内部高位 FD（如 `exec 3>file`、`cmd >&3`）正常工作，但不伪造外部 UCRT 程序的 C fd 3。
-- **`.bat`/`.cmd` 保守参数校验**：批处理路径允许包含括号（如 `Program Files (x86)`），但参数若含 `cmd.exe` 元字符（`" % ! ^ & | < > ( )` 或控制字符）会在启动前直接报错，防止批处理二次解析注入。
+- **`.bat`/`.cmd` 保守参数校验**：批处理路径允许包含括号（如 `Program Files (x86)`），但参数若含 `cmd.exe` 元字符（`" % ! ^ & | < > ( )`）或控制字符（水平制表符 `\t` 除外）会在启动前直接报错，防止批处理二次解析注入。
 - **进程替换生命周期限定在所属命令内**：不支持通过 `exec 3< <(cmd)` 将进程替换通道持久化跨命令使用。
-- **不打包第三方工具**：`git`、`rg`、`jq`、`python`、`node` 由用户 `PATH` 提供；Windows 10 1809+ 的 `System32` 已自带 `curl.exe`、`tar.exe`、`ssh.exe`。
+- **不打包第三方工具**：`git`、`rg`、`jq`、`python`、`node` 由用户 `PATH` 提供；Windows 10 1809+ 的 `System32` 自带 `curl.exe` 与 `tar.exe`，安装 Windows OpenSSH Client 可选功能（`System32\OpenSSH`）后 `ssh.exe` 可直接通过 `PATH` 调用。
 
 ## 构建与测试
 
@@ -94,7 +94,7 @@ cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 ```
 
-包含 20 组 CTest 测试套件及 82 项与 GNU Bash 逐字节比对的差分用例（`tests/difftest/run_difftest.sh`）。
+包含 19 组 C 单元/CLI 测试套件；当环境中存在 GNU Bash 5+ 时（已针对 GNU Bash 5.2 验证；macOS 需通过 Homebrew 安装 `bash`，系统自带 `/bin/bash` 为 3.2），还会自动注册 `difftest_gnu_bash`（82 项差分用例，`tests/difftest/run_difftest.sh`）。可通过 `ctest --test-dir build-host -N` 确认差分套件已注册。
 
 ### macOS / Linux 交叉编译 Windows x86_64（MinGW-w64）
 

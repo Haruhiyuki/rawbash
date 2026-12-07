@@ -1,4 +1,5 @@
-/* Unicode 15.1.0 BMP 简单大写映射；按 UTF-16 码元比较，不进行多字符扩展。 */
+/* Unicode 15.1.0 BMP 简单大写映射（Derived from Unicode Character Database 15.1.0 UnicodeData.txt, Simple_Uppercase_Mapping, BMP 0x0000..0xFFFF）；
+ * 按 UTF-16 码元比较，不进行多字符扩展。上游数据遵循 Unicode License v3（见根目录 LICENSE）。 */
     {0x0061, 0x0041},
     {0x0062, 0x0042},
     {0x0063, 0x0043},

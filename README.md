@@ -8,8 +8,8 @@ No WSL, no Cygwin, no MSYS2 runtime, and no third-party DLLs. Both stripped x86_
 
 | Binary | Size (x86_64, stripped) | Scope |
 |---|---|---|
-| `bash.exe` | ~316 KB | GNU Bash 5.2 compatible shell, 38 builtins, interactive line editor |
-| `bwtools.exe` | ~241 KB | Optional decoupled multicall toolkit with 28 core POSIX utilities |
+| `bash.exe` | ~322 KB | GNU Bash 5.2 compatible shell, 38 builtins, interactive line editor |
+| `bwtools.exe` | ~217 KB | Optional decoupled multicall toolkit with 28 core POSIX utilities |
 
 ## Why
 
@@ -70,9 +70,9 @@ See [docs/reference.md](docs/reference.md) for the full command and keybinding r
 - **No `Ctrl+Z` / `SIGTSTP` job suspension (`fg`/`bg`)** — Windows has no safe equivalent to POSIX terminal job suspension.
 - **No detached daemons surviving shell exit** — Job Object `KILL_ON_JOB_CLOSE` terminates the child process tree when `bash.exe` exits.
 - **No external FD 3+ inheritance** — shell-internal high FDs (`exec 3>file`, `cmd >&3`) work, but arbitrary C FD numbers >= 3 are not injected into external UCRT processes.
-- **Conservative `.bat`/`.cmd` argument validation** — batch paths may contain parentheses (e.g. `Program Files (x86)`), while arguments containing `cmd.exe` metacharacters (`" % ! ^ & | < > ( )` or control chars) are rejected before launch to prevent batch command injection.
+- **Conservative `.bat`/`.cmd` argument validation** — batch paths may contain parentheses (e.g. `Program Files (x86)`), while arguments containing `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) or control characters (other than horizontal tab `\t`) are rejected before launch to prevent batch command injection.
 - **Scoped process substitution** — `<(cmd)` / `>(cmd)` are scoped to their enclosing command; persisting them across commands via `exec 3< <(cmd)` is rejected.
-- **No bundled third-party tools** — tools like `git`, `rg`, `jq`, `python`, `node` come from your `PATH`. Windows 10 1809+ already ships `curl.exe`, `tar.exe`, and `ssh.exe` in `System32`.
+- **No bundled third-party tools** — tools like `git`, `rg`, `jq`, `python`, `node` come from your `PATH`. Windows 10 1809+ ships `curl.exe` and `tar.exe` in `System32`; `ssh.exe` is available via `PATH` when the Windows OpenSSH Client optional feature (`System32\OpenSSH`) is installed.
 
 ## Building & Testing
 
@@ -94,7 +94,7 @@ cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 ```
 
-This runs 20 CTest suites including 82 differential cases against GNU Bash (`tests/difftest/run_difftest.sh`).
+This runs 19 C unit/CLI suites, plus `difftest_gnu_bash` (82 differential cases against GNU Bash in `tests/difftest/run_difftest.sh`) when GNU Bash 5+ is available (verified against GNU Bash 5.2; on macOS install Homebrew `bash` since `/bin/bash` is 3.2). Check `ctest --test-dir build-host -N` to confirm `difftest_gnu_bash` is registered.
 
 ### Cross-compiling Windows x86_64 from macOS / Linux (MinGW-w64)
 
