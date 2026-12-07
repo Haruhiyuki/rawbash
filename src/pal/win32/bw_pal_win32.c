@@ -11,6 +11,17 @@
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
 #define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
 #endif
+#ifndef FILE_DISPOSITION_FLAG_DELETE
+#define FILE_DISPOSITION_FLAG_DELETE 0x00000001u
+#endif
+#ifndef FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+#define FILE_DISPOSITION_FLAG_POSIX_SEMANTICS 0x00000002u
+#endif
+#ifndef FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+#define FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE 0x00000010u
+#endif
+typedef struct { ULONG Flags; } BwFileDispositionInfoEx;
+enum { BW_FILE_DISPOSITION_EX_CLASS = 21 };
 
 struct BwFd { HANDLE h; volatile LONG refs; bool procsub_peer; };
 typedef struct CancelEntry { HANDLE thread; BwCancelToken *token; struct CancelEntry *next; } CancelEntry;
@@ -138,28 +149,40 @@ bool bw_pal_getcwd(BwStrBuf *out)
 /* 仅允许严格格式的端点；shell 重定向还必须匹配本进程登记项。 */
 typedef struct ProcSubEndpoint {
     char path[128];
+    bool for_read;
     struct ProcSubEndpoint *next;
 } ProcSubEndpoint;
 static SRWLOCK procsub_lock = SRWLOCK_INIT;
 static ProcSubEndpoint *procsub_endpoints;
-static bool procsub_registered_locked(const char *path)
+static bool procsub_lookup_locked(const char *path, bool *out_for_read)
 {
-    for (ProcSubEndpoint *p = procsub_endpoints; p; p = p->next)
-        if (!strcmp(path, p->path)) return true;
+    for (ProcSubEndpoint *p = procsub_endpoints; p; p = p->next) {
+        if (!strcmp(path, p->path)) {
+            if (out_for_read) *out_for_read = p->for_read;
+            return true;
+        }
+    }
     return false;
 }
-static bool procsub_registered(const char *path)
+static bool procsub_registered_locked(const char *path)
+{
+    return procsub_lookup_locked(path, NULL);
+}
+static bool procsub_lookup(const char *path, bool *out_for_read)
 {
     AcquireSRWLockShared(&procsub_lock);
-    bool found = procsub_registered_locked(path);
+    bool found = procsub_lookup_locked(path, out_for_read);
     ReleaseSRWLockShared(&procsub_lock);
     return found;
 }
-static bool procsub_path(const char *path)
+static bool procsub_path_dir(const char *path, bool *out_for_read)
 {
     const char prefix[] = "\\\\.\\pipe\\bash-win-";
     if (strncmp(path, prefix, sizeof(prefix) - 1)) return false;
     const char *p = path + sizeof(prefix) - 1;
+    if ((*p != 'r' && *p != 'w') || p[1] != '-') return false;
+    bool for_read = (*p == 'r');
+    p += 2;
     for (int i = 0; i < 2; ++i) {
         if (*p < '0' || *p > '9') return false;
         while (*p >= '0' && *p <= '9') ++p;
@@ -169,7 +192,12 @@ static bool procsub_path(const char *path)
     for (; *p; ++p)
         if (!(*p >= '0' && *p <= '9') && !(*p >= 'a' && *p <= 'f') &&
             !(*p >= 'A' && *p <= 'F')) return false;
+    if (out_for_read) *out_for_read = for_read;
     return true;
+}
+static bool procsub_path(const char *path)
+{
+    return procsub_path_dir(path, NULL);
 }
 static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool map_dev_null, int *out_err)
 {
@@ -565,14 +593,17 @@ static bool access_file(const wchar_t *p, DWORD access, DWORD flags)
 bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
 {
     memset(out, 0, sizeof(*out));
-    if (path && procsub_path(path)) {
-        if (!procsub_registered(path)) {
+    bool for_read = false;
+    if (path && procsub_path_dir(path, &for_read)) {
+        if (!procsub_lookup(path, &for_read)) {
             wchar_t *w = wide(path);
-            bool alive = w && (WaitNamedPipeW(w, 0) || GetLastError() == ERROR_SEM_TIMEOUT);
+            bool alive = w && (WaitNamedPipeW(w, NMPWAIT_NOWAIT) || GetLastError() == ERROR_SEM_TIMEOUT);
             free(w);
             if (!alive) return false;
         }
-        out->exists = out->readable = out->writable = true;
+        out->exists = true;
+        out->readable = for_read;
+        out->writable = !for_read;
         return true;
     }
     wchar_t *p = wide_path(cwd, path, NULL); if (!p) return false;
@@ -631,6 +662,41 @@ bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err)
     err(out_err, ok ? 0 : winerr(e));
     return ok != FALSE;
 }
+/* 优先使用 FileDispositionInfoEx 忽略只读属性并按 POSIX 语义解除链接，避免改写外部硬链接的只读元数据。 */
+static int delete_locked_handle(HANDLE h, bool force, DWORD attrs)
+{
+    if (force) {
+        BwFileDispositionInfoEx ex = {
+            FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+            FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        };
+        if (SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)BW_FILE_DISPOSITION_EX_CLASS, &ex, sizeof(ex)))
+            return 0;
+        DWORD last = GetLastError();
+        if (last == ERROR_INVALID_PARAMETER || last == ERROR_INVALID_FUNCTION || last == ERROR_NOT_SUPPORTED) {
+            ex.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+            if (SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)BW_FILE_DISPOSITION_EX_CLASS, &ex, sizeof(ex)))
+                return 0;
+            last = GetLastError();
+        }
+        if (last != ERROR_INVALID_PARAMETER && last != ERROR_INVALID_FUNCTION &&
+            last != ERROR_NOT_SUPPORTED && last != ERROR_CALL_NOT_IMPLEMENTED) {
+            return winerr(last);
+        }
+        /* 旧文件系统（如 FAT32/SMB）不支持 FileDispositionInfoEx 时，退回清除只读属性再删除。 */
+        if (attrs & FILE_ATTRIBUTE_READONLY) {
+            FILE_BASIC_INFO basic;
+            if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
+                return winerr(GetLastError());
+            basic.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+            if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+            if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic)))
+                return winerr(GetLastError());
+        }
+    }
+    FILE_DISPOSITION_INFO disposition = {TRUE};
+    return SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition)) ? 0 : winerr(GetLastError());
+}
 bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *out_err)
 {
     if (!path || !*path) { err(out_err, EINVAL); return false; }
@@ -646,12 +712,34 @@ bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *
         if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
             free(p); err(out_err, EISDIR); return false;
         }
+        if (force_readonly && (attr & FILE_ATTRIBUTE_READONLY) != 0) {
+            HANDLE h = CreateFileW(p, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            if (valid_handle(h)) {
+                int e = delete_locked_handle(h, true, attr);
+                CloseHandle(h);
+                free(p); err(out_err, e); return e == 0;
+            }
+        }
         BOOL ok = RemoveDirectoryW(p);
         DWORD e = ok ? ERROR_SUCCESS : GetLastError();
         free(p); err(out_err, ok ? 0 : winerr(e)); return ok != FALSE;
     }
     if (force_readonly && (attr & FILE_ATTRIBUTE_READONLY) != 0) {
-        (void)SetFileAttributesW(p, attr & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+        HANDLE h = CreateFileW(p, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (!valid_handle(h) && GetLastError() == ERROR_ACCESS_DENIED) {
+            h = CreateFileW(p, DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        }
+        if (valid_handle(h)) {
+            int e = delete_locked_handle(h, true, attr);
+            CloseHandle(h);
+            free(p); err(out_err, e); return e == 0;
+        }
     }
     BOOL ok = DeleteFileW(p);
     DWORD e = ok ? ERROR_SUCCESS : GetLastError();
@@ -664,6 +752,10 @@ bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, 
     if (!p) return false;
     HANDLE h = CreateFileW(p, DELETE|FILE_READ_ATTRIBUTES|(force_readonly ? FILE_WRITE_ATTRIBUTES : 0),
         FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (!valid_handle(h) && force_readonly && GetLastError() == ERROR_ACCESS_DENIED) {
+        h = CreateFileW(p, DELETE|FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    }
     free(p);
     if (!valid_handle(h)) { err(out_err, winerr(GetLastError())); return false; }
     BwFd view = {h, 1, false};
@@ -672,19 +764,7 @@ bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, 
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
     else if ((info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
              !bw_fd_same_file(expected, &view)) e = EAGAIN;
-    else if (force_readonly && (info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
-        FILE_BASIC_INFO basic;
-        if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
-        else {
-            basic.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
-            if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
-        }
-    }
-    if (!e) {
-        FILE_DISPOSITION_INFO disposition = {TRUE};
-        if (!SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) e = winerr(GetLastError());
-    }
+    else e = delete_locked_handle(h, force_readonly, info.FileAttributes);
     CloseHandle(h);
     err(out_err, e); return e == 0;
 }
@@ -759,8 +839,16 @@ static bool remove_locked(const char *cwd, const char *path, const char *display
     DWORD base_access = DELETE|FILE_READ_ATTRIBUTES|(force ? FILE_WRITE_ATTRIBUTES : 0);
     HANDLE h = CreateFileW(p, FILE_LIST_DIRECTORY|base_access,
         FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (!valid_handle(h) && force && GetLastError() == ERROR_ACCESS_DENIED) {
+        h = CreateFileW(p, FILE_LIST_DIRECTORY|DELETE|FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
     if (!valid_handle(h) && GetLastError() == ERROR_ACCESS_DENIED) {
         h = CreateFileW(p, base_access,
+            FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
+    if (!valid_handle(h) && force && GetLastError() == ERROR_ACCESS_DENIED) {
+        h = CreateFileW(p, DELETE|FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     }
     free(p);
@@ -771,20 +859,10 @@ static bool remove_locked(const char *cwd, const char *path, const char *display
     FILE_ATTRIBUTE_TAG_INFO info;
     int e = 0;
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
-    else if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        e = remove_locked_children(h, cwd, display, force, depth, cb, ud);
-    } else if (force && (info.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
-        FILE_BASIC_INFO basic;
-        if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
-        else {
-            basic.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
-            if (!basic.FileAttributes) basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-            if (!SetFileInformationByHandle(h, FileBasicInfo, &basic, sizeof(basic))) e = winerr(GetLastError());
-        }
-    }
-    if (!e) {
-        FILE_DISPOSITION_INFO disposition = {TRUE};
-        if (!SetFileInformationByHandle(h, FileDispositionInfo, &disposition, sizeof(disposition))) e = winerr(GetLastError());
+    else {
+        if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            e = remove_locked_children(h, cwd, display, force, depth, cb, ud);
+        if (!e) e = delete_locked_handle(h, force, info.FileAttributes);
     }
     CloseHandle(h);
     if (!e && cb) cb(display, ud);
@@ -1496,7 +1574,8 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     wchar_t name[128];
     uint64_t nonce;
     if (!SystemFunction036(&nonce, sizeof(nonce))) { e = EIO; goto fail; }
-    int name_len = swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\bash-win-%lu-%lu-%016llx",
+    int name_len = swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\bash-win-%lc-%lu-%lu-%016llx",
+        for_read ? L'r' : L'w',
         (unsigned long)GetCurrentProcessId(), (unsigned long)InterlockedIncrement(&serial),
         (unsigned long long)nonce);
     if (name_len <= 0 || (size_t)name_len >= sizeof(name)/sizeof(*name)) { e = EIO; goto fail; }
@@ -1517,6 +1596,7 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     ps->thread = bw_thread_spawn(procsub_worker, ps);
     if (!ps->thread) { e = EAGAIN; goto fail; }
     memcpy(ps->endpoint.path, out_path->data, out_path->len + 1);
+    ps->endpoint.for_read = for_read;
     AcquireSRWLockExclusive(&procsub_lock);
     ps->endpoint.next = procsub_endpoints;
     procsub_endpoints = &ps->endpoint;

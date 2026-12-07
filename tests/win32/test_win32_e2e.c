@@ -453,7 +453,7 @@ static void test_conpty(void)
     PROCESS_INFORMATION pi = {0};
     ConsoleReader reader = {0};
     SIZE_T size = 0;
-    int initialized = 0, lock_init = 0, ok = 0;
+    int initialized = 0, lock_init = 0, ok = 0, prompt_seen = 0;
     DWORD status = 1;
     wchar_t *command = make_command(NULL);
     if (!command || !CreatePipe(&input_read, &input_write, NULL, 0) ||
@@ -487,14 +487,14 @@ static void test_conpty(void)
     /* 等待 bash.exe 打印首个提示符，避免 Windows 11 ConPTY 初始化阶段丢失提前写入的按键。 */
     ULONGLONG start_deadline = GetTickCount64() + 5000;
     while (GetTickCount64() < start_deadline) {
-        int ready = 0;
         EnterCriticalSection(&reader.lock);
-        ready = strstr(reader.output.bytes, "test>") != NULL;
+        prompt_seen = strstr(reader.output.bytes, "test>") != NULL;
         LeaveCriticalSection(&reader.lock);
-        if (ready || WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) break;
+        if (prompt_seen || WaitForSingleObject(pi.hProcess, 0) != WAIT_TIMEOUT) break;
         Sleep(15);
     }
-    const char cmd1[] = "echo CONPTY_OK\r\n";
+    if (!prompt_seen) goto done;
+    const char cmd1[] = "case $- in *i*) echo CONPTY_OK;; esac\r\n";
     DWORD written = 0;
     if (!WriteFile(input_write, cmd1, sizeof(cmd1) - 1, &written, NULL) ||
         written != sizeof(cmd1) - 1) goto done;
@@ -540,9 +540,9 @@ done:
     if (initialized) DeleteProcThreadAttributeList(si.lpAttributeList);
     free(si.lpAttributeList);
     free(command);
-    ok = ok && reader.ok && console_has_marker(&reader.output);
-    if (!ok) fprintf(stderr, "ConPTY exit=%lu output(%zu)=[%s]\n",
-                     (unsigned long)status, reader.output.length, reader.output.bytes);
+    ok = ok && prompt_seen && reader.ok && console_has_marker(&reader.output);
+    if (!ok) fprintf(stderr, "ConPTY prompt=%d exit=%lu output(%zu)=[%s]\n",
+                     prompt_seen, (unsigned long)status, reader.output.length, reader.output.bytes);
     report("ConPTY 无参数交互及独立输出标记", ok);
 }
 
@@ -624,17 +624,116 @@ static void test_bwtools(void)
     SetEnvironmentVariableW(L"BW_TEST_BIN", NULL);
 }
 
-static int setup(int argc, char **argv)
+static void test_ntfs_rm_and_procsub(void)
 {
-    const char *bash_arg = argc >= 4 ? argv[1] : BASH_EXE_PATH;
-    const char *probe_arg = argc >= 4 ? argv[2] : PROBE_EXE_PATH;
-    const char *tools_arg = argc >= 4 ? argv[3] : BWTOOLS_EXE_PATH;
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bash_arg, -1,
-                             bash_path, (int)COUNT(bash_path)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, probe_arg, -1,
-                             probe_path, (int)COUNT(probe_path)) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tools_arg, -1,
-                             bwtools_path, (int)COUNT(bwtools_path))) return 0;
+    wchar_t tree[MAX_PATH], ro_empty[MAX_PATH], ro_sub[MAX_PATH], ro_file[MAX_PATH], ext_link[MAX_PATH];
+    int ok = path_for(tree, L"ro_tree") &&
+             path_for(ro_empty, L"ro_tree\\ro_empty") &&
+             path_for(ro_sub, L"ro_tree\\ro_sub") &&
+             path_for(ro_file, L"ro_tree\\ro_sub\\ro.txt") &&
+             path_for(ext_link, L"ext_ro.txt") &&
+             CreateDirectoryW(tree, NULL) &&
+             CreateDirectoryW(ro_empty, NULL) &&
+             CreateDirectoryW(ro_sub, NULL);
+    if (ok) {
+        HANDLE f = CreateFileW(ro_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD written = 0;
+        ok = f != INVALID_HANDLE_VALUE && WriteFile(f, "keep", 4, &written, NULL) && written == 4;
+        close_handle(f);
+    }
+    if (ok) {
+        ok = CreateHardLinkW(ext_link, ro_file, NULL) != 0 &&
+             SetFileAttributesW(ro_file, FILE_ATTRIBUTE_READONLY) != 0 &&
+             SetFileAttributesW(ro_empty, FILE_ATTRIBUTE_READONLY) != 0 &&
+             SetFileAttributesW(ro_sub, FILE_ATTRIBUTE_READONLY) != 0 &&
+             SetFileAttributesW(tree, FILE_ATTRIBUTE_READONLY) != 0;
+    }
+    Result r;
+    ok = ok && run_shell(L"\"$BW_TEST_TOOLS\" rm -rf ro_tree", 5000, &r) &&
+         r.status == 0 && r.err.length == 0 &&
+         GetFileAttributesW(tree) == INVALID_FILE_ATTRIBUTES;
+    DWORD ext_attr = ok ? GetFileAttributesW(ext_link) : INVALID_FILE_ATTRIBUTES;
+    ok = ok && ext_attr != INVALID_FILE_ATTRIBUTES && (ext_attr & FILE_ATTRIBUTE_READONLY) != 0;
+    report("NTFS 只读目录递归删除且不破坏外部硬链接只读属性", ok);
+    SetFileAttributesW(ext_link, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(ext_link);
+    SetFileAttributesW(ro_file, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(ro_file);
+    SetFileAttributesW(ro_empty, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(ro_empty);
+    SetFileAttributesW(ro_sub, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(ro_sub);
+    SetFileAttributesW(tree, FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryW(tree);
+
+    expect("进程替换端点读写方向与 stat 权限一致",
+           L"chk() { test -e \"$1\"; e=$?; test -r \"$1\"; r=$?; test -w \"$1\"; w=$?; echo \"$2:$e$r$w\"; }; "
+           L"chk <(echo hi) in; chk >(\"$BW_TEST_TOOLS\" cat >/dev/null) out",
+           0, "in:001\nout:010\n", "");
+}
+
+/* 直接解析 UTF-16 GetCommandLineW，避免在非 UTF-8 活动代码页下窄字符 argv 丢失中文路径。 */
+static int parse_wide_args(const wchar_t *cmd, wchar_t args[4][MAX_PATH])
+{
+    int count = 0;
+    const wchar_t *p = cmd;
+    while (*p && count < 4) {
+        while (*p == L' ' || *p == L'\t') ++p;
+        if (!*p) break;
+        size_t len = 0;
+        int in_quote = 0;
+        while (*p) {
+            if (!in_quote && (*p == L' ' || *p == L'\t')) break;
+            if (*p == L'\\') {
+                size_t bs = 0;
+                while (*p == L'\\') { ++bs; ++p; }
+                if (*p == L'"') {
+                    for (size_t i = 0; i < bs / 2 && len + 1 < MAX_PATH; ++i) args[count][len++] = L'\\';
+                    if (bs % 2) {
+                        if (len + 1 < MAX_PATH) args[count][len++] = L'"';
+                        ++p;
+                    } else {
+                        in_quote = !in_quote;
+                        ++p;
+                    }
+                } else {
+                    for (size_t i = 0; i < bs && len + 1 < MAX_PATH; ++i) args[count][len++] = L'\\';
+                }
+            } else if (*p == L'"') {
+                if (in_quote && p[1] == L'"') {
+                    if (len + 1 < MAX_PATH) args[count][len++] = L'"';
+                    p += 2;
+                } else {
+                    in_quote = !in_quote;
+                    ++p;
+                }
+            } else {
+                if (len + 1 < MAX_PATH) args[count][len++] = *p;
+                ++p;
+            }
+        }
+        args[count][len] = 0;
+        ++count;
+    }
+    return count;
+}
+
+static int setup(void)
+{
+    wchar_t wargs[4][MAX_PATH];
+    int wargc = parse_wide_args(GetCommandLineW(), wargs);
+    if (wargc >= 4) {
+        wcscpy(bash_path, wargs[1]);
+        wcscpy(probe_path, wargs[2]);
+        wcscpy(bwtools_path, wargs[3]);
+    } else if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, BASH_EXE_PATH, -1,
+                                    bash_path, (int)COUNT(bash_path)) ||
+               !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, PROBE_EXE_PATH, -1,
+                                    probe_path, (int)COUNT(probe_path)) ||
+               !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, BWTOOLS_EXE_PATH, -1,
+                                    bwtools_path, (int)COUNT(bwtools_path))) {
+        return 0;
+    }
     wchar_t temp[MAX_PATH], unique[MAX_PATH];
     DWORD length = GetTempPathW(MAX_PATH, temp);
     if (!length || length >= MAX_PATH || !GetTempFileNameW(temp, L"bwe", 0, unique))
@@ -664,9 +763,9 @@ static void cleanup(void)
     if (!RemoveDirectoryW(workspace)) report("清理临时目录", win_error("RemoveDirectoryW"));
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
-    if (!setup(argc, argv)) { win_error("初始化 Win32 端到端测试"); return 1; }
+    if (!setup()) { win_error("初始化 Win32 端到端测试"); return 1; }
     test_argv();
     test_environment();
     test_redirections();
@@ -675,6 +774,7 @@ int main(int argc, char **argv)
     test_pipeline();
     test_conpty();
     test_bwtools();
+    test_ntfs_rm_and_procsub();
     cleanup();
     printf("Win32 E2E FAIL=%u\n", failures);
     return failures ? 1 : 0;

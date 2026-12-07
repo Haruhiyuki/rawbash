@@ -411,6 +411,8 @@ static void complete_mixed_case(BwCompKind kind, const char *prefix, size_t n,
         assert(add("MyTool", false, ctx));
         assert(add("ProgA", false, ctx));
         assert(add("progB", false, ctx));
+        assert(add("FooBar", false, ctx));
+        assert(add("FooBaz", false, ctx));
     } else if (kind == BW_COMP_VAR) {
         assert(add("HOME", false, ctx));
     }
@@ -422,9 +424,11 @@ static void test_case_insensitive_completion(void)
     key_expect(command, COUNT(command), NULL, &opts, "MyTool ");
     const BwKeyEvent command_multi[] = {C('p'), C('r'), K(TAB), K(TAB), K(ENTER)};
     BwStrBuf render = {0};
-    capture_keys(command_multi, COUNT(command_multi), "$ ", NULL, &opts, "Prog", &render);
+    capture_keys(command_multi, COUNT(command_multi), "$ ", NULL, &opts, "prog", &render);
     assert(strstr(render.data, "ProgA  progB"));
     bw_sb_destroy(&render);
+    const BwKeyEvent mixed[] = {C('f'), C('O'), K(TAB), K(ENTER)};
+    key_expect(mixed, COUNT(mixed), NULL, &opts, "fOoBa");
     const BwKeyEvent variable[] = {C('$'), C('h'), C('o'), K(TAB), K(ENTER)};
     key_expect(variable, COUNT(variable), NULL, &opts, "$ho");
     const BwKeyEvent upper_variable[] = {C('$'), C('H'), C('O'), K(TAB), K(ENTER)};

@@ -101,19 +101,74 @@ static bool ar_is_assoc(const char *s,size_t n,void *ud) {
     return e->h->is_assoc_array&&e->h->is_assoc_array(s,n,e->h->userdata);
 }
 static void scalar(Expand *,const BwWord *,BwStrBuf *,bool,bool);
-static int64_t arithmetic(Expand *e,const char *s,size_t n) {
-    int64_t v=0; char msg[128];
-    BwArithHooks h={ar_get,ar_set,ar_is_assoc,e,e->h->nounset};
-    BwArena arena; bw_arena_init(&arena, 4096);
+static bool arithmetic_span(Expand *e, const char *s, size_t n, bool heredoc, BwStrBuf *out)
+{
+    BwArena arena;
+    bw_arena_init(&arena, 4096);
     BwParseResult result = {0};
     BwLex lex = {.arena=&arena, .result=&result, .opts={.max_depth=64}};
+    BwWord *w = bw_lex_span(&lex, s, n, heredoc);
+    if (result.status != BW_PARSE_OK) error(e, BW_EXP_ERR_ARITH, result.err_msg);
+    else scalar(e, w, out, false, false);
+    bw_arena_destroy(&arena);
+    return !e->err;
+}
+
+static bool ar_expand_sub(const char *s, size_t n, BwStrBuf *out, void *ud)
+{
+    return arithmetic_span(ud, s, n, false, out);
+}
+
+static int64_t arithmetic(Expand *e,const char *s,size_t n) {
+    int64_t v=0; char msg[128];
+    BwArithHooks h={ar_get,ar_set,ar_is_assoc,e,e->h->nounset,ar_expand_sub};
     BwStrBuf expanded={0};
-    BwWord *w=bw_lex_span(&lex,s,n,true);
-    if(result.status!=BW_PARSE_OK) error(e,BW_EXP_ERR_ARITH,result.err_msg);
-    else scalar(e,w,&expanded,false,false);
+    /* 关联数组的下标保留原始引号及参数，交给算术求值器按需展开。 */
+    size_t start = 0;
+    for (size_t i = 0; i < n && !e->err;) {
+        if (s[i] == '\\' && i + 1 < n) { i += 2; continue; }
+        if (s[i] == '\'' || s[i] == '"' || s[i] == '`') {
+            char quote = s[i++];
+            while (i < n && s[i] != quote) {
+                if (s[i] == '\\' && quote != '\'' && i + 1 < n) ++i;
+                ++i;
+            }
+            if (i < n) ++i;
+            continue;
+        }
+        if (s[i] == '$' && i + 1 < n && (s[i+1] == '{' || s[i+1] == '(')) {
+            char open = s[i+1], close = open == '{' ? '}' : ')';
+            size_t depth = 1;
+            i += 2;
+            char quote = 0;
+            while (i < n && depth) {
+                char ch = s[i++];
+                if (ch == '\\' && quote != '\'' && i < n) { ++i; continue; }
+                if (quote) {
+                    if (ch == quote) quote = 0;
+                } else if (ch == '\'' || ch == '"' || ch == '`') quote = ch;
+                else if (ch == open) ++depth;
+                else if (ch == close) --depth;
+            }
+            continue;
+        }
+        if (!isalpha((unsigned char)s[i]) && s[i] != '_') { ++i; continue; }
+        size_t name = i++;
+        while (i < n && (isalnum((unsigned char)s[i]) || s[i] == '_')) ++i;
+        size_t bracket = i;
+        while (bracket < n && isspace((unsigned char)s[bracket])) ++bracket;
+        if ((name && (s[name-1] == '$' || isalnum((unsigned char)s[name-1]))) ||
+            bracket == n || s[bracket] != '[' || !ar_is_assoc(s + name, i - name, e)) continue;
+        size_t end = bracket + 1 + bw_arith_subscript_end(s + bracket + 1, n - bracket - 1);
+        if (end == n) break;
+        arithmetic_span(e, s + start, bracket + 1 - start, true, &expanded);
+        checked(e, bw_sb_append(&expanded, s + bracket + 1, end - bracket));
+        start = i = end + 1;
+    }
+    if (!e->err) arithmetic_span(e, s + start, n - start, true, &expanded);
     if(!e->err&&bw_arith_eval(str(&expanded),expanded.len,&h,&v,msg,sizeof msg)!=BW_ARITH_OK)
         error(e,BW_EXP_ERR_ARITH,msg);
-    bw_sb_destroy(&expanded); bw_arena_destroy(&arena);
+    bw_sb_destroy(&expanded);
     return v;
 }
 BwExpandStatus bw_expand_arithmetic(BwSlice expr,const BwExpandHooks *hooks,int64_t *out,char *err,size_t cap) {

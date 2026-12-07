@@ -225,44 +225,174 @@ BwExecResult bw_shell_exec_external(BwShell *sh, const char *const *argv, size_t
 {
     return external(sh, argv, argc, extra, n, 0);
 }
+/* 只从未引用的字面片段识别下标和赋值运算符。 */
+static bool array_key(const BwWord *w, size_t *part, size_t *end, size_t *op_len)
+{
+    if (!w || !w->part_count || w->parts[0].kind != BW_PART_LITERAL ||
+        !w->parts[0].text.len || w->parts[0].text.data[0] != '[') return false;
+    size_t depth = 1;
+    for (size_t i = 0; i < w->part_count; ++i) {
+        const BwWordPart *p = &w->parts[i];
+        if (p->kind != BW_PART_LITERAL) continue;
+        for (size_t j = i == 0 ? 1 : 0; j < p->text.len; ++j) {
+            if (p->text.data[j] == '[') ++depth;
+            else if (p->text.data[j] == ']' && !--depth) {
+                size_t remain = p->text.len - j - 1;
+                const char *op = p->text.data + j + 1;
+                if (remain && op[0] == '=') *op_len = 1;
+                else if (remain >= 2 && op[0] == '+' && op[1] == '=') *op_len = 2;
+                else return false;
+                *part = i; *end = j;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    BwStrBuf key, value;
+    BwStrList fields;
+    int64_t index;
+    bool keyed, append;
+} ArrayElement;
+
+static bool expand_array_key(BwShell *sh, const BwWord *elem, size_t part,
+                             size_t end, size_t op_len, ArrayElement *out)
+{
+    BwWordPart *parts = malloc(elem->part_count * sizeof(*parts));
+    if (!parts) return false;
+    memcpy(parts, elem->parts, elem->part_count * sizeof(*parts));
+    BwWord key = {parts, part + 1, elem->has_quotes};
+    parts[part].text.len = end;
+    ++parts[0].text.data;
+    --parts[0].text.len;
+    bool ok = bw_word(sh, &key, &out->key);
+    parts[part] = elem->parts[part];
+    size_t start = end + 1 + op_len;
+    parts[part].text.data += start;
+    parts[part].text.len -= start;
+    BwWord value = {parts + part, elem->part_count - part, elem->has_quotes};
+    if (ok) ok = bw_word(sh, &value, &out->value);
+    free(parts);
+    out->keyed = true;
+    out->append = op_len == 2;
+    return ok;
+}
+
+static int64_t array_max_index(const BwVar *target)
+{
+    int64_t max = target->value ? 0 : -1;
+    for (const BwArrayItem *it = target->items; it; it = it->next) {
+        int64_t idx = strtoll(it->key, NULL, 10);
+        if (idx > max) max = idx;
+    }
+    return max;
+}
+
+static bool array_store(BwShell *sh, BwVar *target, const char *key, const char *value, bool append)
+{
+    if (!append) return bw_array_set_var(sh, target, key, value);
+    const char *old = !strcmp(key, "0") ? target->value : NULL;
+    for (const BwArrayItem *it = target->items; it; it = it->next)
+        if (!strcmp(it->key, key)) { old = it->value; break; }
+    BwStrBuf combined = {0};
+    bool ok = (!old || bw_sb_append_cstr(&combined, old)) &&
+        bw_sb_append_cstr(&combined, value) && bw_array_set_var(sh, target, key, bw_text(&combined));
+    bw_sb_destroy(&combined);
+    return ok;
+}
+
 static bool array_assignment(BwShell *sh, const BwAssign *a, BwVar *target)
 {
     if (!target || a->subscript) return false;
     unsigned attr = bw_var_attrs(target);
     if (attr & BW_VAR_READONLY) return false;
-    if (!a->append) {
-        if (!bw_array_clear_var(target, (attr & BW_VAR_ASSOC_ARRAY) ? BW_VAR_ASSOC_ARRAY : BW_VAR_INDEXED_ARRAY)) return false;
-    }
+    bool assoc = (attr & BW_VAR_ASSOC_ARRAY) != 0;
+    size_t part, end, op_len;
+    bool alternating = assoc && a->array_count && !array_key(a->array_elems[0], &part, &end, &op_len);
+    ArrayElement *items = calloc(a->array_count ? a->array_count : 1, sizeof(*items));
+    if (!items) return false;
     BwExpandHooks hooks = bw_hooks(sh);
-    for (size_t i = 0; i < a->array_count; ++i) {
+    bool ok = true;
+    /* 所有右值展开完成之前，保留原数组。 */
+    for (size_t i = 0; ok && i < a->array_count; ++i) {
         BwWord *elem = a->array_elems[i];
-        bool keyed = elem && elem->part_count && elem->parts[0].kind == BW_PART_LITERAL &&
-            elem->parts[0].text.len && elem->parts[0].text.data[0] == '[';
-        if (keyed) {
-            BwStrBuf v = {0}; bool ok = bw_word(sh, elem, &v);
-            const char *s = bw_text(&v);
-            const char *end = *s == '[' ? strstr(s, "]=") : NULL;
-            if (ok && end) {
-                char *key = bw_dup(s + 1, (size_t)(end - s - 1));
-                ok = key && bw_array_set_var(sh, target, key, end + 2); free(key);
-            } else if (ok) ok = bw_array_append_var(sh, target, s);
-            bw_sb_destroy(&v); if (!ok) return false;
+        ArrayElement *item = &items[i];
+        if (!alternating && array_key(elem, &part, &end, &op_len)) {
+            ok = expand_array_key(sh, elem, part, end, op_len, item);
+            if (ok && !assoc)
+                ok = bw_arithmetic(sh, (BwSlice){bw_text(&item->key), item->key.len}, &item->index);
+            if (ok && assoc && !item->key.len) {
+                bw_ctx_printf_fd(sh, 2, "bad array subscript\n");
+                ok = false;
+            }
+        } else if (assoc && !alternating) {
+            bw_ctx_printf_fd(sh, 2, "must use subscript when assigning associative array\n");
+            ok = false;
         } else {
-            BwStrList fields = {0}; char msg[256];
-            BwExpandStatus st = bw_expand_words(&elem, 1, &hooks, &fields, msg, sizeof(msg));
+            char msg[256];
+            BwExpandStatus st = bw_expand_words(&elem, 1, &hooks, &item->fields, msg, sizeof(msg));
             if (st != BW_EXP_OK) {
                 if (st == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
                 bw_ctx_printf_fd(sh, 2, "%s\n", msg);
-                bw_strlist_destroy(&fields); return false;
+                ok = false;
             }
-            bool ok = true;
-            for (size_t j = 0; ok && j < fields.count; ++j)
-                ok = bw_array_append_var(sh, target, fields.items[j]);
-            bw_strlist_destroy(&fields);
-            if (!ok) return false;
         }
     }
-    return true;
+    int64_t max = a->append && !assoc ? array_max_index(target) : -1;
+    int64_t next_idx = max == INT64_MAX ? -1 : max + 1;
+    if (ok && !a->append)
+        ok = bw_array_clear_var(target, assoc ? BW_VAR_ASSOC_ARRAY : BW_VAR_INDEXED_ARRAY);
+    const char *pending = NULL;
+    for (size_t i = 0; ok && i < a->array_count; ++i) {
+        ArrayElement *item = &items[i];
+        if (item->keyed) {
+            const char *key = bw_text(&item->key);
+            char buf[32];
+            if (!assoc) {
+                int64_t idx = item->index;
+                if (idx < 0) {
+                    if (max == INT64_MAX) { ok = false; break; }
+                    idx += max + 1;
+                }
+                if (idx < 0) { ok = false; break; }
+                snprintf(buf, sizeof(buf), "%lld", (long long)idx);
+                key = buf;
+                next_idx = idx == INT64_MAX ? -1 : idx + 1;
+                if (idx > max) max = idx;
+            }
+            ok = array_store(sh, target, key, bw_text(&item->value), item->append);
+        } else for (size_t j = 0; ok && j < item->fields.count; ++j) {
+            const char *field = item->fields.items[j];
+            if (assoc) {
+                if (!pending) pending = field;
+                else {
+                    if (*pending) ok = bw_array_set_var(sh, target, pending, field);
+                    else bw_ctx_printf_fd(sh, 2, "bad array subscript\n");
+                    pending = NULL;
+                }
+            } else {
+                if (next_idx < 0) { ok = false; break; }
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%lld", (long long)next_idx);
+                ok = bw_array_set_var(sh, target, buf, field);
+                if (next_idx > max) max = next_idx;
+                next_idx = next_idx == INT64_MAX ? -1 : next_idx + 1;
+            }
+        }
+    }
+    if (ok && pending) {
+        if (*pending) ok = bw_array_set_var(sh, target, pending, "");
+        else bw_ctx_printf_fd(sh, 2, "bad array subscript\n");
+    }
+    for (size_t i = 0; i < a->array_count; ++i) {
+        bw_sb_destroy(&items[i].key);
+        bw_sb_destroy(&items[i].value);
+        bw_strlist_destroy(&items[i].fields);
+    }
+    free(items);
+    return ok;
 }
 static bool assignment(BwShell *sh, const BwAssign *a)
 {

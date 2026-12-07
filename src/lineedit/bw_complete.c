@@ -212,7 +212,9 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
     /* 公共前缀不得截断多字节字符。 */
     while (common && ((unsigned char)c.items[0].text[common] & 0xc0) == 0x80) common--;
     if (count == 1 || common > prefix.len) {
-        if (!escaped_append(&replacement, c.items[0].text, common, kind == BW_COMP_VAR)) goto done;
+        size_t offset = count > 1 && c.icase ? prefix.len : 0;
+        if (offset && !escaped_append(&replacement, prefix.data, offset, false)) goto done;
+        if (!escaped_append(&replacement, c.items[0].text + offset, common - offset, kind == BW_COMP_VAR)) goto done;
         if (count == 1) {
             if (c.items[0].dir) {
                 if (!common || c.items[0].text[common-1] != '/')

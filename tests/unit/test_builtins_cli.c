@@ -154,13 +154,41 @@ int main(int argc,char **argv)
     capture(sh,"printf -v x '%04d:%-5.2s' 7 abc; echo \"$x\"; printf '%s\\n' a b","0007:ab   \na\nb\n",0);
     capture(sh,"printf 'a\\r\\n' | { IFS= read -r x; printf '%s' \"$x\"; }","a\r",0);
     capture(sh,"declare -a arr; arr=(a b); declare -A map; map[k]=v; unset 'arr[0]'; echo \"${arr[1]}:${map[k]}\"","b:v\n",0);
+    capture(sh,"a=(old); a=(new \"${a[0]}\"); printf '<%s>\\n' \"${a[@]}\"","<new>\n<old>\n",0);
+    capture(sh,"b=(x y); b=(\"${b[@]}\" z); printf '<%s>\\n' \"${b[@]}\"","<x>\n<y>\n<z>\n",0);
+    capture(sh,"a=([0]=ab [0]+=cd); a+=([0]+=ef); echo \"${a[0]}\"","abcdef\n",0);
+    capture(sh,"c=([5]=five [1]=one next); echo \"${c[2]}:${c[5]}:${#c[@]}\"","next:five:3\n",0);
+    capture(sh,"c+=([1]=new next); echo \"${c[2]}:${c[5]}\"","next:five\n",0);
+    capture(sh,"ix=(3); a=([ix[0]]=x after); echo \"${a[3]}:${a[4]}\"","x:after\n",0);
+    capture(sh,"a=([5]=five [-1]+=z next); echo \"${a[5]}:${a[6]}\"","fivez:next\n",0);
+    capture(sh,"a=(\"[0]=x\"); echo \"${a[0]}\"","[0]=x\n",0);
+    capture(sh,"declare -A m; k='a]=b'; m=([\"$k\"]=val); echo \"${m[$k]}\"","val\n",0);
+    capture(sh,"m=(k1 v1 k2 \"v 2\" odd); echo \"${m[k1]}:${m[k2]}:${m[odd]}:${#m[@]}\"","v1:v 2::3\n",0);
+    capture_fd(sh,"m=(\"\" ignored y z)","bad array subscript",0,2,true);
+    capture(sh,"echo \"${m[y]}:${#m[@]}\"","z:1\n",0);
+    capture(sh,"m=(a b [c]=d w); k='[c]=d'; echo \"${m[a]}:${m[$k]}\"","b:w\n",0);
+    capture(sh,"m=( [\"x]y\"]=7 [a[b]]=8 [x\\]z]=9 ); echo $((m[\"x]y\"]+m[a[b]]+m[x\\]z]))","24\n",0);
+    capture(sh,"k='x]y'; m[\"$k\"]=7; echo $((m[\"$k\"])); ((m[\"$k\"]))","7\n",0);
+    capture(sh,"k=abc; m[abc]=7; expr='m[$k]'; echo $((expr))","7\n",0);
+    capture(sh,"set -u; ((0 && m[$unset_k])); ((0 && (m[$unset_k]=1))); set +u","",0);
+    capture_fd(sh,"a=(old); set -u; a=(new \"$unset_k\")","unbound variable",127,2,true);
+    capture(sh,"set +u; echo \"${a[0]}:${#a[@]}\"","old:1\n",0);
+    capture(sh,": > a_bw_arr; : > b_bw_arr; a=([ab]_bw_arr); printf '%s\\n' \"${a[@]}\"","a_bw_arr\nb_bw_arr\n",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"a_bw_arr",false,NULL));
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"b_bw_arr",false,NULL));
+    capture(sh,"shopt -s nullglob; a=([ab]_bw_arr); echo \"${#a[@]}\"; shopt -u nullglob","0\n",0);
     capture(sh,"test 2 -gt 1 && [ x = x ] && echo okay; false || true; :","okay\n",0);
     capture(sh,"x=outer; f() { local x=inner; echo \"$x\"; return 7; }; f; echo \"$x\"; command -v echo; type -t f","inner\nouter\necho\nfunction\n",0);
     capture(sh,"eval 'echo eval'; set -- a b; shift; echo \"$1\"; shopt -s nullglob; shopt -q nullglob; builtin echo builtin","eval\nb\nbuiltin\n",0);
     capture(sh,"export BW_CLI_TEST=yes; readonly BW_CLI_READONLY=x; echo \"$BW_CLI_TEST\"; unset BW_CLI_TEST; alias xx='echo x'; unalias -a","yes\n",0);
     capture(sh,"read -r x <<EOF\nhello\nEOF\necho \"$x\"","hello\n",0);
     capture(sh,"[[ -e <(printf x) ]]","",0);
+#ifdef _WIN32
+    capture(sh,"proc_meta() { [[ -e \"$1\" && -r \"$1\" && ! -w \"$1\" && ! -f \"$1\" ]] && read -r x < \"$1\" && echo \"$x\"; }; proc_meta <(echo meta)","meta\n",0);
+    capture(sh,"proc_out_meta() { [[ -e \"$1\" && ! -r \"$1\" && -w \"$1\" && ! -f \"$1\" ]]; }; proc_out_meta >(read -r _ || true)","",0);
+#else
     capture(sh,"proc_meta() { [[ -e \"$1\" && -r \"$1\" && -w \"$1\" && ! -f \"$1\" ]] && read -r x < \"$1\" && echo \"$x\"; }; proc_meta <(echo meta)","meta\n",0);
+#endif
     capture(sh,"read -r x < <(echo hello); echo \"$x\"","hello\n",0);
     capture(sh,"out=; while read -r line; do out+=\"$line,\"; done < <(printf 'a\\nb\\n'); echo \"$out\"","a,b,\n",0);
     capture(sh,"\"$BW_JOB_PROBE\" --echo-stdin < <(printf 'hello procsub\\n')","hello procsub\n",0);

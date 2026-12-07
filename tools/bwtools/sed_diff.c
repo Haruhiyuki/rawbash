@@ -668,6 +668,9 @@ static int compare_path(Tool *t,const Diff *d,const char *a,const char *b,unsign
     if (sa.is_dir || sb.is_dir) {
         diff_message(t,"File ",a," and ",b," are of different types\n"); return 1;
     }
+    if (depth && (!sa.is_regular || !sb.is_regular)) {
+        diff_message(t,"File ",a," and ",b," include special files\n"); return 1;
+    }
     if (stdin_a && stdin_b) return 0;
     Text x={0},y={0};
     int rc=text_read(t,a,&x) && text_read(t,b,&y)?diff_text(t,d,a,b,&x,&y):2;

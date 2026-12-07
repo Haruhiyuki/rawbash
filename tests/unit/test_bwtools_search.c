@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 #endif
 #undef NDEBUG
 #include <assert.h>
@@ -272,6 +274,41 @@ static void diff_tests(const char *cwd)
     file_write(cwd,"right","a\nX\nc\nd\ne\nY\ng\n",14);
     CHECK(tool_diff,1,"","--- left\n+++ right\n@@ -2 +2 @@\n-b\n+X\n@@ -6 +6 @@\n-f\n+Y\n","-U","0","left","right");
 }
+#ifndef _WIN32
+static void special_path_tests(const char *cwd)
+{
+    assert(bw_pal_mkdir(cwd,"a\\b",NULL));
+    file_write(cwd,"a\\b/child","needle\n",7);
+    CHECK(tool_find,0,"","a\\b/child\n","a\\b","-type","f");
+    CHECK(tool_grep,0,"","a\\b/child:needle\n","-r","needle","a\\b");
+    assert(bw_pal_unlink(cwd,"a\\b/child",false,NULL));
+    assert(bw_pal_rmdir(cwd,"a\\b",NULL));
+
+    assert(bw_pal_mkdir(cwd,"fifo1",NULL));
+    assert(bw_pal_mkdir(cwd,"fifo2",NULL));
+    BwStrBuf a={0},b={0};
+    assert(join_path(&a,cwd,"fifo1/stream") && join_path(&b,cwd,"fifo2/stream"));
+    assert(mkfifo(a.data,0600)==0 && mkfifo(b.data,0600)==0);
+    /* 无写入端时递归比较也必须立即返回。 */
+    HAS(tool_diff,1,"special files","-r","fifo1","fifo2");
+    /* 显式操作数仍然允许从 FIFO 读取。 */
+    pid_t child=fork();
+    assert(child>=0);
+    if (!child) {
+        int fd=open(a.data,O_WRONLY);
+        if (fd<0 || write(fd,"same\n",5)!=5 || close(fd)) _exit(1);
+        fd=open(b.data,O_WRONLY);
+        if (fd<0 || write(fd,"same\n",5)!=5 || close(fd)) _exit(1);
+        _exit(0);
+    }
+    CHECK(tool_diff,0,"","","fifo1/stream","fifo2/stream");
+    int status;
+    assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+    assert(unlink(a.data)==0 && unlink(b.data)==0);
+    assert(bw_pal_rmdir(cwd,"fifo1",NULL) && bw_pal_rmdir(cwd,"fifo2",NULL));
+    bw_sb_destroy(&a); bw_sb_destroy(&b);
+}
+#endif
 int main(int argc,char **argv)
 {
     if (argc>1 && !strcmp(argv[1],"--probe")) {
@@ -312,6 +349,9 @@ int main(int argc,char **argv)
         bw_sb_destroy(&help); bw_sb_destroy(&err);
     }
     grep_tests(cwd); find_tests(cwd,self.data); xargs_tests(cwd,self.data); sed_tests(cwd); diff_tests(cwd);
+#ifndef _WIN32
+    special_path_tests(cwd);
+#endif
     const char *files[]={".output",".error","tree/a.txt","tree/b.bin","tree/skip/hidden","edit.txt","edit.txt.bak","left","right"};
     for (size_t i=0;i<sizeof(files)/sizeof(files[0]);++i) assert(bw_pal_unlink(cwd,files[i],false,NULL));
 #ifndef _WIN32

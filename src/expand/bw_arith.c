@@ -97,6 +97,22 @@ static Value literal(Parser *p) {
     if (p->p==start) fail(p,BW_ARITH_ERR_SYNTAX);
     return number(signed_bits(u));
 }
+/* s 指向左方括号之后；返回匹配的右方括号位置。 */
+size_t bw_arith_subscript_end(const char *s, size_t n)
+{
+    size_t depth = 1;
+    char quote = 0;
+    for (size_t i = 0; i < n; ++i) {
+        char ch = s[i];
+        if (ch == '\\' && quote != '\'' && i + 1 < n) { ++i; continue; }
+        if (quote) {
+            if (ch == quote) quote = 0;
+        } else if (ch == '\'' || ch == '"') quote = ch;
+        else if (ch == '[') ++depth;
+        else if (ch == ']' && !--depth) return i;
+    }
+    return n;
+}
 static Value primary(Parser *p, bool run) {
     ws(p);
     if (++p->depth>128) { fail(p,BW_ARITH_ERR_DEPTH); --p->depth; return number(0); }
@@ -122,22 +138,32 @@ static Value primary(Parser *p, bool run) {
             v.name=p->s+start; v.n=p->p-start; v.loaded=false;
             if (take(p,"[")) {
                 if (p->h && p->h->is_assoc && p->h->is_assoc(v.name, v.n, p->h->userdata)) {
-                    size_t kstart = p->p, depth = 1;
-                    while (p->p < p->n && depth) {
-                        char ch = p->s[p->p++];
-                        if (ch == '[') ++depth;
-                        else if (ch == ']') --depth;
-                    }
-                    if (depth) { fail(p, BW_ARITH_ERR_SYNTAX); }
+                    size_t kstart = p->p;
+                    size_t klen = bw_arith_subscript_end(p->s + kstart, p->n - kstart);
+                    p->p += klen;
+                    if (p->p == p->n) fail(p, BW_ARITH_ERR_SYNTAX);
                     else {
-                        size_t klen = p->p - 1 - kstart;
-                        if (klen >= 2 && ((p->s[kstart] == '\'' && p->s[kstart + klen - 1] == '\'') ||
-                                          (p->s[kstart] == '"' && p->s[kstart + klen - 1] == '"'))) {
-                            ++kstart; klen -= 2;
+                        ++p->p;
+                        if (run) {
+                            BwStrBuf key = {0};
+                            bool ok;
+                            if (p->h->expand_sub)
+                                ok = p->h->expand_sub(p->s + kstart, klen, &key, p->h->userdata);
+                            else {
+                                char quote = p->s[kstart];
+                                if (klen >= 2 && (quote == '\'' || quote == '"') &&
+                                    p->s[kstart + klen - 1] == quote) {
+                                    ++kstart;
+                                    klen -= 2;
+                                }
+                                ok = bw_sb_append(&key, p->s + kstart, klen);
+                            }
+                            if (ok && bw_sb_reserve(&key, 0)) v.sub = key.data;
+                            else {
+                                bw_sb_destroy(&key);
+                                fail(p, BW_ARITH_ERR_SYNTAX);
+                            }
                         }
-                        v.sub = malloc(klen + 1);
-                        if (v.sub) { memcpy(v.sub, p->s + kstart, klen); v.sub[klen] = '\0'; }
-                        else fail(p, BW_ARITH_ERR_DEPTH);
                     }
                 } else {
                     Value idx=expr(p,1,run); int64_t i=load(p,&idx,run); drop(&idx);

@@ -1,6 +1,7 @@
 #include "tools.h"
 #include <math.h>
 #include <float.h>
+#include <inttypes.h>
 
 int tool_seq(Tool *t, int argc, char **argv);
 int tool_sleep(Tool *t, int argc, char **argv);
@@ -73,6 +74,59 @@ static bool format_valid(const char *fmt)
     return conversions == 1;
 }
 
+static bool integer_value(const char *s, int64_t *value)
+{
+    const char *p = s;
+    if (*p == '+' || *p == '-') ++p;
+    if (!digit(*p)) return false;
+    while (digit(*p)) ++p;
+    if (*p) return false;
+    errno = 0;
+    intmax_t n = strtoimax(s, NULL, 10);
+    if (errno == ERANGE || n < INT64_MIN || n > INT64_MAX) return false;
+    *value = (int64_t)n;
+    return true;
+}
+
+static int seq_integer(Tool *t, int count, char **argv, const int64_t *values,
+                       const char *sep, bool equal)
+{
+    int64_t first = count >= 2 ? values[0] : 1;
+    int64_t step = count == 3 ? values[1] : 1;
+    int64_t last = values[count - 1];
+    if (!step) return invalid(t, NULL);
+    if (step > 0 ? first > last : first < last) return 0;
+    int width = 0;
+    if (equal) {
+        const char *bounds[] = {count >= 2 ? argv[0] : "1", argv[count - 1]};
+        for (size_t i = 0; i < 2; ++i) {
+            size_t n = strlen(bounds[i] + (bounds[i][0] == '+'));
+            if (n > 10000) return invalid(t, NULL);
+            if ((int)n > width) width = (int)n;
+        }
+    }
+    bool printed = false;
+    for (int64_t x = first; !t->output_failed;) {
+        BwStrBuf line = {0};
+        if (!bw_sb_appendf(&line, "%0*" PRId64, width, x)) {
+            diagnostic(t, NULL, "formatting failed", ENOMEM);
+            bw_sb_destroy(&line);
+            break;
+        }
+        if (printed) say(t, sep);
+        emit(t, line.data, line.len);
+        bw_sb_destroy(&line);
+        printed = true;
+        /* 无符号距离即为两个有序端点之间的数学差值，避免有符号溢出。 */
+        uint64_t distance = step > 0 ? (uint64_t)last - (uint64_t)x : (uint64_t)x - (uint64_t)last;
+        uint64_t stride = step > 0 ? (uint64_t)step : 0 - (uint64_t)step;
+        if (stride > distance) break;
+        x += step;
+    }
+    if (printed) say(t, "\n");
+    return t->failed;
+}
+
 int tool_seq(Tool *t, int argc, char **argv)
 {
     const char *sep = "\n", *fmt = NULL;
@@ -95,6 +149,10 @@ int tool_seq(Tool *t, int argc, char **argv)
         } else argv[count++] = a;
     }
     if (!count || count > 3 || (fmt && (equal || !format_valid(fmt)))) return invalid(t, fmt);
+    int64_t integers[3];
+    bool exact = !fmt;
+    for (int i = 0; exact && i < count; ++i) exact = integer_value(argv[i], &integers[i]);
+    if (exact) return seq_integer(t, count, argv, integers, sep, equal);
     double first = 1, step = 1, last, values[3];
     int precision[3] = {0};
     for (int i = 0; i < count; ++i) {

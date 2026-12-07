@@ -300,8 +300,13 @@ static bool directory(Tool *t, const char *path, Directory *d)
 static bool join_walk_path(BwStrBuf *out, const char *dir, const char *name)
 {
     bw_sb_clear(out);
+#ifdef _WIN32
     char slash = (strchr(dir, '\\') && !strchr(dir, '/')) ? '\\' : '/';
     bool has_sep = *dir && separator(dir[strlen(dir) - 1]);
+#else
+    char slash = '/';
+    bool has_sep = *dir && dir[strlen(dir) - 1] == '/';
+#endif
     return bw_sb_append_cstr(out, dir) &&
         (!*dir || has_sep || bw_sb_push_char(out, slash)) &&
         bw_sb_append_cstr(out, name);
