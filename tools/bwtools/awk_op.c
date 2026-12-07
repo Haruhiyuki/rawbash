@@ -706,10 +706,10 @@ static const char *format_values(Awk *a,Node *args)
         int count=0;
         if (conversion=='s') {
             const char *s=str(a,v);
-            size_t cap=strlen(s)+10002;
-            char *b=allocate(a,&a->temp,cap,1);
-            count=snprintf(b,cap,spec,s);
-            if (count<0 || (size_t)count>=cap) awk_fail(a,"awk printf failed");
+            size_t str_cap=strlen(s)+10002;
+            char *b=allocate(a,&a->temp,str_cap,1);
+            count=snprintf(b,str_cap,spec,s);
+            if (count<0 || (size_t)count>=str_cap) awk_fail(a,"awk printf failed");
             append_text(a,&result,b,(size_t)count); continue;
         }
         if (strchr("cdiouxX",conversion)) {
@@ -788,9 +788,9 @@ static Value call(Awk *a,Node *n)
             if (previous_nonempty && g.end==pos) {
                 if (pos==len) break;
                 uint32_t cp=0;
-                size_t n=bw_utf8_decode(s+pos,len-pos,&cp);
-                append_text(a,&result,s+pos,n);
-                pos+=n;
+                size_t adv=bw_utf8_decode(s+pos,len-pos,&cp);
+                append_text(a,&result,s+pos,adv);
+                pos+=adv;
                 previous_nonempty=false;
                 continue;
             }
@@ -809,9 +809,9 @@ static Value call(Awk *a,Node *n)
             if (g.start==g.end) {
                 if (pos==len) break;
                 uint32_t cp=0;
-                size_t n=bw_utf8_decode(s+pos,len-pos,&cp);
-                append_text(a,&result,s+pos,n);
-                pos+=n;
+                size_t adv=bw_utf8_decode(s+pos,len-pos,&cp);
+                append_text(a,&result,s+pos,adv);
+                pos+=adv;
             }
         }
         if (count) {

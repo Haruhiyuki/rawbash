@@ -284,13 +284,13 @@ BI(read)
     }
     BwFd *in=bw_ctx_get_fd(sh,fd);if(!in) return result(1);
     if(timed&&!timeout) return result(bw_fd_read_timeout(in,NULL,0,0,NULL)!=1);
-    uint64_t start=timed?read_clock_ms():0;
+    uint64_t t0=timed?read_clock_ms():0;
     if(prompt&&bw_fd_is_tty(in)) bw_ctx_printf_fd(sh,2,"%s",prompt);
     BwStrBuf line={0},mask={0};bool success=false,escaped=false,ok=true,got_delim=false;intmax_t chars=0;unsigned continuation=0;
     while(limit<0||chars<limit||continuation) {
         char c;ptrdiff_t got;
         if(timed) {
-            uint64_t elapsed=read_clock_ms()-start;
+            uint64_t elapsed=read_clock_ms()-t0;
             got=bw_fd_read_timeout(in,&c,1,elapsed>=timeout?0:timeout-elapsed,NULL);
             if(got==-3) timed_out=true;
         } else got=bw_fd_read(in,&c,1,NULL);
