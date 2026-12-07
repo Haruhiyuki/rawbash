@@ -428,7 +428,7 @@ BwToken bw_lex_next(BwLex *l) {
     }
     static const struct { const char *s; BwTokenKind k; } tokens[]={
         {";;&",TK_CONT},{";;",TK_DSEMI},{";&",TK_FALL},{"&&",TK_AND},{"||",TK_OR},
-        {"\n",TK_NL},{";",TK_SEMI},{"&",TK_AMP},{"|",TK_PIPE},{"(",TK_LP},{")",TK_RP}
+        {"|&",TK_PIPE_ERR},{"\n",TK_NL},{";",TK_SEMI},{"&",TK_AMP},{"|",TK_PIPE},{"(",TK_LP},{")",TK_RP}
     };
     if(!l->cond_mode && match(l,"((")) {
         l->pos+=2; t.kind=TK_ARITH;

@@ -138,6 +138,7 @@ bool bw_var_unset(BwShell *sh, const char *name)
         if (!strcmp((*p)->name, name)) {
             BwVar *v = *p;
             if (v->attrs & BW_VAR_READONLY) return false;
+            if (!strcmp(name, "OPTIND")) sh->opt_char = 0;
             if (sh->in_func_depth && v->scope == sh->scope) {
                 free(v->value); v->value = NULL; free_items(v->items); v->items = NULL; v->attrs = 0;
             } else { *p = v->next; free_var(v); }
@@ -187,6 +188,7 @@ bool bw_var_array_unset(BwShell *sh, const char *name, const char *key)
 static bool set_value(BwShell *sh, BwVar *v, char **slot, const char *value)
 {
     if (v->attrs & BW_VAR_READONLY) return false;
+    if (!strcmp(v->name, "OPTIND")) sh->opt_char = 0;
     if (v->attrs & BW_VAR_INTEGER) {
         int64_t n = 0;
         if (*value && !bw_arithmetic(sh, (BwSlice){value, strlen(value)}, &n)) return false;

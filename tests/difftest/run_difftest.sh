@@ -353,5 +353,58 @@ case_test binary_stream <<'SCRIPT'
 printf 'A\000B\032C\r\n' | "$BW_TEST_PROBE" --echo-stdin
 SCRIPT
 
+case_test pipe_stderr <<'SCRIPT'
+f() { printf 'out\n'; printf 'err\n' >&2; }
+f 2>err |& { mapfile -t a; printf '<%s>\n' "${a[@]}"; }
+test ! -s err
+{ f; } >out |& { mapfile -t a; printf '%s\n' "${#a[@]}"; }
+mapfile -t a <out; printf '<%s>\n' "${a[@]}"
+SCRIPT
+case_test mapfile_options <<'SCRIPT'
+mapfile -t <<<$'one\n\nthree'
+printf '<%s>\n' "${MAPFILE[@]}"
+readarray -t -u 3 -d : -n 2 -s 1 -O 1 MAPFILE 3<<<'skip:a:b:tail'
+printf '<%s>\n' "${MAPFILE[@]}"
+printf 'x:y:z' >input
+mapfile -d : a <input; printf '<%s>\n' "${a[@]}"
+mapfile -t a </dev/null; echo "${#a[@]}"
+SCRIPT
+case_test getopts_options <<'SCRIPT'
+set -- -ab -oarg -z -x
+while getopts ':abo:x:' opt; do printf '%s:%s:%s\n' "$opt" "$OPTIND" "${OPTARG-unset}"; done
+echo "$opt:$OPTIND"
+OPTIND=1; getopts ab opt; echo "$opt:$OPTIND"
+OPTIND=1; getopts 'v:' opt -v value -- rest; echo "$opt:$OPTIND:$OPTARG"
+getopts 'v:' opt -v value -- rest; echo "$?:$opt:$OPTIND"
+OPTIND=1; OPTERR=0; getopts x opt -z; echo "$opt:$OPTIND:${OPTARG-unset}"
+OPTIND=1; OPTERR=1; getopts x: opt -z -x; echo "$opt:$OPTIND:${OPTARG-unset}"
+getopts x: opt -z -x; echo "$opt:$OPTIND:${OPTARG-unset}"
+SCRIPT
+case_test directory_stack <<'SCRIPT'
+mkdir a b
+HOME=$PWD
+dirs -c; pushd a; pushd ../b; dirs -v; dirs +1; dirs -0
+pushd; pushd +2; popd -n +1; dirs -p
+pushd -n extra; dirs -v; popd -n; dirs
+test "${DIRSTACK[0]}" = "$PWD" && echo synced
+dirs -c; dirs
+SCRIPT
+case_test read_timeout <<'SCRIPT'
+(printf partial; "$BW_TEST_PROBE" --sleep-ms 200) | { read -r -t 0.05 x; printf '%s:<%s>\n' "$?" "$x"; }
+"$BW_TEST_PROBE" --sleep-ms 200 | { read -t 0.05 x; printf '%s:<%s>\n' "$?" "$x"; }
+"$BW_TEST_PROBE" --sleep-ms 200 | { x=unchanged; read -t 0 x; echo "$?:$x"; }
+x=unchanged; read -t 0 x <<<ready; echo "$?:$x"
+read -t 1 x <<<ready; echo "$?:$x"
+SCRIPT
+case_test printf_shell_quote <<'SCRIPT'
+for original in '' 'safe_@%+=:./-' 'space and $!' $'quote\'' $'a\a\b\e\f\n\r\t\v\001\177'; do
+    printf '%q\n' "$original"
+    eval "v=$(printf '%q' "$original")"
+    test "$v" = "$original" || exit 1
+done
+# 逗号的转义形式可能随 GNU Bash 版本变化，验证求值结果。
+original='a,b'; eval "v=$(printf '%q' "$original")"; test "$v" = "$original"
+SCRIPT
+
 printf 'TOTAL=%d PASS=%d DECLARED_DIFF=%d FAIL=%d\n' "$total" "$pass" "$declared" "$fail"
 (( fail == 0 ))

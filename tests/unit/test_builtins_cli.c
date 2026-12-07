@@ -59,7 +59,7 @@ int main(int argc,char **argv)
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
     size_t count=0;
     bw_builtins_iter(count_builtin,&count);
-    CHECK(count==38);
+    CHECK(count==44);
     capture(sh,"help -s cd","cd: cd [-L|-P] [dir]\n",0);
     capture_fd(sh,"help","Change the working directory.",0,1,true);
     capture_fd(sh,"help echo printf","    Format and print arguments.",0,1,true);
@@ -108,6 +108,9 @@ int main(int argc,char **argv)
     capture_fd(sh,"cd uxcd_pair_c","bash: cd: uxcd_pair_c: No such file or directory\n",1,2,false);
     capture(sh,"shopt -u cdspell","",0);
     bw_shell_opts(sh)->interactive=false;
+    capture(sh,"(base=$PWD; dirs -c; pushd uxcd_correct >/dev/null; test \"$PWD\" = \"${DIRSTACK[0]}\" && "
+        "test \"$base\" = \"${DIRSTACK[1]}\" && pushd >/dev/null && test \"$PWD\" = \"$base\" && "
+        "popd -n >/dev/null && test \"${#DIRSTACK[@]}\" = 1 && HOME=$PWD && dirs -p)","~\n",0);
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_correct",NULL));
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_a",NULL));
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_b",NULL));
@@ -242,6 +245,21 @@ int main(int argc,char **argv)
     capture(sh,"IFS=:; read -a IFS <<<'one:two'; printf '<%s>' \"${IFS[@]}\"; unset IFS; IFS=$' \t\n'","<one><two>",0);
     capture(sh,"declare -a arr=(one 'two words'); arr+=(three); declare -p arr","declare -a arr=([0]=\"one\" [1]=\"two words\" [2]=\"three\")\n",0);
     capture(sh,"outer=(global); f() { local outer=(local value); declare -g outer=(new global); printf '%s' \"${outer[1]}\"; }; f; printf ':%s' \"${outer[0]}\"","value:new",0);
+    capture(sh,"{ echo stdout; echo stderr >&2; } 2>pipe_err.tmp |& { mapfile -t ux_lines && printf '<%s>' \"${ux_lines[@]}\"; }; "
+        "test ! -s pipe_err.tmp","<stdout><stderr>",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"pipe_err.tmp",false,NULL));
+    capture(sh,"mapfile -t ux_lines <<<$'one\\ntwo' && readarray -t -d : -s 1 -n 2 -O 1 -u 3 ux_lines 3<<<'skip:a:b:c' && "
+        "printf '<%s>' \"${ux_lines[@]}\"","<one><a><b>",0);
+    capture(sh,"set -- -ab -oarg -z -x; OPTIND=1; while getopts ':abo:x:' opt; do "
+        "printf '%s:%s:%s\\n' \"$opt\" \"$OPTIND\" \"${OPTARG-unset}\"; done; "
+        "OPTIND=1; getopts ab opt; echo \"$opt:$OPTIND\"",
+        "a:1:unset\nb:2:unset\no:3:arg\n?:4:z\n::5:x\na:1\n",0);
+    capture(sh,"(printf partial; \"$BW_JOB_PROBE\" --sleep-ms 200) | "
+        "{ read -r -t 0.05 x; printf '%s:%s' \"$?\" \"$x\"; }","142:partial",0);
+    capture(sh,"x=unchanged; read -t 0 x <<<ready; test \"$x\" = unchanged && read -t 1 x <<<ready && echo \"$x\"","ready\n",0);
+    capture(sh,"printf '%q' 'safe_@%+=:,./-'","safe_@%+=:,./-",0);
+    capture(sh,"for original in '' 'a b' 'a=b' 'a$!#' $'quote\\'\\\\\\n\\t\\001'; do "
+        "eval \"v=$(printf '%q' \"$original\")\"; test \"$v\" = \"$original\" || exit 1; done; echo ok","ok\n",0);
     capture(sh,"printf '%.2147483647s' x","x",0);
     capture(sh,"set >&-","",1);
     capture(sh,"alias out='echo test'; alias >&-","",1);

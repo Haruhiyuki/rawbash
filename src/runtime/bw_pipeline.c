@@ -63,6 +63,7 @@ BwExecResult bw_pipeline(BwShell *sh, const BwNode *node, bool suppressed)
         s->sh = bw_shell_clone_subshell(sh, node->as.pipeline.cmds[i]->kind != BW_NODE_SUBSHELL);
         if (!s->sh) { bw_fd_release(r); bw_fd_release(w); ok = false; break; }
         if (input) bw_ctx_set_fd(s->sh, 0, input);
+        /* |& 的 stderr 复制由该阶段执行显式重定向后完成。 */
         if (w) bw_ctx_set_fd(s->sh, 1, w);
         bw_fd_release(input); input = r; bw_fd_release(w);
         s->node = node->as.pipeline.cmds[i]; s->suppressed = !last || suppressed || negated;

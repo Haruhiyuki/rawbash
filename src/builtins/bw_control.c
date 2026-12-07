@@ -1,4 +1,5 @@
 #include "builtins/bw_builtin_internal.h"
+#include "runtime/bw_internal.h"
 static BwExecResult exit_return(BwShell *sh,int argc,const char *const *argv,BwFlowKind flow)
 {
     if(flow==BW_FLOW_RETURN&&!bw_shell_can_return(sh)) return err(sh,argv[0],"can only return from a function or sourced script",1);
@@ -167,4 +168,67 @@ BI(kill)
         }
     }
     return result(!ok);
+}
+
+BI(getopts)
+{
+    if (argc < 3) return err(sh, argv[0], "invalid arguments", 2);
+    if (!ident(argv[2])) return err(sh, argv[0], "invalid identifier", 1);
+    const char *spec = argv[1];
+    bool silent = *spec == ':';
+    if (silent) ++spec;
+    size_t count = argc > 3 ? (size_t)(argc - 3) : bw_shell_argc(sh);
+    const char *index = bw_var_get(sh, "OPTIND");
+    intmax_t parsed = 1;
+    if (!index || !integer(index, &parsed, 10) || parsed < 1 ||
+        (uintmax_t)parsed > SIZE_MAX) parsed = 1;
+    size_t i = (size_t)parsed - 1;
+    size_t offset = sh->opt_char ? sh->opt_char : 1;
+    const char *arg = i < count ? (argc > 3 ? argv[i + 3] : bw_shell_arg(sh, i)) : NULL;
+    char name[2] = {'?', 0}, option[2] = {0};
+    const char *value = NULL;
+    const char *opterr = bw_var_get(sh, "OPTERR");
+    bool diagnostic = !opterr || strtol(opterr, NULL, 10) != 0;
+    int status = 0;
+    if (!arg || arg[0] != '-' || !arg[1] || eq(arg, "--")) {
+        if (arg && eq(arg, "--")) ++i;
+        status = 1;
+        offset = 0;
+    } else {
+        if (offset >= strlen(arg)) offset = 1;
+        option[0] = arg[offset++];
+        name[0] = option[0];
+        const char *match = strchr(spec, option[0]);
+        bool requires_arg = match && match[1] == ':';
+        if (!match || option[0] == ':') {
+            name[0] = '?';
+            if (silent) value = option;
+            else if (diagnostic)
+                bw_ctx_printf_fd(sh, 2, "%s: illegal option -- %c\n", bw_shell_arg0(sh), option[0]);
+        } else if (requires_arg) {
+            if (arg[offset]) value = arg + offset;
+            else if (i + 1 < count) {
+                ++i;
+                value = argc > 3 ? argv[i + 3] : bw_shell_arg(sh, i);
+            } else {
+                name[0] = silent ? ':' : '?';
+                if (silent) value = option;
+                else if (diagnostic)
+                    bw_ctx_printf_fd(sh, 2, "%s: option requires an argument -- %c\n", bw_shell_arg0(sh), option[0]);
+            }
+            ++i;
+            offset = 0;
+        }
+        if (offset && !arg[offset]) {
+            ++i;
+            offset = 0;
+        }
+    }
+    char next[32];
+    snprintf(next, sizeof(next), "%zu", i + 1);
+    bool ok = bw_var_set(sh, "OPTIND", next) &&
+        (value ? bw_var_set(sh, "OPTARG", value) : bw_var_unset(sh, "OPTARG")) &&
+        bw_var_set(sh, argv[2], name);
+    sh->opt_char = offset;
+    return result(ok ? status : 1);
 }

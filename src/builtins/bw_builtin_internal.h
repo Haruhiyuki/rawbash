@@ -38,8 +38,8 @@ static inline bool quote(BwStrBuf *out,const char *s) {
 }
 bool bw_bi_read_all(BwFd *, BwStrBuf *);
 bool bw_bi_assign(BwShell *, const char *, const char *);
-BI(cd); BI(pwd); BI(type); BI(command); BI(builtin);
-BI(echo); BI(printf); BI(read);
+BI(cd); BI(pwd); BI(pushd); BI(popd); BI(dirs); BI(type); BI(command); BI(builtin);
+BI(echo); BI(printf); BI(read); BI(mapfile); BI(getopts);
 BI(export); BI(unset); BI(declare); BI(local); BI(readonly);
 BI(jobs); BI(wait); BI(kill); BI(exit); BI(return); BI(break); BI(continue); BI(shift); BI(source); BI(eval); BI(exec);
 BI(set); BI(shopt); BI(alias); BI(unalias); BI(trap); BI(history);

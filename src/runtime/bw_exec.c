@@ -447,7 +447,7 @@ static BwExecResult simple(BwShell *sh, const BwNode *node, bool suppressed)
     BwStrList args = {0}; BwExpandHooks hooks = bw_hooks(sh); char msg[256];
     BwExecResult r = bw_result(1);
     BwFd *saved[BW_MAX_FDS] = {0}; bool changed[BW_MAX_FDS] = {0};
-    bool redirect = node->redir_count != 0;
+    bool redirect = node->redir_count != 0 || node->pipe_stderr;
     bool redirected = false;
     size_t count = node->as.simple.assignment_count;
     size_t *indices = count ? calloc(count, sizeof(*indices)) : NULL;
@@ -689,7 +689,7 @@ BwExecResult bw_shell_exec_node(BwShell *sh, const BwNode *node, bool suppressed
     bool registered = bw_cancel_register_thread(sh->cancel);
     bool old_suppress = sh->suppress; sh->suppress = suppressed;
     BwFd *saved[BW_MAX_FDS] = {0}; bool changed[BW_MAX_FDS] = {0};
-    bool redirect = node->redir_count && node->kind != BW_NODE_FUNC_DEF && node->kind != BW_NODE_SIMPLE;
+    bool redirect = (node->redir_count || node->pipe_stderr) && node->kind != BW_NODE_FUNC_DEF && node->kind != BW_NODE_SIMPLE;
     sh->preserve_fds = false;
     BwExecResult r;
     if (redirect && !bw_apply_redirs(sh, node, saved, changed)) r = bw_result(1);

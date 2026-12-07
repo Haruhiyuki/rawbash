@@ -154,6 +154,9 @@ BwShell *bw_shell_create(void)
     bw_var_set(sh, "SHLVL", buf); bw_var_set_attr(sh, "SHLVL", BW_VAR_EXPORT, true);
     bw_var_set(sh, "PWD", sh->pwd); bw_var_set_attr(sh, "PWD", BW_VAR_EXPORT, true);
     bw_var_set(sh, "IFS", " \t\n");
+    bw_var_set(sh, "OPTIND", "1");
+    bw_var_set(sh, "OPTERR", "1");
+    bw_sync_dirstack(sh);
     bw_var_set(sh, "BASH_VERSION", "5.2.0(1)-bashwin");
 #ifdef _WIN32
     bw_var_set(sh, "OSTYPE", "mswin");
@@ -183,6 +186,7 @@ void bw_shell_destroy(BwShell *sh)
     bw_background_release(sh->background);
     bw_vars_free(sh->vars);
     bw_named_free(sh->aliases); bw_named_free(sh->funcs); bw_named_free(sh->traps);
+    bw_strlist_destroy(&sh->dirs);
     bw_strlist_destroy(&sh->args); free(sh->arg0); free(sh->cwd); free(sh->pwd);
     job_owner_release(sh->job_owner);
     bw_cancel_owner_release(sh->cancel_owner);
@@ -207,6 +211,12 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
     sh->cwd = bw_dup(p->cwd, strlen(p->cwd)); sh->pwd = bw_dup(p->pwd, strlen(p->pwd));
     bw_strlist_init(&sh->args);
     bw_shell_set_args(sh, p->arg0, (const char *const *)p->args.items, p->args.count);
+    sh->opt_char = p->opt_char;
+    for (size_t i = 0; i < p->dirs.count; ++i) {
+        if (!bw_strlist_push(&sh->dirs, p->dirs.items[i], strlen(p->dirs.items[i]))) {
+            bw_shell_destroy(sh); return NULL;
+        }
+    }
     if (!sh->cwd || !sh->pwd || !sh->arg0 || !bw_vars_clone(sh, p) ||
         !bw_named_clone(&sh->aliases, p->aliases) || !bw_named_clone(&sh->funcs, p->funcs)) {
         bw_shell_destroy(sh); return NULL;
@@ -282,6 +292,14 @@ void bw_shell_set_history(BwShell *sh, BwHistory *hist) { sh->history = hist; }
 BwHistory *bw_shell_get_history(BwShell *sh) { return sh->history; }
 const char *bw_shell_cwd(const BwShell *sh) { return sh->cwd; }
 const char *bw_shell_pwd(const BwShell *sh) { return sh->pwd; }
+bool bw_sync_dirstack(BwShell *sh)
+{
+    if (!bw_var_array_clear(sh, "DIRSTACK", BW_VAR_INDEXED_ARRAY) ||
+        !bw_var_array_append(sh, "DIRSTACK", sh->pwd)) return false;
+    for (size_t i = 0; i < sh->dirs.count; ++i)
+        if (!bw_var_array_append(sh, "DIRSTACK", sh->dirs.items[i])) return false;
+    return true;
+}
 bool bw_shell_chdir(BwShell *sh, const char *target, bool logical)
 {
     BwStrBuf path; bw_sb_init(&path);
@@ -296,6 +314,7 @@ bool bw_shell_chdir(BwShell *sh, const char *target, bool logical)
             free(sh->pwd); sh->pwd = pwd;
             free(sh->cwd); sh->cwd = bw_sb_detach(&path, NULL);
             bw_var_set(sh, "PWD", pwd);
+            bw_sync_dirstack(sh);
         }
     }
     bw_sb_destroy(&path); return ok;

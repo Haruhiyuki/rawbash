@@ -1,5 +1,12 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "builtins/bw_builtin_internal.h"
 #include "base/bw_utf8.h"
+#include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 /* 返回停止输出的 \c；unknown 转义保留反斜杠。 */
 static bool escapes(BwStrBuf *out,const char *s,bool argument,bool *stop)
@@ -69,23 +76,39 @@ BI(echo)
     if(ok) ok=write_buf(sh,1,&out);
     bw_sb_destroy(&out);return result(!ok);
 }
+/* UTF-8 的非法字节和控制字符按八进制输出，保留原始字节。 */
+static bool quote_control(const char *s, size_t len, size_t *used)
+{
+    uint32_t cp=0;
+    *used=bw_utf8_decode(s,len,&cp);
+    return (*used==1 && (unsigned char)*s>=128) || bw_wcwidth(cp)<0;
+}
 static bool shell_quote(BwStrBuf *out,const char *s)
 {
     if(!*s) return bw_sb_append_cstr(out,"''");
+    size_t len=strlen(s);
     bool control=false;
-    for(const unsigned char *p=(const unsigned char *)s;*p;++p) if(*p<32||*p==127) control=true;
+    for(size_t at=0,used=0;at<len;at+=used) {
+        if(quote_control(s+at,len-at,&used)) {control=true;break;}
+    }
     if(control) {
         if(!bw_sb_append_cstr(out,"$'")) return false;
-        for(const unsigned char *p=(const unsigned char *)s;*p;++p) {
+        for(size_t at=0,used=0;at<len;at+=used) {
+            bool escaped=quote_control(s+at,len-at,&used);
             const char *escape=NULL;
-            switch(*p) {
+            switch(s[at]) {
+            case '\a':escape="\\a";break;case '\b':escape="\\b";break;
+            case 27:escape="\\E";break;case '\f':escape="\\f";break;
+            case '\v':escape="\\v";break;
             case '\n':escape="\\n";break;case '\r':escape="\\r";break;case '\t':escape="\\t";break;
             case '\\':escape="\\\\";break;case '\'':escape="\\'";break;
             default:break;
             }
             if(escape) {if(!bw_sb_append_cstr(out,escape)) return false;}
-            else if(*p<32||*p==127) {if(!bw_sb_appendf(out,"\\%03o",(unsigned)*p)) return false;}
-            else if(!bw_sb_push_char(out,(char)*p)) return false;
+            else if(escaped) {
+                for(size_t i=0;i<used;++i)
+                    if(!bw_sb_appendf(out,"\\%03o",(unsigned)(unsigned char)s[at+i])) return false;
+            } else if(!bw_sb_append(out,s+at,used)) return false;
         }
         return bw_sb_push_char(out,'\'');
     }
@@ -204,20 +227,54 @@ done:
 }
 static bool ifs_space(char c,const char *ifs) {return c&&strchr(" \t\n",c)&&strchr(ifs,c);}
 static bool separator(char c,bool escaped,const char *ifs) {return c&&!escaped&&strchr(ifs,c);}
+static uint64_t read_clock_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+static bool read_timeout(const char *s, uint64_t *ms)
+{
+    /* Bash 接受十进制秒及小数，向上取整至 PAL 的毫秒精度。 */
+    const char *digits = (*s == '+' || *s == '-') ? s+1 : s;
+    if (!*digits || strspn(digits, "0123456789.") != strlen(digits)) return false;
+    char *end = NULL;
+    errno = 0;
+    double seconds = strtod(s, &end);
+    if (end == s || *end || errno == ERANGE || seconds < 0 ||
+        seconds >= (double)UINT64_MAX / 1000.0) return false;
+    double millis = seconds * 1000.0;
+    if (millis >= (double)UINT64_MAX) return false;
+    *ms = (uint64_t)millis;
+    if ((double)*ms < millis) ++*ms;
+    return true;
+}
 BI(read)
 {
     bool raw=false;int fd=0,i=1;intmax_t limit=-1;const char *array=NULL,*prompt=NULL;char delim='\n';
+    bool timed=false,timed_out=false;uint64_t timeout=0;
     for(;i<argc&&argv[i][0]=='-'&&argv[i][1];++i) {
         if(eq(argv[i],"--")) {++i;break;}
         for(const char *p=argv[i]+1;*p;++p) {
             char opt=*p;
             if(opt=='r') {raw=true;continue;}
-            if(!strchr("ndpau",opt)) return err(sh,argv[0],"invalid option",2);
+            if(!strchr("ndpaut",opt)) return err(sh,argv[0],"invalid option",2);
             const char *value=p[1]?p+1:(++i<argc?argv[i]:NULL);
             if(!value) return err(sh,argv[0],"option requires an argument",2);
             intmax_t n;
             if(opt=='n') {if(!integer(value,&limit,10)||limit<0) return result(2);}
             else if(opt=='u') {if(!integer(value,&n,10)||n<0||n>=BW_MAX_FDS) return result(1);fd=(int)n;}
+            else if(opt=='t') {
+                if(!read_timeout(value,&timeout)) {
+                    bw_ctx_printf_fd(sh,2,"%s: %s: invalid timeout specification\n",argv[0],value);
+                    return result(1);
+                }
+                timed=true;
+            }
             else if(opt=='d') delim=*value;
             else if(opt=='p') prompt=value;
             else array=value;
@@ -225,10 +282,18 @@ BI(read)
         }
     }
     BwFd *in=bw_ctx_get_fd(sh,fd);if(!in) return result(1);
+    if(timed&&!timeout) return result(bw_fd_read_timeout(in,NULL,0,0,NULL)!=1);
+    uint64_t start=timed?read_clock_ms():0;
     if(prompt&&bw_fd_is_tty(in)) bw_ctx_printf_fd(sh,2,"%s",prompt);
     BwStrBuf line={0},mask={0};bool success=false,escaped=false,ok=true,got_delim=false;intmax_t chars=0;unsigned continuation=0;
     while(limit<0||chars<limit||continuation) {
-        char c;ptrdiff_t got=bw_fd_read(in,&c,1,NULL);
+        char c;ptrdiff_t got;
+        if(timed) {
+            uint64_t elapsed=read_clock_ms()-start;
+            if(elapsed>=timeout) {timed_out=true;break;}
+            got=bw_fd_read_timeout(in,&c,1,timeout-elapsed,NULL);
+            if(got==-3) timed_out=true;
+        } else got=bw_fd_read(in,&c,1,NULL);
         if(got<=0) break;
         if(!raw&&!escaped&&c=='\\') {escaped=true;continue;}
         if(!escaped&&c==delim) {success=true;got_delim=true;break;}
@@ -279,5 +344,68 @@ BI(read)
         free(copy);
     }
     bw_sb_destroy(&line);bw_sb_destroy(&mask);
-    return result(!ok||!success);
+    return result(timed_out?142:!ok||!success);
+}
+
+BI(mapfile)
+{
+    bool strip=false, explicit_origin=false;
+    char delim='\n';
+    int fd=0, i=1;
+    intmax_t limit=0, skip=0, origin=0;
+    for (; i<argc && argv[i][0]=='-' && argv[i][1]; ++i) {
+        if (eq(argv[i],"--")) {++i;break;}
+        for (const char *p=argv[i]+1; *p; ++p) {
+            if (*p=='t') {strip=true;continue;}
+            if (!strchr("dnsOu",*p)) return err(sh,argv[0],"invalid option",2);
+            const char *value=p[1]?p+1:(++i<argc?argv[i]:NULL);
+            if (!value) return err(sh,argv[0],"option requires an argument",2);
+            intmax_t n=0;
+            if (*p=='d') delim=*value;
+            else {
+                if (!integer(value,&n,10) || n<0) return err(sh,argv[0],"invalid count",1);
+                switch (*p) {
+                case 'n': limit=n;break;
+                case 's': skip=n;break;
+                case 'O': origin=n;explicit_origin=true;break;
+                case 'u': if (n>=BW_MAX_FDS) return result(1);fd=(int)n;break;
+                default: break;
+                }
+            }
+            break;
+        }
+    }
+    const char *array=i<argc?argv[i]:"MAPFILE";
+    BwFd *in=bw_ctx_get_fd(sh,fd);
+    if (!in) return err(sh,argv[0],"invalid file descriptor",1);
+    if (!ident(array)) return err(sh,argv[0],"invalid identifier",1);
+    unsigned attr=bw_var_get_attr(sh,array);
+    if (attr&BW_VAR_READONLY) return err(sh,array,"readonly variable",1);
+    if (attr&BW_VAR_ASSOC_ARRAY) return err(sh,argv[0],"not an indexed array",1);
+    bool ok=explicit_origin?bw_var_set_attr(sh,array,BW_VAR_INDEXED_ARRAY,true):
+        bw_var_array_clear(sh,array,BW_VAR_INDEXED_ARRAY);
+    BwStrBuf line={0};
+    intmax_t count=0;
+    while (ok && (!limit || count<limit)) {
+        bool received=false;
+        ptrdiff_t got=0;
+        char c;
+        bw_sb_clear(&line);
+        while ((got=bw_fd_read(in,&c,1,NULL))>0) {
+            received=true;
+            if (!skip && (c!=delim || !strip)) ok=bw_sb_push_char(&line,c);
+            if (!ok || c==delim) break;
+        }
+        if (got<0) {ok=false;break;}
+        if (!ok || !received) break;
+        if (skip) {--skip;continue;}
+        if (count>INTMAX_MAX-origin) {ok=false;break;}
+        char key[32];
+        snprintf(key,sizeof(key),"%" PRIdMAX,origin+count);
+        ok=bw_var_array_set(sh,array,key,str(&line));
+        if (count==INTMAX_MAX) break;
+        ++count;
+    }
+    bw_sb_destroy(&line);
+    return result(!ok);
 }

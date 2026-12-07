@@ -269,6 +269,7 @@ void bw_ast_dump(const BwNode *n,BwStrBuf *b) {
     case BW_NODE_COND: out(b," "); dump_cond(b,n->as.cond.expr); break;
     case BW_NODE_ARITH_CMD: out(b," "); quoted(b,n->as.arith_cmd.expr); break;
     }
+    if(n->pipe_stderr) out(b," (pipe-stderr)");
     for(size_t i=0;i<n->redir_count;++i) {
         const BwRedir *r=&n->redirs[i];
         (void)bw_sb_appendf(b," (redir %d %d %d ",(int)r->kind,r->fd,r->heredoc_quoted?1:0);

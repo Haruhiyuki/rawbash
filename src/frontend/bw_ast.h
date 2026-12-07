@@ -115,6 +115,7 @@ struct BwNode {
     /* 所有命令节点共用重定向表；顺序即源码顺序。 */
     BwRedir *redirs;
     size_t redir_count;
+    bool pipe_stderr;
     union {
         struct { BwAssign *assignments; size_t assignment_count;
                  BwWord **words; size_t word_count; } simple;

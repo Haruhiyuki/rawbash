@@ -1,4 +1,5 @@
 #include "builtins/bw_builtin_internal.h"
+#include "runtime/bw_internal.h"
 #include "base/bw_utf8.h"
 
 /* 按 Unicode 标量比较，避免把一个汉字误算为三次字节编辑。 */
@@ -202,4 +203,136 @@ BI(builtin)
     if(i==argc) return result(0);
     BwBuiltinFn fn=bw_shell_lookup_builtin(sh,argv[i]);
     return fn?fn(sh,argc-i,argv+i):err(sh,argv[i],"not a shell builtin",1);
+}
+
+static const char *stack_path(const BwShell *sh, size_t index)
+{
+    return index ? sh->dirs.items[index-1] : sh->pwd;
+}
+static bool stack_index(const char *arg, size_t count, size_t *index)
+{
+    intmax_t n=0;
+    if ((*arg!='+' && *arg!='-') || !isdigit((unsigned char)arg[1]) ||
+        !integer(arg+1,&n,10) || n<0 || (uintmax_t)n>=count) return false;
+    *index=*arg=='+'?(size_t)n:count-1-(size_t)n;
+    return true;
+}
+static bool show_dirs(BwShell *sh, bool full, bool lines, bool indexed,
+                      size_t first, size_t count)
+{
+    const char *home=bw_var_get(sh,"HOME");
+    size_t home_len=home?strlen(home):0;
+    bool ok=true;
+    for (size_t i=first;i<first+count && ok;++i) {
+        const char *path=stack_path(sh,i);
+        bool tilde=!full && home_len && !strncmp(path,home,home_len) &&
+            (!path[home_len] || path[home_len]=='/'
+#ifdef _WIN32
+             || path[home_len]=='\\'
+#endif
+            );
+        if (indexed) ok=bw_ctx_printf_fd(sh,1,"%2zu  ",i)>=0;
+        if (ok) ok=bw_ctx_printf_fd(sh,1,"%s%s%s",tilde?"~":"",
+            tilde?path+home_len:path,lines||indexed||i+1==first+count?"\n":" ")>=0;
+    }
+    return ok;
+}
+static bool replace_dirs(BwShell *sh, BwStrList *dirs)
+{
+    bw_strlist_destroy(&sh->dirs);
+    sh->dirs=*dirs;
+    bw_strlist_init(dirs);
+    return bw_sync_dirstack(sh);
+}
+BI(dirs)
+{
+    bool clear=false,full=false,lines=false,indexed=false;
+    int i=1;
+    for (;i<argc && argv[i][0]=='-' && argv[i][1] &&
+          !isdigit((unsigned char)argv[i][1]);++i) {
+        if (eq(argv[i],"--")) {++i;break;}
+        for (const char *p=argv[i]+1;*p;++p) {
+            switch (*p) {
+            case 'c':clear=true;break;
+            case 'l':full=true;break;
+            case 'p':lines=true;break;
+            case 'v':indexed=true;break;
+            default:return err(sh,argv[0],"invalid option",2);
+            }
+        }
+    }
+    size_t start=0,count=sh->dirs.count+1;
+    if (argc-i>1 || (i<argc && !stack_index(argv[i],count,&start)))
+        return err(sh,argv[0],"directory stack index out of range",1);
+    if (clear) {
+        bw_strlist_destroy(&sh->dirs);
+        return result(!bw_sync_dirstack(sh));
+    }
+    if (i<argc) count=1;
+    return result(!show_dirs(sh,full,lines,indexed,start,count));
+}
+BI(pushd)
+{
+    bool no_cd=false;
+    int i=1;
+    for (;i<argc;++i) {
+        if (eq(argv[i],"--")) {++i;break;}
+        if (eq(argv[i],"-n")) no_cd=true;
+        else break;
+    }
+    if (argc-i>1) return err(sh,argv[0],"too many arguments",1);
+    const char *arg=i<argc?argv[i]:NULL;
+    if (!arg && no_cd) return result(0);
+    size_t count=sh->dirs.count+1, index=1;
+    bool rotate=!arg || ((*arg=='+'||*arg=='-') && isdigit((unsigned char)arg[1]));
+    if (rotate && ((arg && !stack_index(arg,count,&index)) || index>=count))
+        return err(sh,argv[0],"directory stack index out of range",1);
+    bool previous=arg && !no_cd && eq(arg,"-");
+    const char *target=previous?bw_var_get(sh,"OLDPWD"):arg;
+    if (previous && (!target || !*target)) return err(sh,argv[0],"OLDPWD not set",1);
+    BwStrList next={0};
+    bool ok=true;
+    if (rotate) {
+        /* 无参数时只交换前两项，带索引时旋转整个栈。 */
+        for (size_t j=1;j<count && ok;++j) {
+            size_t source=arg?(index+j)%count:(j==1?0:j);
+            const char *path=stack_path(sh,source);
+            ok=bw_strlist_push(&next,path,strlen(path));
+        }
+        if (ok && !no_cd) ok=bw_shell_chdir(sh,stack_path(sh,index),true);
+    } else {
+        const char *path=no_cd?arg:sh->pwd;
+        ok=bw_strlist_push(&next,path,strlen(path));
+        for (size_t j=0;j<sh->dirs.count && ok;++j)
+            ok=bw_strlist_push(&next,sh->dirs.items[j],strlen(sh->dirs.items[j]));
+        if (ok && !no_cd) ok=bw_shell_chdir(sh,target,true);
+    }
+    if (ok) ok=replace_dirs(sh,&next);
+    bw_strlist_destroy(&next);
+    if (!ok) return err(sh,argv[0],"cannot change directory stack",1);
+    if (previous && bw_ctx_printf_fd(sh,1,"%s\n",sh->pwd)<0) return result(1);
+    return result(!show_dirs(sh,false,false,false,0,sh->dirs.count+1));
+}
+BI(popd)
+{
+    bool no_cd=false;
+    int i=1;
+    for (;i<argc;++i) {
+        if (eq(argv[i],"--")) {++i;break;}
+        if (eq(argv[i],"-n")) no_cd=true;
+        else break;
+    }
+    size_t index=0,count=sh->dirs.count+1;
+    if (count==1) return err(sh,argv[0],"directory stack empty",1);
+    if (argc-i>1 || (i<argc && !stack_index(argv[i],count,&index)))
+        return err(sh,argv[0],"directory stack index out of range",1);
+    if (index==0 && !no_cd && !bw_shell_chdir(sh,sh->dirs.items[0],true))
+        return err(sh,argv[0],"cannot change directory",1);
+    size_t remove=index?index-1:0;
+    free(sh->dirs.items[remove]);
+    memmove(sh->dirs.items+remove,sh->dirs.items+remove+1,
+        (sh->dirs.count-remove-1)*sizeof(*sh->dirs.items));
+    --sh->dirs.count;
+    return result(!bw_sync_dirstack(sh) ||
+        !show_dirs(sh,false,false,false,0,sh->dirs.count+1));
 }

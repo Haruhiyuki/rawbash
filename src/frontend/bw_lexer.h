@@ -3,7 +3,7 @@
 #include "frontend/bw_parser.h"
 
 typedef enum {
-    TK_EOF, TK_WORD, TK_NL, TK_SEMI, TK_AMP, TK_AND, TK_OR, TK_PIPE,
+    TK_EOF, TK_WORD, TK_NL, TK_SEMI, TK_AMP, TK_AND, TK_OR, TK_PIPE, TK_PIPE_ERR,
     TK_LP, TK_RP, TK_DSEMI, TK_FALL, TK_CONT, TK_REDIR, TK_ARITH
 } BwTokenKind;
 

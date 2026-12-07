@@ -33,6 +33,8 @@ struct BwShell {
     BwShellOpts opts;
     char *cwd, *pwd, *arg0;
     BwStrList args;
+    BwStrList dirs; /* 当前目录以外的栈项，栈顶在前。 */
+    size_t opt_char;
     BwBuiltinLookupFn lookup;
     BwJob *job;
     BwCancelToken *cancel;
@@ -70,6 +72,7 @@ bool bw_var_shadow(BwShell *, const char *);
 bool bw_var_temp(BwShell *, const char *);
 bool bw_var_array_clear(BwShell *, const char *, unsigned);
 void bw_vars_pop(BwShell *);
+bool bw_sync_dirstack(BwShell *);
 void bw_vars_free(BwVar *);
 bool bw_vars_clone(BwShell *, const BwShell *);
 BwNamed *bw_named_get(BwNamed *, const char *, size_t);

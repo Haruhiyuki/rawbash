@@ -90,6 +90,12 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *change
         bw_sb_destroy(&target);
         if (!ok) goto error;
     }
+    /* |& 的隐式 2>&1 必须在显式重定向之后执行。 */
+    if (node->pipe_stderr) {
+        save_fd(sh, 2, saved, changed);
+        if (!bw_ctx_get_fd(sh, 1)) goto error;
+        bw_ctx_set_fd(sh, 2, bw_ctx_get_fd(sh, 1));
+    }
     return true;
 error:
     if (!sh->expansion_fatal) bw_ctx_printf_fd(sh, 2, "redirection failed\n");

@@ -340,14 +340,15 @@ static BwNode *pipeline(Parser *p) {
     bool neg=accept_word(p,"!");
     BwNode *c=command(p);
     if(!ok(p)) return c;
-    if(!neg && kind(p)!=TK_PIPE) return c;
+    if(!neg && kind(p)!=TK_PIPE && kind(p)!=TK_PIPE_ERR) return c;
     BwNode *n=node(p,BW_NODE_PIPELINE);
     if(!n) return NULL;
     n->as.pipeline.negated=neg;
     while(ok(p)) {
         BwNode **slot=BW_PUSH(&p->lex,n->as.pipeline.cmds,n->as.pipeline.cmd_count,BwNode *);
         if(slot) *slot=c;
-        if(!accept(p,TK_PIPE)) break;
+        if(accept(p,TK_PIPE_ERR)) c->pipe_stderr=true;
+        else if(!accept(p,TK_PIPE)) break;
         newlines(p); c=command(p);
     }
     return n;
