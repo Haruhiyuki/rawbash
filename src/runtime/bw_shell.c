@@ -106,15 +106,15 @@ static void host_env(const char *name, size_t n, const char *val, size_t len, vo
     static const char *const canonical[] = {"PATH", "HOME", "TMPDIR", "USERPROFILE", "TEMP", "TMP"};
     if (key) {
         for (size_t i = 0; i < sizeof(canonical)/sizeof(canonical[0]); ++i) {
-            const char *name = canonical[i];
-            if (strlen(name) != n) continue;
+            const char *canon = canonical[i];
+            if (strlen(canon) != n) continue;
             size_t j = 0;
             for (; j < n; ++j) {
                 char c = key[j];
                 if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-                if (c != name[j]) break;
+                if (c != canon[j]) break;
             }
-            if (j == n) { memcpy(key, name, n); break; }
+            if (j == n) { memcpy(key, canon, n); break; }
         }
     }
 #endif

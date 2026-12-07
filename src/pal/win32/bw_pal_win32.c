@@ -809,7 +809,8 @@ static int remove_locked_children(HANDLE locked, const char *cwd, const char *di
         for (;;) {
             FILE_ID_BOTH_DIR_INFO *item = (FILE_ID_BOTH_DIR_INFO *)(buffer+offset);
             size_t count = item->FileNameLength/sizeof(wchar_t);
-            if (item->FileNameLength > capacity-offset-FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) ||
+            size_t hdr = (size_t)FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName);
+            if ((size_t)item->FileNameLength > (size_t)capacity - offset - hdr ||
                 item->FileNameLength % sizeof(wchar_t)) { e = EIO; break; }
             if (!(count == 1 && item->FileName[0] == L'.') &&
                 !(count == 2 && item->FileName[0] == L'.' && item->FileName[1] == L'.')) {
@@ -821,8 +822,8 @@ static int remove_locked_children(HANDLE locked, const char *cwd, const char *di
                 bw_sb_destroy(&name); bw_sb_destroy(&path); bw_sb_destroy(&shown);
             }
             if (e || !item->NextEntryOffset) break;
-            if (item->NextEntryOffset < FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) ||
-                item->NextEntryOffset > capacity-offset-FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName)) { e = EIO; break; }
+            if ((size_t)item->NextEntryOffset < hdr ||
+                (size_t)item->NextEntryOffset > (size_t)capacity - offset - hdr) { e = EIO; break; }
             offset += item->NextEntryOffset;
         }
     }
