@@ -22,35 +22,60 @@ Running POSIX shell commands on Windows usually means pulling in a full MSYS2/Cy
 
 ## Quick Start
 
-Run `bash.exe` directly for interactive use or script execution:
+### One-command install (recommended)
+
+Installs native `bash.exe` + `bwtools.exe` into `%LOCALAPPDATA%\bash-win\bin`, expands all 28 POSIX utilities into `tools\` (NTFS hard links), updates Windows User `PATH` (`bin` first, `tools` last so existing tools keep priority), and places the global Agent Skill (`SKILL.md`) into `%USERPROFILE%\.agents\skills\bash-win\` (plus any detected `.claude`, `.codex`, `.cursor`, or `.gemini` skill directories):
+
+**Via npm (Node.js >= 18, zero `postinstall` downloads):**
 
 ```powershell
-.\bash.exe
-.\bash.exe -euo pipefail -c 'echo "$((1 + 2))"'
+npx bash-win install
 ```
 
-### Optional: install core POSIX utilities (`bwtools.exe`)
-
-If your Windows environment does not already have `ls`, `cat`, `grep`, `find`, `sed`, `diff`, etc., install `bwtools.exe` into a directory (uses NTFS hard links on the same volume, falling back to copy):
+**Via PowerShell (zero dependencies, verifies SHA-256):**
 
 ```powershell
+irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+```
+
+Open a new terminal and use `bwbash` (hard-link alias for `bash.exe` that never collides with WSL's `System32\bash.exe`), `bash`, `ls`, `grep`, `find`, `sed`, and `diff` right away:
+
+```powershell
+bwbash
+bwbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
+```
+
+Check installation health or uninstall cleanly at any time:
+
+```powershell
+npx bash-win doctor
+npx bash-win uninstall
+# Or with PowerShell:
+.\scripts\install.ps1 -Uninstall
+```
+
+### Programmatic use in Node.js / TypeScript Agent Harnesses
+
+```ts
+import { spawn } from 'node:child_process';
+import { bashPath, createShellEnv } from 'bash-win';
+
+// Expands bwtools on demand and appends it to the end of child PATH
+const env = createShellEnv();
+spawn(bashPath!, ['-euo', 'pipefail', '-c', 'ls -la && git status'], { env, stdio: 'inherit' });
+```
+
+### Manual / portable usage (without installing)
+
+Run `bash.exe` or `bwtools.exe` directly from any folder:
+
+```powershell
+.\bash.exe -euo pipefail -c 'echo "$((1 + 2))"'
+.\bwtools.exe ls -la
 .\bwtools.exe --install C:\tools\bwtools-bin
 ```
 
-Append that directory to `PATH` so existing user tools (such as `git`, `rg`, `python`, `node`, or newer GNU utilities) keep priority:
-
-```powershell
-$env:PATH = "$env:PATH;C:\tools\bwtools-bin"
-```
-
-You can also invoke any utility explicitly without installing entry points:
-
-```powershell
-.\bwtools.exe ls -la
-.\bwtools.exe grep --help
-```
-
-For fast repository search alongside `bash-win`, drop an official static `rg.exe` (ripgrep) anywhere in `PATH`.
+For fast repository search alongside `bash-win`, drop an official static `rg.exe` (ripgrep) anywhere in `PATH`. To install only the Agent Skill via the Skills CLI: `npx skills add Haruhiyuki/bash-win`.
 
 ## Features
 
@@ -123,6 +148,13 @@ src/
   main.c       CLI entry point and interactive loop
 tools/
   bwtools/     Standalone 28-command multicall POSIX utility binary
+packages/
+  bash-win/    npm installer CLI (`npx bash-win install`) and Node.js SDK
+  win32-x64/   Platform binary package (`@bash-win/win32-x64`)
+scripts/
+  install.ps1  Zero-dependency PowerShell one-command installer / uninstaller
+skills/
+  bash-win/    Global Agent Skill (`SKILL.md`) for Windows Coding Agents
 tests/
   probe/       Native child-process test probe
   unit/        C unit test suites

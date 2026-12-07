@@ -1,0 +1,23 @@
+{
+  "name": "@bash-win/win32-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt native Windows x86_64 binaries (bash.exe + bwtools.exe) for bash-win.",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/bash.exe",
+    "bin/bwtools.exe",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Haruhiyuki/bash-win.git",
+    "directory": "packages/win32-x64"
+  },
+  "preferUnplugged": true
+}

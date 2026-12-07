@@ -12,3 +12,9 @@ out/
 *.dSYM/
 compile_commands.json
 .cache/
+packages/win32-x64/bin/
+packages/win32-x64/LICENSE
+packages/bash-win/LICENSE
+packages/bash-win/README.md
+packages/bash-win/skills/
+*.tgz

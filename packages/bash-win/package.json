@@ -1,0 +1,48 @@
+{
+  "name": "bash-win",
+  "version": "0.1.0",
+  "description": "One-command installer and Node.js SDK for bash-win (native Windows GNU Bash 5.2 + 28 bwtools POSIX utilities + Agent Skill).",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    },
+    "./skill": "./skills/bash-win/SKILL.md"
+  },
+  "bin": {
+    "bash-win": "./bin/bash-win.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "skills/bash-win/SKILL.md",
+    "index.js",
+    "index.d.ts",
+    "LICENSE",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@bash-win/win32-x64": "0.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "bash",
+    "windows",
+    "shell",
+    "posix",
+    "agent",
+    "coding-agent",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Haruhiyuki/bash-win.git",
+    "directory": "packages/bash-win"
+  }
+}

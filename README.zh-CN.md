@@ -22,35 +22,60 @@
 
 ## 快速开始
 
-直接运行 `bash.exe` 进入交互终端或执行脚本：
+### 一条命令完成全部配置（推荐）
+
+自动完成 4 件事：① 将原生 `bash.exe` 与 `bwtools.exe` 安装到 `%LOCALAPPDATA%\bash-win\bin`；② 以 NTFS 硬链接展开 28 个 POSIX 工具到 `tools\`；③ 更新用户 `PATH`（`bin` 在前、`tools` 追加到末尾，不覆盖用户原有 `git`/`rg`/`python`/GNU 工具）；④ 将全局 Agent Skill（`SKILL.md`）安装到 `%USERPROFILE%\.agents\skills\bash-win\` 以及已检测到的 `.claude` / `.codex` / `.cursor` / `.gemini` 全局技能目录：
+
+**通过 npm（Node.js >= 18，零 `postinstall` 下载脚本）：**
 
 ```powershell
-.\bash.exe
-.\bash.exe -euo pipefail -c 'echo "$((1 + 2))"'
+npx bash-win install
 ```
 
-### 可选：安装基础 POSIX 命令（`bwtools.exe`）
-
-如果目标 Windows 环境未安装 `ls`、`cat`、`grep`、`find`、`sed`、`diff` 等命令，可将 `bwtools.exe` 展开到独立目录（同卷优先创建 NTFS 硬链接，几乎不占额外磁盘空间）：
+**通过 PowerShell（零依赖，自动校验 SHA-256）：**
 
 ```powershell
+irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+```
+
+重开终端即可直接使用 `bwbash`（指向 `bash.exe` 的硬链接别名，避免与 WSL 的 `System32\bash.exe` 冲突）、`bash` 以及 `ls`、`grep`、`find`、`sed`、`diff`：
+
+```powershell
+bwbash
+bwbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
+```
+
+随时体检或彻底卸载（自动清理安装目录、用户 `PATH` 条目与全局 Skill）：
+
+```powershell
+npx bash-win doctor
+npx bash-win uninstall
+# 或使用 PowerShell：
+.\scripts\install.ps1 -Uninstall
+```
+
+### 在 Node.js / TypeScript Agent 宿主中编程接入
+
+```ts
+import { spawn } from 'node:child_process';
+import { bashPath, createShellEnv } from 'bash-win';
+
+// 按需展开 bwtools 硬链接并追加到子进程 PATH 末尾，不污染全局环境
+const env = createShellEnv();
+spawn(bashPath!, ['-euo', 'pipefail', '-c', 'ls -la && git status'], { env, stdio: 'inherit' });
+```
+
+### 免安装便携用法
+
+也可直接从任意目录单独运行 `bash.exe` 或 `bwtools.exe`：
+
+```powershell
+.\bash.exe -euo pipefail -c 'echo "$((1 + 2))"'
+.\bwtools.exe ls -la
 .\bwtools.exe --install C:\tools\bwtools-bin
 ```
 
-建议将该目录**追加到 `PATH` 末尾**，保证用户本机已安装的 `git`、`rg`、`python`、`node` 或其他 GNU 工具优先命中：
-
-```powershell
-$env:PATH = "$env:PATH;C:\tools\bwtools-bin"
-```
-
-也可以不安装入口文件，直接以子命令方式调用：
-
-```powershell
-.\bwtools.exe ls -la
-.\bwtools.exe grep --help
-```
-
-如需高速代码检索，直接将官方单文件 `rg.exe`（ripgrep）放入 `PATH` 即可配合使用。
+如需高速代码检索，将官方单文件 `rg.exe`（ripgrep）放入 `PATH` 即可配合使用；如只需单独安装 Agent Skill，可执行 `npx skills add Haruhiyuki/bash-win`。
 
 ## 功能概览
 
@@ -123,6 +148,13 @@ src/
   main.c       命令行入口与交互循环
 tools/
   bwtools/     独立的 28 命令单文件 POSIX 工具包
+packages/
+  bash-win/    npm 一键安装 CLI（`npx bash-win install`）与 Node.js SDK
+  win32-x64/   Windows x86_64 原生二进制平台包（`@bash-win/win32-x64`）
+scripts/
+  install.ps1  零依赖 PowerShell 一键安装 / 卸载脚本
+skills/
+  bash-win/    面向 Windows Coding Agent 的全局 Skill（`SKILL.md`）
 tests/
   probe/       原生子进程测试探针
   unit/        C 单元测试套件
