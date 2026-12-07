@@ -9,7 +9,7 @@
 | 产物 | 体积（x86_64, stripped） | 说明 |
 |---|---|---|
 | `bash.exe` | ~322 KB | GNU Bash 5.2 兼容 Shell，含 38 个内建命令与交互行编辑器 |
-| `bwtools.exe` | ~217 KB | 可选单文件多调用工具包，包含 28 个常用 POSIX 命令 |
+| `bwtools.exe` | ~217 KB | 可选单文件多调用工具包，基于原生 Win32 API 实现 28 个常用 POSIX 风格命令（零 POSIX 兼容层） |
 
 ## 设计出发点
 

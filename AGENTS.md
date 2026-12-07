@@ -18,7 +18,8 @@
 - `src/runtime/`：`ShellContext`、变量/作用域/数组、虚拟 FD 表、`ExecFlow`、混合管道、`trap`
 - `src/builtins/`：GNU Bash 内建命令（一律读写 `ctx->fds`，禁用全局 `printf`/`stdout`）
 - `src/lineedit/`：原生按键控制台行输入、Emacs 快捷键、历史搜索与 Tab 补全
-- `tools/bwtools/`：独立可解耦的 28 命令单文件 POSIX 工具包（仅依赖 `base`/`pal`/`pattern`）
+- `tools/bwtools/`：独立可解耦的 28 命令单文件工具包（POSIX 命令行规范，原生 Win32 实现，仅依赖 `base`/`pal`/`pattern`）
+- `packages/`、`scripts/`、`skills/`：一键分发层（npm 双包与 SDK、`install.ps1`、全局 Agent Skill `skills/bash-win/SKILL.md`）
 - `tests/`：`probe/`（原生测试探针）、`unit/`（C 单元测试）、`difftest/`（GNU Bash 5.2 差分测试）、`win32/`（真机专项测试）
 
 ## 3. 常用构建与验证命令

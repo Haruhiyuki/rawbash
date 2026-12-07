@@ -9,7 +9,7 @@ No WSL, no Cygwin, no MSYS2 runtime, and no third-party DLLs. Both stripped x86_
 | Binary | Size (x86_64, stripped) | Scope |
 |---|---|---|
 | `bash.exe` | ~322 KB | GNU Bash 5.2 compatible shell, 38 builtins, interactive line editor |
-| `bwtools.exe` | ~217 KB | Optional decoupled multicall toolkit with 28 core POSIX utilities |
+| `bwtools.exe` | ~217 KB | Optional decoupled toolkit with 28 standard POSIX-style utilities built directly on native Win32 APIs (zero compatibility layer) |
 
 ## Why
 

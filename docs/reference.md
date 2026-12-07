@@ -30,7 +30,7 @@ Supported flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>
 
 ## Standalone Toolkit (`bwtools.exe` — 28 utilities)
 
-Run `bwtools --list` or `<command> --help` for full flags.
+Standard POSIX command-line interfaces implemented directly on native Win32 APIs (no POSIX compatibility layer). Run `bwtools --list` or `<command> --help` for full flags.
 
 | Category | Utilities |
 |---|---|
@@ -64,3 +64,40 @@ Management flags on `bwtools.exe`:
 | `Tab` / `Tab Tab` | Complete command, `$VAR`/`${VAR}`, or path; double-Tab lists candidates |
 | `Ctrl+L` | Clear screen and redraw prompt |
 | `Ctrl+C` | Abort current line (`$? = 130`) |
+
+---
+
+## Installer CLI, PowerShell Script & Node.js SDK
+
+### npm CLI (`npx bash-win <command>`)
+
+```text
+npx bash-win install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
+npx bash-win uninstall [--prefix <dir>] [--no-path]
+npx bash-win doctor    [--prefix <dir>]
+npx bash-win path      [--from <dir>]
+npx bash-win skill-path
+```
+
+- Default install root: `%LOCALAPPDATA%\bash-win` (`bin\bash.exe`, `bin\bwbash.exe`, `bin\bwtools.exe`, `tools\*.exe`, `install-manifest.json`).
+- Use `bwbash` whenever `C:\Windows\System32\bash.exe` (WSL) is present in Machine `PATH` and shadows `bash`.
+
+### PowerShell Installer (`scripts/install.ps1`)
+
+```powershell
+# Remote one-command install (downloads latest GitHub Release & verifies SHA-256)
+irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+
+# Local / custom options
+.\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir[]>] [-NoTools] [-NoPath] [-NoSkill] [-Uninstall]
+```
+
+### Node.js / TypeScript SDK (`import ... from 'bash-win'`)
+
+| Export | Description |
+|---|---|
+| `bashPath` / `bwtoolsPath` | Resolved native executable paths from `@bash-win/win32-x64` (or `BASH_WIN_BIN_DIR`) |
+| `skillPath` | Path to bundled `SKILL.md` |
+| `ensureToolsDir(dir?)` | Idempotently expands the 28 `bwtools` hard links into `dir` |
+| `createShellEnv(baseEnv?, opts?)` | Returns a child environment with `tools\` appended to the end of `PATH` |
+| `install()` / `uninstall()` / `doctor()` | Programmatic equivalents of the CLI commands |

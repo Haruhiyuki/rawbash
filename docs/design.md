@@ -58,12 +58,28 @@ This document records the core invariants, Win32 implementation choices, and exp
 
 ## 3. Standalone Utility Bundle (`tools/bwtools/`)
 
+- Implements familiar POSIX command-line interfaces (`ls`, `grep`, `find`, `sed`, `diff`, `rm`, etc.) directly on native Win32 APIs (`src/pal/win32/`) — no POSIX compatibility layer or emulation DLL.
 - Shares only `bashwin_base`, `bashwin_pal`, and `bashwin_pattern` (no shell frontend/runtime linkage).
 - Uses `bw_fd_open_raw` so ordinary file arguments are never silently mapped (`/dev/null` stays literal).
 - `--install <dir>` creates real `.exe` entry points via same-volume hard links (copy fallback), refuses to overwrite existing files, and rolls back on partial failure.
 - Unknown flags and unsupported expressions fail fast with non-zero exit codes rather than silently doing partial work.
 
-## 4. Verification Matrix
+## 4. Distribution, One-Command Installer & Agent Skill (`packages/`, `scripts/`, `skills/`)
+
+To keep `bash.exe` completely free of embedded tools and implicit `PATH` mutation while still offering an out-of-the-box setup, installation is handled at the distribution layer:
+
+- **Two parity installers**:
+  - `npx bash-win install` (`packages/bash-win` + static `@bash-win/win32-x64` optional dependency — zero `postinstall` network scripts);
+  - `scripts/install.ps1` (zero-dependency PowerShell installer downloading GitHub Release `.zip` with SHA-256 verification).
+- **Installed layout (`%LOCALAPPDATA%\bash-win\`)**:
+  - `bin\bash.exe`, `bin\bwtools.exe`, plus a same-volume hard-link alias `bin\bwbash.exe` (0 extra disk space). Because Windows searches Machine `PATH` before User `PATH`, `C:\Windows\System32\bash.exe` (WSL stub) shadows User `PATH` for `bash`; invoking `bwbash` always reaches native `bash-win` without colliding with WSL, Git Bash, or npm's `bash-win` CLI.
+  - `tools\` populated by `bwtools.exe --install` (28 hard-linked `.exe` utilities).
+  - `install-manifest.json` recording installed paths and skill files so `uninstall` cleanly removes everything without residue.
+- **Lossless User `PATH` update**: reads and writes `HKCU:\Environment\Path` with `DoNotExpandEnvironmentNames` to preserve `REG_EXPAND_SZ` and `%...%` variables, prepends `bin\` and appends `tools\` (keeping existing user tools higher priority), and broadcasts `WM_SETTINGCHANGE`.
+- **Global Agent Skill (`skills/bash-win/SKILL.md`)**: installed to `%USERPROFILE%\.agents\skills\bash-win\SKILL.md` plus auto-detected existing agent home directories (`.claude`, `.codex`, `.cursor`, `.gemini\antigravity`, `.gemini\config`) without creating unused directories.
+- **Node.js / TypeScript SDK (`packages/bash-win`)**: exposes `bashPath`, `bwtoolsPath`, `skillPath`, `ensureToolsDir()`, and `createShellEnv()` so Agent harnesses can spawn native `bash.exe` with `bwtools` appended only to the child process `PATH`.
+
+## 5. Verification Matrix
 
 - **macOS / Linux (`BASHWIN_ENABLE_ASAN=ON`)**: 19 C unit/CLI test targets covering base structures, Win32 codec algorithms, POSIX PAL, lexer/parser, expander, line editor, runtime, CLI builtins, and all 28 `bwtools` commands; plus `difftest_gnu_bash` (82 differential cases, registered when GNU Bash 5+ is present on `PATH`, verified against GNU Bash 5.2). Run `ctest --test-dir build-host -N` to confirm `difftest_gnu_bash` is registered.
 - **Windows (`windows-latest` CI — MSVC + MinGW UCRT64)**: native unit suites, `tests/win32/test_win32_e2e.c` (ConPTY, Job Object tree kill, probe E2E), and automated PE import-table whitelist enforcement (`kernel32.dll`, `advapi32.dll`, `msvcrt.dll`, `ucrtbase.dll`, `api-ms-win-crt-*.dll`).
