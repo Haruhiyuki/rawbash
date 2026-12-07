@@ -1,6 +1,6 @@
 {
   "name": "@rawbash/win32-x64",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Prebuilt native Windows x86_64 binaries (bash.exe + bwtools.exe) for rawbash.",
   "license": "MIT",
   "os": [

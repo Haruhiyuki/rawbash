@@ -72,4 +72,12 @@ export declare function ensureToolsDir(targetDir?: string, options?: ResolveOpti
 export declare function createShellEnv(baseEnv?: NodeJS.ProcessEnv, options?: CreateShellEnvOptions): NodeJS.ProcessEnv;
 export declare function install(options?: InstallOptions): InstallManifest;
 export declare function uninstall(options?: UninstallOptions): UninstallResult;
+export interface McpServerOptions {
+    bashPath?: string | null;
+    toolsDir?: string | null;
+    env?: NodeJS.ProcessEnv | null;
+    cwd?: string;
+}
+
+export declare function startMcpServer(options?: McpServerOptions): unknown;
 export declare function doctor(options?: { prefix?: string; homeDir?: string; extraSkillDirs?: string[] }): DoctorResult;

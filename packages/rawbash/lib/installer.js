@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { resolveBinaries, resolveSkillPath } from './platform.js';
 
 export const BWTOOLS_APPLETS = [
-    'basename', 'cat', 'cp', 'cut', 'diff', 'dirname', 'env', 'find', 'grep', 'head',
-    'ls', 'mkdir', 'mktemp', 'mv', 'realpath', 'rm', 'rmdir', 'sed', 'seq', 'sleep',
-    'sort', 'tail', 'tee', 'touch', 'tr', 'uniq', 'wc', 'xargs',
+    'awk', 'base64', 'basename', 'cat', 'cp', 'cut', 'date', 'diff', 'dirname', 'env',
+    'find', 'grep', 'head', 'ln', 'ls', 'mkdir', 'mktemp', 'mv', 'realpath', 'rm',
+    'rmdir', 'sed', 'seq', 'sha256sum', 'sleep', 'sort', 'stat', 'tail', 'tee',
+    'timeout', 'touch', 'tr', 'uniq', 'wc', 'which', 'xargs',
 ];
 
 export function defaultPrefix() {
@@ -165,8 +167,8 @@ export function ensureToolsDir(targetDir, options = {}) {
         throw new Error('bwtools.exe is not available.');
     }
     const dir = path.resolve(targetDir || path.join(defaultPrefix(), 'tools'));
-    const sentinel = path.join(dir, 'ls.exe');
-    if (!options.force && fs.existsSync(sentinel)) {
+    const allPresent = BWTOOLS_APPLETS.every((a) => fs.existsSync(path.join(dir, `${a}.exe`)));
+    if (!options.force && allPresent) {
         return dir;
     }
     if (fs.existsSync(dir)) {
@@ -220,6 +222,10 @@ export function install(options = {}) {
     const destRawbash = path.join(binDir, 'rawbash.exe');
     const destBash = path.join(binDir, 'bash.exe');
     const destBwtools = path.join(binDir, 'bwtools.exe');
+    const mcpDir = path.join(prefix, 'mcp');
+    const mcpServerSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp.js');
+    const mcpServerDest = path.join(mcpDir, 'server.mjs');
+    const mcpShim = path.join(binDir, 'rawbash-mcp.cmd');
     fs.copyFileSync(srcBash, destRawbash);
     if (fs.existsSync(destBash)) fs.rmSync(destBash, { force: true });
     try {
@@ -229,6 +235,15 @@ export function install(options = {}) {
     }
     if (srcBwtools) {
         fs.copyFileSync(srcBwtools, destBwtools);
+    }
+    let installedMcpShim = null;
+    let installedMcpServer = null;
+    if (fs.existsSync(mcpServerSrc)) {
+        fs.mkdirSync(mcpDir, { recursive: true });
+        fs.copyFileSync(mcpServerSrc, mcpServerDest);
+        fs.writeFileSync(mcpShim, '@echo off\r\nnode "%~dp0..\\mcp\\server.mjs" %*\r\n', 'ascii');
+        installedMcpShim = mcpShim;
+        installedMcpServer = mcpServerDest;
     }
 
     let expandedTools = false;
@@ -279,6 +294,8 @@ export function install(options = {}) {
         prefix,
         binDir,
         toolsDir: expandedTools ? toolsDir : null,
+        mcpShim: installedMcpShim,
+        mcpServer: installedMcpServer,
         pathEntries: updatePath ? pathEntries : [],
         skillFiles,
         wslBashShadows,
@@ -319,6 +336,7 @@ export function uninstall(options = {}) {
 
     let pathEntries = [binDir, toolsDir];
     let skillFiles = [];
+    let mcpServer = null;
     if (fs.existsSync(manifestPath)) {
         try {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -327,6 +345,9 @@ export function uninstall(options = {}) {
             }
             if (Array.isArray(manifest.skillFiles)) {
                 skillFiles = manifest.skillFiles;
+            }
+            if (typeof manifest.mcpServer === 'string' && manifest.mcpServer) {
+                mcpServer = manifest.mcpServer;
             }
         } catch {
             // Fall back to defaults.
@@ -354,6 +375,13 @@ export function uninstall(options = {}) {
         updateWindowsUserPath({ remove: pathEntries });
     }
 
+    if (mcpServer && fs.existsSync(mcpServer)) {
+        fs.rmSync(mcpServer, { force: true });
+        const mcpDir = path.dirname(mcpServer);
+        if (fs.existsSync(mcpDir) && fs.readdirSync(mcpDir).length === 0) {
+            fs.rmdirSync(mcpDir);
+        }
+    }
     for (const dir of [toolsDir, binDir]) {
         if (fs.existsSync(dir)) {
             fs.rmSync(dir, { recursive: true, force: true });
@@ -392,10 +420,10 @@ export function doctor(options = {}) {
 
     const missingApplets = BWTOOLS_APPLETS.filter((a) => !fs.existsSync(path.join(toolsDir, `${a}.exe`)));
     checks.push({
-        name: 'bwtools (28 applets)',
+        name: `bwtools (${BWTOOLS_APPLETS.length} applets)`,
         ok: fs.existsSync(bwtoolsExe) && missingApplets.length === 0,
         detail: missingApplets.length === 0
-            ? `${toolsDir} (28/28 present)`
+            ? `${toolsDir} (${BWTOOLS_APPLETS.length}/${BWTOOLS_APPLETS.length} present)`
             : `missing ${missingApplets.length} applets in ${toolsDir}`,
     });
 

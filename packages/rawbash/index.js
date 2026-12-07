@@ -1,4 +1,5 @@
 import { resolveBinaries, resolveSkillPath } from './lib/platform.js';
+import { startMcpServer } from './lib/mcp.js';
 import {
     BWTOOLS_APPLETS,
     createShellEnv,
@@ -36,5 +37,6 @@ export {
     resolveBinaries,
     resolveSkillPath,
     resolveSkillTargets,
+    startMcpServer,
     uninstall,
 };

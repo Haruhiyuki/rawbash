@@ -1,17 +1,17 @@
 ---
 name: rawbash
-description: Use rawbash - native Windows GNU Bash 5.2 (rawbash.exe) and its 28 Win32-native companion utilities (bwtools) - on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
+description: Use rawbash - native Windows GNU Bash 5.2 (rawbash.exe) and its 36 Win32-native companion utilities (bwtools) - on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
 ---
 
 # rawbash (Native Windows GNU Bash 5.2)
 
-This Windows machine has **rawbash** installed: a pure C11 native Windows GNU Bash 5.2 compatible shell (`rawbash.exe`) with 28 companion POSIX-style utilities (`bwtools`, built directly on native Win32 APIs) appended to `PATH`.
+This Windows machine has **rawbash** installed: a pure C11 native Windows GNU Bash 5.2 compatible shell (`rawbash.exe`) with 36 companion POSIX-style utilities (`bwtools`, built directly on native Win32 APIs) appended to `PATH`.
 
 ## When to Use
 
 Prefer `rawbash` (avoids colliding with `C:\Windows\System32\bash.exe` WSL stubs or Git Bash) over PowerShell or `cmd.exe` on Windows when running:
 - Multi-step commands, pipelines, loops, arrays, or redirections (`rawbash -euo pipefail -c '...'`);
-- Standard Unix-style text/file workflows (`find`, `grep`, `sed`, `diff`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `seq`, `ls`, `rm`, `cp`, `mv`, `mkdir`, `mktemp`, `realpath`, `tee`);
+- Standard Unix-style text/file workflows (`find`, `grep`, `awk`, `sed`, `diff`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `seq`, `ls`, `rm`, `cp`, `mv`, `ln`, `mkdir`, `mktemp`, `realpath`, `stat`, `date`, `base64`, `sha256sum`, `timeout`, `which`, `tee`);
 - Process substitution (`diff <(sort a.txt) <(sort b.txt)`), heredocs, and `git` automation.
 
 Invoke `rawbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\rawbash\bin\rawbash.exe"` (or `& "$env:LOCALAPPDATA\rawbash\bin\rawbash.exe"` in PowerShell).
@@ -46,7 +46,7 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
    - `/dev/null` maps to `NUL` **only** as a redirection target (`>/dev/null 2>&1`).
    - `bwtools` treats `tee /dev/stderr` and `tee /dev/stdout` as file paths. Use Bash redirection `>&2` for stderr and normal stdout for stdout.
 2. **Tool precedence:**
-   - The 28 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
+   - The 36 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
    - Every `bwtools` utility supports `--help` and standard exit codes.
 3. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).

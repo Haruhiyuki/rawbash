@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   One-command installer / uninstaller for rawbash on Windows.
-  Installs rawbash.exe (+ bash.exe) and bwtools.exe, expands the 28 bwtools
+  Installs rawbash.exe (+ bash.exe) and bwtools.exe, expands the 36 bwtools
   utilities, configures User PATH (bin first, tools last), and installs the
   global Agent Skill (SKILL.md).
 
@@ -354,7 +354,7 @@ try {
     Write-Host 'rawbash installed successfully!' -ForegroundColor Green
     Write-Host "  Shell : $destRawbash (+ bash.exe)"
     if ($installedTools) {
-        Write-Host "  Tools : $toolsDir (28 POSIX-style utilities, appended to User PATH)"
+        Write-Host "  Tools : $toolsDir (36 POSIX-style utilities, appended to User PATH)"
     }
     if (-not $NoPath) {
         Write-Host '  PATH  : Updated HKCU:\Environment\Path (open a new terminal to use `rawbash` and `ls`)'

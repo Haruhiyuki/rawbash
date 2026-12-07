@@ -1,23 +1,35 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { defaultPrefix, doctor, install, resolveBinaries, resolveSkillPath, uninstall } from '../index.js';
+import {
+    BWTOOLS_APPLETS,
+    createShellEnv,
+    defaultPrefix,
+    doctor,
+    install,
+    resolveBinaries,
+    resolveSkillPath,
+    startMcpServer,
+    uninstall,
+} from '../index.js';
 
 function usage() {
     console.log(`Usage: npx @rawbash/cli <command> [options]
 
 Commands:
-  install       Install native rawbash.exe (+ bash.exe), expand 28 bwtools
-                utilities, configure User PATH, and install global Agent Skill
+  install       Install native rawbash.exe (+ bash.exe), expand ${BWTOOLS_APPLETS.length} bwtools
+                utilities, configure User PATH, install rawbash-mcp, and write Agent Skill
   uninstall     Remove installed binaries, User PATH entries, and global Skills
   doctor        Check installed binaries, bwtools applets, PATH, and Skills
+  mcp           Start zero-dependency stdio MCP server exposing the native \`bash\` tool
   path          Print resolved prebuilt bash.exe path
   skill-path    Print bundled SKILL.md path
 
 Options:
   --prefix <dir>       Install root (default: ${defaultPrefix()})
   --from <dir>         Use local directory containing bash.exe & bwtools.exe
+  --cwd <dir>          Default working directory for \`mcp\`
   --skill-dir <dir>    Additional global skill directory (repeatable)
-  --no-tools           Skip expanding the 28 bwtools utilities
+  --no-tools           Skip expanding the ${BWTOOLS_APPLETS.length} bwtools utilities
   --no-path            Skip modifying Windows User PATH
   --no-skill           Skip installing SKILL.md
   -h, --help           Show this help message`);
@@ -28,6 +40,7 @@ function parseArgs(argv) {
     const opts = {
         prefix: undefined,
         fromDir: undefined,
+        cwd: undefined,
         installTools: true,
         updatePath: true,
         installSkill: true,
@@ -39,6 +52,8 @@ function parseArgs(argv) {
             opts.prefix = argv[++i];
         } else if (a === '--from' && argv[i + 1]) {
             opts.fromDir = argv[++i];
+        } else if (a === '--cwd' && argv[i + 1]) {
+            opts.cwd = argv[++i];
         } else if (a === '--skill-dir' && argv[i + 1]) {
             opts.extraSkillDirs.push(argv[++i]);
         } else if (a === '--no-tools') {
@@ -72,7 +87,10 @@ try {
         console.log('rawbash installed successfully!');
         console.log(`  Shell : ${path.join(manifest.binDir, 'rawbash.exe')} (+ bash.exe)`);
         if (manifest.toolsDir) {
-            console.log(`  Tools : ${manifest.toolsDir} (28 POSIX-style utilities, appended to User PATH)`);
+            console.log(`  Tools : ${manifest.toolsDir} (${BWTOOLS_APPLETS.length} POSIX-style utilities, appended to User PATH)`);
+        }
+        if (manifest.mcpShim) {
+            console.log(`  MCP   : ${manifest.mcpShim} (zero-dependency stdio MCP server; run on demand)`);
         }
         if (manifest.pathEntries.length) {
             console.log('  PATH  : Updated HKCU:\\Environment\\Path (open a new terminal to use `rawbash` and `ls`)');
@@ -99,6 +117,23 @@ try {
             console.log(`  [${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
         }
         process.exit(res.ok ? 0 : 1);
+    } else if (command === 'mcp') {
+        let bashPath = null;
+        let env = null;
+        if (opts.fromDir) {
+            const resolved = resolveBinaries({ fromDir: opts.fromDir });
+            bashPath = resolved.bashPath;
+            env = createShellEnv(process.env, { fromDir: opts.fromDir });
+        } else {
+            try {
+                const resolved = resolveBinaries();
+                bashPath = resolved.bashPath;
+                env = createShellEnv(process.env);
+            } catch {
+                // Fall back to installed %LOCALAPPDATA%\rawbash or PATH auto-detection.
+            }
+        }
+        startMcpServer({ bashPath, env, cwd: opts.cwd });
     } else if (command === 'path') {
         const { bashPath } = resolveBinaries({ fromDir: opts.fromDir });
         console.log(bashPath);
