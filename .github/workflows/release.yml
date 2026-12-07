@@ -108,10 +108,15 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: Publish npm packages (when NPM_TOKEN is configured)
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
         shell: pwsh
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:NODE_AUTH_TOKEN)) {
+            Write-Host 'NPM_TOKEN secret not configured; skipping npm publish.'
+            exit 0
+          }
           npm publish ./packages/win32-x64 --access public
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm publish ./packages/bash-win --access public
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
