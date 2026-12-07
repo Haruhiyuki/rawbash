@@ -69,14 +69,14 @@ Management flags on `bwtools.exe`:
 
 ## Installer CLI, PowerShell Script & Node.js SDK
 
-### npm CLI (`npx rawbash <command>`)
+### npm CLI (`npx @rawbash/cli <command>`)
 
 ```text
-npx rawbash install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
-npx rawbash uninstall [--prefix <dir>] [--no-path]
-npx rawbash doctor    [--prefix <dir>]
-npx rawbash path      [--from <dir>]
-npx rawbash skill-path
+npx @rawbash/cli install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
+npx @rawbash/cli uninstall [--prefix <dir>] [--no-path]
+npx @rawbash/cli doctor    [--prefix <dir>]
+npx @rawbash/cli path      [--from <dir>]
+npx @rawbash/cli skill-path
 ```
 
 - Default install root: `%LOCALAPPDATA%\rawbash` (`bin\rawbash.exe`, `bin\bash.exe`, `bin\bwtools.exe`, `tools\*.exe`, `install-manifest.json`).
@@ -92,7 +92,7 @@ irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps
 .\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir[]>] [-NoTools] [-NoPath] [-NoSkill] [-Uninstall]
 ```
 
-### Node.js / TypeScript SDK (`import ... from 'rawbash'`)
+### Node.js / TypeScript SDK (`import ... from '@rawbash/cli'`)
 
 | Export | Description |
 |---|---|

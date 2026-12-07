@@ -3,7 +3,7 @@ import path from 'node:path';
 import { defaultPrefix, doctor, install, resolveBinaries, resolveSkillPath, uninstall } from '../index.js';
 
 function usage() {
-    console.log(`Usage: npx rawbash <command> [options]
+    console.log(`Usage: npx @rawbash/cli <command> [options]
 
 Commands:
   install       Install native rawbash.exe (+ bash.exe), expand 28 bwtools

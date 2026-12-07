@@ -69,7 +69,7 @@ This document records the core invariants, Win32 implementation choices, and exp
 To keep `bash.exe` completely free of embedded tools and implicit `PATH` mutation while still offering an out-of-the-box setup, installation is handled at the distribution layer:
 
 - **Two parity installers**:
-  - `npx rawbash install` (`packages/rawbash` + static `@rawbash/win32-x64` optional dependency — zero `postinstall` network scripts);
+  - `npx @rawbash/cli install` (`packages/rawbash` + static `@rawbash/win32-x64` optional dependency — zero `postinstall` network scripts);
   - `scripts/install.ps1` (zero-dependency PowerShell installer downloading GitHub Release `.zip` with SHA-256 verification).
 - **Installed layout (`%LOCALAPPDATA%\rawbash\`)**:
   - `bin\rawbash.exe`, `bin\bwtools.exe`, plus a same-volume hard-link `bin\bash.exe` (0 extra disk space). Because Windows searches Machine `PATH` before User `PATH`, `C:\Windows\System32\bash.exe` (WSL stub) shadows User `PATH` for `bash`; invoking `rawbash` always reaches the native shell without colliding with WSL or Git Bash.

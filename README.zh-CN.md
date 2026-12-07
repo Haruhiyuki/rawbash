@@ -29,7 +29,7 @@
 **通过 npm（Node.js >= 18，零 `postinstall` 下载脚本）：**
 
 ```powershell
-npx rawbash install
+npx @rawbash/cli install
 ```
 
 **通过 PowerShell（零依赖，自动校验 SHA-256）：**
@@ -48,8 +48,8 @@ rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
 随时体检或彻底卸载（自动清理安装目录、用户 `PATH` 条目与全局 Skill）：
 
 ```powershell
-npx rawbash doctor
-npx rawbash uninstall
+npx @rawbash/cli doctor
+npx @rawbash/cli uninstall
 # 或使用 PowerShell：
 .\scripts\install.ps1 -Uninstall
 ```
@@ -58,7 +58,7 @@ npx rawbash uninstall
 
 ```ts
 import { spawn } from 'node:child_process';
-import { bashPath, createShellEnv } from 'rawbash';
+import { bashPath, createShellEnv } from '@rawbash/cli';
 
 // 按需展开 bwtools 硬链接并追加到子进程 PATH 末尾，不污染全局环境
 const env = createShellEnv();
@@ -149,7 +149,7 @@ src/
 tools/
   bwtools/     独立的 28 命令单文件 POSIX 工具包
 packages/
-  rawbash/     npm 一键安装 CLI（`npx rawbash install`）与 Node.js SDK
+  rawbash/     npm 一键安装 CLI（`npx @rawbash/cli install`）与 Node.js SDK
   win32-x64/   Windows x86_64 原生二进制平台包（`@rawbash/win32-x64`）
 scripts/
   install.ps1  零依赖 PowerShell 一键安装 / 卸载脚本

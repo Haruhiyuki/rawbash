@@ -29,7 +29,7 @@ Installs native `rawbash.exe` (+ `bash.exe` hard link) and `bwtools.exe` into `%
 **Via npm (Node.js >= 18, zero `postinstall` downloads):**
 
 ```powershell
-npx rawbash install
+npx @rawbash/cli install
 ```
 
 **Via PowerShell (zero dependencies, verifies SHA-256):**
@@ -48,8 +48,8 @@ rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
 Check installation health or uninstall cleanly at any time:
 
 ```powershell
-npx rawbash doctor
-npx rawbash uninstall
+npx @rawbash/cli doctor
+npx @rawbash/cli uninstall
 # Or with PowerShell:
 .\scripts\install.ps1 -Uninstall
 ```
@@ -58,7 +58,7 @@ npx rawbash uninstall
 
 ```ts
 import { spawn } from 'node:child_process';
-import { bashPath, createShellEnv } from 'rawbash';
+import { bashPath, createShellEnv } from '@rawbash/cli';
 
 // Expands bwtools on demand and appends it to the end of child PATH
 const env = createShellEnv();
@@ -149,7 +149,7 @@ src/
 tools/
   bwtools/     Standalone 28-command multicall POSIX utility binary
 packages/
-  rawbash/     npm installer CLI (`npx rawbash install`) and Node.js SDK
+  rawbash/     npm installer CLI (`npx @rawbash/cli install`) and Node.js SDK
   win32-x64/   Platform binary package (`@rawbash/win32-x64`)
 scripts/
   install.ps1  Zero-dependency PowerShell one-command installer / uninstaller
