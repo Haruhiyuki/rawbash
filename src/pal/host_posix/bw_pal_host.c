@@ -926,13 +926,42 @@ bool bw_pal_link(const char *cwd, const char *target, const char *link_path, boo
     if (!symbolic && !bw_pal_resolve_path(cwd, target, &src)) {
         bw_sb_destroy(&dst); err(out_err, EINVAL); return false;
     }
-    if (force) {
-        if (unlink(dst.data) != 0 && errno != ENOENT) {
+    if (!symbolic) {
+        struct stat st_src, st_dst;
+        if (lstat(src.data, &st_src) != 0) {
             int e = errno; bw_sb_destroy(&dst); bw_sb_destroy(&src); err(out_err, e); return false;
+        }
+        if (lstat(dst.data, &st_dst) == 0 && st_src.st_dev == st_dst.st_dev && st_src.st_ino == st_dst.st_ino) {
+            bw_sb_destroy(&dst); bw_sb_destroy(&src);
+            err(out_err, force ? 0 : EEXIST);
+            return force;
         }
     }
     int rc = symbolic ? symlink(target, dst.data) : link(src.data, dst.data);
     int e = rc == 0 ? 0 : errno;
+    if (rc != 0 && force && e == EEXIST) {
+        /* 先在目标同目录创建临时链接再原子替换，失败时绝不破坏原文件。 */
+        static _Atomic uint64_t link_seq = 0;
+        BwStrBuf tmp = {0};
+        const char *slash = strrchr(dst.data, '/');
+        bool built = slash
+            ? (bw_sb_append(&tmp, dst.data, (size_t)(slash - dst.data + 1)) &&
+               bw_sb_appendf(&tmp, ".rawbash-ln-%u-%llu", (unsigned)getpid(),
+                             (unsigned long long)atomic_fetch_add(&link_seq, 1) + 1))
+            : bw_sb_appendf(&tmp, ".rawbash-ln-%u-%llu", (unsigned)getpid(),
+                            (unsigned long long)atomic_fetch_add(&link_seq, 1) + 1);
+        if (!built) { e = ENOMEM; }
+        else {
+            rc = symbolic ? symlink(target, tmp.data) : link(src.data, tmp.data);
+            if (rc == 0) {
+                if (rename(tmp.data, dst.data) == 0) { e = 0; }
+                else { e = errno; (void)unlink(tmp.data); rc = -1; }
+            } else {
+                e = errno;
+            }
+        }
+        bw_sb_destroy(&tmp);
+    }
     bw_sb_destroy(&dst); bw_sb_destroy(&src);
     err(out_err, e); return rc == 0;
 }

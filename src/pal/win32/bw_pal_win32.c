@@ -437,32 +437,42 @@ ptrdiff_t bw_fd_read_timeout(BwFd *f, void *buf, size_t n, uint64_t timeout_ms, 
             } else Sleep(slice);
         }
     }
-    /* Console TTY */
+    /* Console TTY：带截止时间读取需临时关闭 ENABLE_LINE_INPUT，防止输入部分字符不回车时挂死。 */
+    DWORD saved_mode = 0;
+    bool mode_changed = false;
+    if (n && GetConsoleMode(f->h, &saved_mode) && (saved_mode & ENABLE_LINE_INPUT)) {
+        if (SetConsoleMode(f->h, saved_mode & ~(DWORD)ENABLE_LINE_INPUT))
+            mode_changed = true;
+    }
+    ptrdiff_t result = -1;
     for (;;) {
-        if (bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); return -2; }
+        if (bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); result = -2; break; }
         ULONGLONG elapsed = GetTickCount64() - start;
         DWORD rem = elapsed >= timeout_ms ? 0 :
             (timeout_ms - elapsed > (uint64_t)(INFINITE - 1) ? (INFINITE - 1) : (DWORD)(timeout_ms - elapsed));
         HANDLE hs[2] = {f->h, cancel ? cancel->event : NULL};
         DWORD count = cancel ? 2 : 1;
         DWORD w = WaitForMultipleObjects(count, hs, FALSE, rem);
-        if (w == WAIT_TIMEOUT) { err(out_err, ETIMEDOUT); return -3; }
-        if (w == WAIT_OBJECT_0 + 1 || bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); return -2; }
-        if (w != WAIT_OBJECT_0) { err(out_err, winerr(GetLastError())); return -1; }
+        if (w == WAIT_TIMEOUT) { err(out_err, ETIMEDOUT); result = -3; break; }
+        if (w == WAIT_OBJECT_0 + 1 || bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); result = -2; break; }
+        if (w != WAIT_OBJECT_0) { err(out_err, winerr(GetLastError())); result = -1; break; }
         INPUT_RECORD rec = {0};
         DWORD got = 0;
-        if (!PeekConsoleInputW(f->h, &rec, 1, &got)) { err(out_err, winerr(GetLastError())); return -1; }
+        if (!PeekConsoleInputW(f->h, &rec, 1, &got)) { err(out_err, winerr(GetLastError())); result = -1; break; }
         if (!got) {
-            if (GetTickCount64() - start >= timeout_ms) { err(out_err, ETIMEDOUT); return -3; }
+            if (GetTickCount64() - start >= timeout_ms) { err(out_err, ETIMEDOUT); result = -3; break; }
             continue;
         }
-        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) {
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown || !rec.Event.KeyEvent.uChar.UnicodeChar) {
             (void)ReadConsoleInputW(f->h, &rec, 1, &got);
             continue;
         }
-        if (!n) { err(out_err, 0); return 1; }
-        return bw_fd_read(f, buf, n, out_err);
+        if (!n) { err(out_err, 0); result = 1; break; }
+        result = bw_fd_read(f, buf, n, out_err);
+        break;
     }
+    if (mode_changed) (void)SetConsoleMode(f->h, saved_mode);
+    return result;
 }
 ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
 {
@@ -1156,26 +1166,64 @@ bool bw_pal_link(const char *cwd, const char *target, const char *link_path, boo
     if (!target || !*target || !link_path || !*link_path) { err(out_err, EINVAL); return false; }
     wchar_t *dst = wide_path(cwd, link_path, out_err);
     if (!dst) return false;
-    if (force) {
-        DWORD attr = GetFileAttributesW(dst);
-        if (attr != INVALID_FILE_ATTRIBUTES) {
-            BOOL rm_ok = (attr & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(dst) : DeleteFileW(dst);
-            if (!rm_ok && (attr & FILE_ATTRIBUTE_READONLY)) {
-                (void)SetFileAttributesW(dst, attr & ~(DWORD)FILE_ATTRIBUTE_READONLY);
-                rm_ok = (attr & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(dst) : DeleteFileW(dst);
+    wchar_t *src = NULL;
+    if (!symbolic) {
+        src = wide_path(cwd, target, out_err);
+        if (!src) { free(dst); return false; }
+        DWORD src_attr = GetFileAttributesW(src);
+        if (src_attr == INVALID_FILE_ATTRIBUTES) {
+            DWORD e = GetLastError();
+            free(src); free(dst); err(out_err, winerr(e)); return false;
+        }
+        if (src_attr & FILE_ATTRIBUTE_DIRECTORY) {
+            free(src); free(dst); err(out_err, EPERM); return false;
+        }
+        HANDLE hs = CreateFileW(src, FILE_READ_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        HANDLE hd = CreateFileW(dst, FILE_READ_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (valid_handle(hs) && valid_handle(hd)) {
+            BY_HANDLE_FILE_INFORMATION is = {0}, id = {0};
+            bool same = GetFileInformationByHandle(hs, &is) && GetFileInformationByHandle(hd, &id) &&
+                is.dwVolumeSerialNumber == id.dwVolumeSerialNumber &&
+                is.nFileIndexHigh == id.nFileIndexHigh && is.nFileIndexLow == id.nFileIndexLow;
+            CloseHandle(hs); CloseHandle(hd);
+            if (same) {
+                free(src); free(dst);
+                err(out_err, force ? 0 : EEXIST);
+                return force;
             }
-            if (!rm_ok) {
-                DWORD e = GetLastError();
-                free(dst); err(out_err, winerr(e)); return false;
-            }
+        } else {
+            if (valid_handle(hs)) CloseHandle(hs);
+            if (valid_handle(hd)) CloseHandle(hd);
         }
     }
+    static volatile LONG link_seq = 0;
+    wchar_t *tmp = NULL;
+    wchar_t *create_at = dst;
+    bool replacing = false;
+    if (force && GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
+        /* 先在同目录成功创建临时链接，再原子替换已有目标；创建失败时绝不丢失原文件。 */
+        const wchar_t *slash = wcsrchr(dst, L'\\');
+        const wchar_t *fslash = wcsrchr(dst, L'/');
+        if (fslash && (!slash || fslash > slash)) slash = fslash;
+        size_t dir_len = slash ? (size_t)(slash - dst + 1) : 0;
+        tmp = malloc((dir_len + 64) * sizeof(wchar_t));
+        if (!tmp) { free(src); free(dst); err(out_err, ENOMEM); return false; }
+        if (dir_len) memcpy(tmp, dst, dir_len * sizeof(wchar_t));
+        swprintf(tmp + dir_len, 64, L".rawbash-ln-%lu-%ld",
+            (unsigned long)GetCurrentProcessId(), (long)InterlockedIncrement(&link_seq));
+        create_at = tmp;
+        replacing = true;
+    }
     if (!symbolic) {
-        wchar_t *src = wide_path(cwd, target, out_err);
-        if (!src) { free(dst); return false; }
-        BOOL ok = CreateHardLinkW(dst, src, NULL);
+        BOOL ok = CreateHardLinkW(create_at, src, NULL);
         DWORD e = ok ? ERROR_SUCCESS : GetLastError();
-        free(src); free(dst);
+        if (ok && replacing) {
+            ok = MoveFileExW(create_at, dst, MOVEFILE_REPLACE_EXISTING);
+            if (!ok) { e = GetLastError(); (void)DeleteFileW(create_at); }
+        }
+        free(tmp); free(src); free(dst);
         err(out_err, ok ? 0 : winerr(e));
         return ok != FALSE;
     }
@@ -1193,17 +1241,25 @@ bool bw_pal_link(const char *cwd, const char *target, const char *link_path, boo
     bw_sb_destroy(&resolved); bw_sb_destroy(&parent);
     uint16_t *wtarget = NULL; size_t wlen = 0;
     if (!bw_utf8_to_utf16(target, strlen(target), &wtarget, &wlen)) {
-        free(dst); err(out_err, ENOMEM); return false;
+        free(tmp); free(dst); err(out_err, ENOMEM); return false;
     }
     for (size_t i = 0; i < wlen; ++i) if (wtarget[i] == L'/') wtarget[i] = L'\\';
     DWORD flags = (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
-    BOOLEAN ok = CreateSymbolicLinkW(dst, (const wchar_t *)wtarget, flags);
+    BOOLEAN ok = CreateSymbolicLinkW(create_at, (const wchar_t *)wtarget, flags);
     DWORD e = ok ? ERROR_SUCCESS : GetLastError();
     if (!ok && e == ERROR_INVALID_PARAMETER) {
-        ok = CreateSymbolicLinkW(dst, (const wchar_t *)wtarget, is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u);
+        ok = CreateSymbolicLinkW(create_at, (const wchar_t *)wtarget, is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u);
         e = ok ? ERROR_SUCCESS : GetLastError();
     }
-    free(wtarget); free(dst);
+    if (ok && replacing) {
+        if (!MoveFileExW(create_at, dst, MOVEFILE_REPLACE_EXISTING)) {
+            e = GetLastError();
+            if (is_dir) (void)RemoveDirectoryW(create_at);
+            else (void)DeleteFileW(create_at);
+            ok = FALSE;
+        }
+    }
+    free(wtarget); free(tmp); free(dst);
     err(out_err, ok ? 0 : winerr(e));
     return ok != FALSE;
 }
