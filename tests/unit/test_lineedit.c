@@ -8,6 +8,10 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <utime.h>
+#include <time.h>
+#endif
 
 static void expect_history(BwHistory *h, size_t index, const char *expected)
 {
@@ -51,9 +55,14 @@ static void test_history(void)
     for (size_t i = 0; i < 501; i++) {
         assert(bw_history_add(h, i % 2 ? "a" : "b", 1));
     }
-    assert(bw_history_len(h) == 500);
+    assert(bw_history_len(h) == 0);
+    bw_history_set_limit(h, 2);
+    assert(bw_history_add(h, "a", 1) && bw_history_add(h, "b", 1));
     expect_history(h, 0, "a");
-    expect_history(h, 499, "b");
+    expect_history(h, 1, "b");
+    bw_history_set_limit(h, 0);
+    assert(bw_history_len(h) == 0 && bw_history_add(h, "c", 1));
+    assert(bw_history_len(h) == 0);
     bw_history_destroy(h);
     assert(!bw_history_create(SIZE_MAX));
 
@@ -379,6 +388,21 @@ static void test_history_file(void)
     assert(bw_history_len(check) == 2);
     expect_history(check, 0, "two");
     expect_history(check, 1, "three");
+#ifndef _WIN32
+    BwStrBuf lock = {0};
+    assert(bw_sb_append_cstr(&lock, full.data) &&
+           bw_sb_append_cstr(&lock, "/历史 文件.rawbash-lock"));
+    assert(bw_pal_mkdir(full.data, lock.data, NULL));
+    struct utimbuf old = {time(NULL)-20, time(NULL)-20};
+    assert(utime(lock.data, &old) == 0);
+    assert(bw_history_save_file(first, full.data, file, 2));
+    BwStat lock_stat = {0};
+    assert(!bw_pal_stat(full.data, lock.data, false, &lock_stat));
+    bw_sb_destroy(&lock);
+#endif
+    assert(bw_history_save_file(check, full.data, file, 0));
+    BwStat empty = {0};
+    assert(bw_pal_stat(full.data, file, true, &empty) && empty.size == 0);
     bw_history_destroy(first);
     bw_history_destroy(second);
     bw_history_destroy(check);
@@ -536,6 +560,10 @@ static void expect_completion(const char *input, const char *candidate, bool win
 
 static void test_path_quoting(void)
 {
+    expect_completion("x my\\ folder/hel", "my folder/hello.txt", true,
+                      "x 'my folder/hello.txt' ");
+    expect_completion("x my\\$file", "my$file.txt", true,
+                      "x 'my$file.txt' ");
     expect_completion("x my", "my folder/", false, "x my\\ folder/");
     expect_completion("x my\\ folder/hel", "my folder/hello world.txt", false,
                       "x my\\ folder/hello\\ world.txt ");

@@ -172,19 +172,53 @@ static bool sha_file(Tool *t, const char *name, char hex[65])
     return true;
 }
 
+static bool escaped_filename(const char *name)
+{
+    return strpbrk(name,"\\\n") != NULL;
+}
+
+static void emit_filename(Tool *t, const char *name)
+{
+    const char *start=name;
+    for (; *name; ++name) {
+        if (*name!='\\' && *name!='\n') continue;
+        emit(t,start,(size_t)(name-start));
+        say(t,*name=='\\'?"\\\\":"\\n");
+        start=name+1;
+    }
+    say(t,start);
+}
+
 static bool check_line(Tool *t, BwStrBuf *line, bool *seen)
 {
     if (line->len && line->data[line->len-1]=='\r') line->data[--line->len]=0;
-    bool valid=line->len>66 && line->data[64]==' ' && (line->data[65]==' ' || line->data[65]=='*') &&
+    bool escaped=line->len && line->data[0]=='\\';
+    size_t offset=escaped?1:0;
+    const char *hash=line->data?line->data+offset:"";
+    bool valid=line->len>66+offset && hash[64]==' ' && (hash[65]==' ' || hash[65]=='*') &&
         !memchr(line->data,0,line->len);
-    for (size_t i=0;valid && i<64;++i) valid=isxdigit((unsigned char)line->data[i])!=0;
+    for (size_t i=0;valid && i<64;++i) valid=isxdigit((unsigned char)hash[i])!=0;
     if (!valid) { diagnostic(t,NULL,"invalid checksum line",0); return false; }
+    char *name=line->data+offset+66;
+    if (escaped) {
+        char *out=name;
+        for (const char *p=name; *p; ++p) {
+            char c=*p;
+            if (c=='\\') {
+                c=*++p;
+                if (c=='n') c='\n';
+                else if (c!='\\') { diagnostic(t,NULL,"invalid checksum line",0); return false; }
+            }
+            *out++=c;
+        }
+        *out=0;
+    }
     *seen=true;
     char hex[65];
-    const char *name=line->data+66;
     bool ok=sha_file(t,name,hex);
-    for (size_t i=0;ok && i<64;++i) ok=hex[i]==tolower((unsigned char)line->data[i]);
-    say(t,name); say(t,ok ? ": OK\n" : ": FAILED\n");
+    for (size_t i=0;ok && i<64;++i) ok=hex[i]==tolower((unsigned char)hash[i]);
+    if (escaped_filename(name)) say(t,"\\");
+    emit_filename(t,name); say(t,ok ? ": OK\n" : ": FAILED\n");
     if (!ok) t->failed=true;
     return ok;
 }
@@ -228,7 +262,10 @@ int tool_sha256sum(Tool *t, int argc, char **argv)
         if (check) sha_check(t,name);
         else {
             char hex[65];
-            if (sha_file(t,name,hex)) { say(t,hex); say(t,"  "); say(t,name); say(t,"\n"); }
+            if (sha_file(t,name,hex)) {
+                if (escaped_filename(name)) say(t,"\\");
+                say(t,hex); say(t,"  "); emit_filename(t,name); say(t,"\n");
+            }
         }
     }
     return t->failed;

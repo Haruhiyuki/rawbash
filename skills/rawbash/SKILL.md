@@ -47,6 +47,7 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
    - `bwtools` treats `tee /dev/stderr` and `tee /dev/stdout` as file paths. Use Bash redirection `>&2` for stderr and normal stdout for stdout.
 2. **Tool precedence:**
    - The 36 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
+   - Note: Windows `System32` ships its own `find.exe`, `sort.exe`, and `timeout.exe` earlier in `PATH`; invoke `bwtools find ...`, `bwtools sort ...`, or `bwtools timeout ...` directly whenever you need the POSIX versions.
    - Every `bwtools` utility supports `--help` and standard exit codes.
 3. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).

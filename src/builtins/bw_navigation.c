@@ -246,6 +246,7 @@ static bool replace_dirs(BwShell *sh, BwStrList *dirs)
 }
 BI(dirs)
 {
+    if (!bw_reconcile_dirstack(sh)) return result(1);
     bool clear=false,full=false,lines=false,indexed=false;
     int i=1;
     for (;i<argc && argv[i][0]=='-' && argv[i][1] &&
@@ -273,6 +274,7 @@ BI(dirs)
 }
 BI(pushd)
 {
+    if (!bw_reconcile_dirstack(sh)) return result(1);
     bool no_cd=false;
     int i=1;
     for (;i<argc;++i) {
@@ -315,6 +317,7 @@ BI(pushd)
 }
 BI(popd)
 {
+    if (!bw_reconcile_dirstack(sh)) return result(1);
     bool no_cd=false;
     int i=1;
     for (;i<argc;++i) {

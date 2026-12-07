@@ -61,6 +61,9 @@ function autoResolveRuntime(options = {}) {
     if (options.bashPath && fs.existsSync(options.bashPath)) {
         return { bashPath: options.bashPath, toolsDir: explicitTools, env: explicitEnv };
     }
+    if (process.env.RAWBASH_BIN && fs.existsSync(process.env.RAWBASH_BIN)) {
+        return { bashPath: process.env.RAWBASH_BIN, toolsDir: explicitTools, env: explicitEnv };
+    }
 
     const here = path.dirname(fileURLToPath(import.meta.url));
     const exeName = process.platform === 'win32' ? 'rawbash.exe' : 'bash';

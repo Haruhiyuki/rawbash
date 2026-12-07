@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "builtins/bw_builtin_internal.h"
+#include "runtime/bw_internal.h"
 #include "base/bw_utf8.h"
 #include <time.h>
 #ifdef _WIN32
@@ -290,8 +291,7 @@ BI(read)
         char c;ptrdiff_t got;
         if(timed) {
             uint64_t elapsed=read_clock_ms()-start;
-            if(elapsed>=timeout) {timed_out=true;break;}
-            got=bw_fd_read_timeout(in,&c,1,timeout-elapsed,NULL);
+            got=bw_fd_read_timeout(in,&c,1,elapsed>=timeout?0:timeout-elapsed,NULL);
             if(got==-3) timed_out=true;
         } else got=bw_fd_read(in,&c,1,NULL);
         if(got<=0) break;
@@ -386,6 +386,8 @@ BI(mapfile)
         bw_var_array_clear(sh,array,BW_VAR_INDEXED_ARRAY);
     BwStrBuf line={0};
     intmax_t count=0;
+    BwVar *var=bw_find_var(sh,array);
+    BwArrayItem **cursor=NULL;
     while (ok && (!limit || count<limit)) {
         bool received=false;
         ptrdiff_t got=0;
@@ -400,9 +402,7 @@ BI(mapfile)
         if (!ok || !received) break;
         if (skip) {--skip;continue;}
         if (count>INTMAX_MAX-origin) {ok=false;break;}
-        char key[32];
-        snprintf(key,sizeof(key),"%" PRIdMAX,origin+count);
-        ok=bw_var_array_set(sh,array,key,str(&line));
+        ok=bw_array_set_index_next(sh,var,&cursor,(int64_t)(origin+count),str(&line));
         if (count==INTMAX_MAX) break;
         ++count;
     }

@@ -211,7 +211,6 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
     sh->cwd = bw_dup(p->cwd, strlen(p->cwd)); sh->pwd = bw_dup(p->pwd, strlen(p->pwd));
     bw_strlist_init(&sh->args);
     bw_shell_set_args(sh, p->arg0, (const char *const *)p->args.items, p->args.count);
-    sh->opt_char = p->opt_char;
     for (size_t i = 0; i < p->dirs.count; ++i) {
         if (!bw_strlist_push(&sh->dirs, p->dirs.items[i], strlen(p->dirs.items[i]))) {
             bw_shell_destroy(sh); return NULL;
@@ -300,10 +299,26 @@ bool bw_sync_dirstack(BwShell *sh)
         if (!bw_var_array_append(sh, "DIRSTACK", sh->dirs.items[i])) return false;
     return true;
 }
+bool bw_reconcile_dirstack(BwShell *sh)
+{
+    BwVar *v = bw_find_var(sh, "DIRSTACK");
+    if (!v || !(v->attrs & BW_VAR_INDEXED_ARRAY)) return true;
+    for (BwArrayItem *it = v->items; it; it = it->next) {
+        int64_t index = strtoll(it->key, NULL, 10);
+        if (index <= 0 || (uint64_t)index > sh->dirs.count) continue;
+        char **slot = &sh->dirs.items[(size_t)index - 1];
+        if (!strcmp(*slot, it->value)) continue;
+        char *copy = bw_dup(it->value, strlen(it->value));
+        if (!copy) return false;
+        free(*slot); *slot = copy;
+    }
+    return true;
+}
 bool bw_shell_chdir(BwShell *sh, const char *target, bool logical)
 {
+    if (!bw_reconcile_dirstack(sh)) return false;
     BwStrBuf path; bw_sb_init(&path);
-    BwStat st;
+    BwStat st = {0};
     bool ok = bw_pal_resolve_path(logical ? sh->pwd : sh->cwd, target, &path) &&
         bw_pal_stat(sh->cwd, bw_text(&path), true, &st) && st.is_dir;
     if (ok) {

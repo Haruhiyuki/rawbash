@@ -1,6 +1,7 @@
 #include "tools.h"
 #include "base/bw_arena.h"
 #include "base/bw_map.h"
+#include "base/bw_utf8.h"
 #include "expand/bw_regex.h"
 #include <ctype.h>
 #include <math.h>
@@ -412,13 +413,42 @@ static Value number_value(double n)
 {
     Value v={NULL,n,true}; return v;
 }
-static const char *str(Awk *a,Value v)
+static Value get_var(Awk *a,const char *name,const char *key);
+static const char *numeric_text(Awk *a,Value v,const char *format_name)
 {
     if (v.s) return v.s;
-    char buf[128];
-    int n=snprintf(buf,sizeof(buf),"%.15g",v.number==0?0:v.number);
-    if (n<0 || (size_t)n>=sizeof(buf)) awk_fail(a,"awk numeric formatting failed");
-    return copy_text(a,&a->temp,buf,(size_t)n);
+    const char *fmt="%.0f";
+    if (!isfinite(v.number) || trunc(v.number)!=v.number) {
+        Value setting=get_var(a,format_name,NULL);
+        fmt=setting.s?setting.s:"%.6g";
+        /* 只接受单个有界浮点转换，避免不匹配的可变参数。 */
+        const char *p=fmt;
+        if (*p++!='%') awk_fail(a,"invalid awk numeric format");
+        while (*p && strchr("-+ #0",*p)) ++p;
+        unsigned width=0,precision=0;
+        while (isdigit((unsigned char)*p)) {
+            width=width*10+(unsigned)(*p++-'0');
+            if (width>10000) awk_fail(a,"awk format width limit exceeded");
+        }
+        if (*p=='.') {
+            ++p;
+            while (isdigit((unsigned char)*p)) {
+                precision=precision*10+(unsigned)(*p++-'0');
+                if (precision>10000) awk_fail(a,"awk format precision limit exceeded");
+            }
+        }
+        if (!*p || !strchr("eEfFgG",*p) || p[1]) awk_fail(a,"invalid awk numeric format");
+    }
+    double n=v.number==0?0:v.number;
+    int size=snprintf(NULL,0,fmt,n);
+    if (size<0 || size>21000) awk_fail(a,"awk numeric formatting failed");
+    char *buf=allocate(a,&a->temp,(size_t)size+1,1);
+    if (snprintf(buf,(size_t)size+1,fmt,n)!=size) awk_fail(a,"awk numeric formatting failed");
+    return buf;
+}
+static const char *str(Awk *a,Value v)
+{
+    return numeric_text(a,v,"CONVFMT");
 }
 static double num(Value v) { return v.numeric ? v.number : v.s ? strtod(v.s,NULL) : 0; }
 static bool truth(Value v) { return v.numeric ? v.number!=0 : v.s && *v.s; }
@@ -500,13 +530,17 @@ static void delete_var(Awk *a,const char *name,const char *key)
         }
     }
 }
-static bool regex(Awk *a,const char *pattern,const char *text,BwRegexGroup *group)
+static bool regex_from(Awk *a,const char *pattern,const char *text,size_t len,size_t pos,BwRegexGroup *group)
 {
     BwRegexGroup g={0};
-    BwRegexStatus status=bw_regex_ere_match(pattern,strlen(pattern),text,strlen(text),false,&g,1,NULL);
+    BwRegexStatus status=bw_regex_ere_match_from(pattern,strlen(pattern),text,len,pos,false,&g,1,NULL);
     if (status!=BW_REGEX_MATCH && status!=BW_REGEX_NOMATCH) awk_fail(a,"invalid or too complex awk regular expression");
     if (group) *group=g;
     return status==BW_REGEX_MATCH;
+}
+static bool regex(Awk *a,const char *pattern,const char *text,BwRegexGroup *group)
+{
+    return regex_from(a,pattern,text,strlen(text),0,group);
 }
 typedef struct { const char *p,*end; bool done; } Split;
 static bool split_next(Awk *a,Split *s,const char *fs,Value *out)
@@ -746,19 +780,22 @@ static Value call(Awk *a,Node *n)
         Lvalue l=target?lvalue(a,target):(Lvalue){NULL,NULL,0,true};
         const char *s=str(a,load(a,l));
         Text result={0};
-        size_t count=0;
+        size_t count=0,pos=0,len=strlen(s);
         bool previous_nonempty=false;
         BwRegexGroup g={0};
-        while (regex(a,pat,s,&g)) {
+        while (regex_from(a,pat,s,len,pos,&g)) {
             step(a);
-            if (previous_nonempty && g.end==0) {
-                if (!*s) break;
-                append_text(a,&result,s++,1);
+            if (previous_nonempty && g.end==pos) {
+                if (pos==len) break;
+                uint32_t cp=0;
+                size_t n=bw_utf8_decode(s+pos,len-pos,&cp);
+                append_text(a,&result,s+pos,n);
+                pos+=n;
                 previous_nonempty=false;
                 continue;
             }
             ++count;
-            append_text(a,&result,s,g.start);
+            append_text(a,&result,s+pos,g.start-pos);
             for (const char *p=replacement;*p;++p) {
                 if (*p=='&') append_text(a,&result,s+g.start,g.end-g.start);
                 else {
@@ -766,16 +803,19 @@ static Value call(Awk *a,Node *n)
                     append_text(a,&result,p,1);
                 }
             }
-            s+=g.end;
+            pos=g.end;
             previous_nonempty=g.end>g.start;
-            if (*name=='s' || (*pat=='^' && !strchr(pat,'|'))) break;
+            if (*name=='s') break;
             if (g.start==g.end) {
-                if (!*s) break;
-                append_text(a,&result,s++,1);
+                if (pos==len) break;
+                uint32_t cp=0;
+                size_t n=bw_utf8_decode(s+pos,len-pos,&cp);
+                append_text(a,&result,s+pos,n);
+                pos+=n;
             }
         }
         if (count) {
-            append_string(a,&result,s);
+            append_string(a,&result,s+pos);
             store(a,l,string_value(text_result(&result),false));
         }
         return number_value((double)count);
@@ -939,10 +979,10 @@ static int execute_inner(Awk *a,Node *n)
             BwFd *fd=n->b?redirect(a,str(a,eval(a,n->b)),n->number==A_APPEND):NULL;
             if (n->op==A_PRINTF) print_text(a,fd,format_values(a,n->a));
             else {
-                if (!n->a) print_text(a,fd,str(a,a->fields[0]));
+                if (!n->a) print_text(a,fd,numeric_text(a,a->fields[0],"OFMT"));
                 for (Node *v=n->a;v;v=v->next) {
                     if (v!=n->a) print_text(a,fd,str(a,get_var(a,"OFS",NULL)));
-                    print_text(a,fd,str(a,eval(a,v)));
+                    print_text(a,fd,numeric_text(a,eval(a,v),"OFMT"));
                 }
                 print_text(a,fd,str(a,get_var(a,"ORS",NULL)));
             }
@@ -998,7 +1038,10 @@ static bool read_records(Awk *a,const char *name,double *nr)
     while (running && (n=read_input(a->tool,a->input,name,buf,sizeof(buf)))>0) {
         size_t i=0;
         while (i<(size_t)n && running) {
-            const char *end=memchr(buf+i,'\n',(size_t)n-i);
+            const char *rs=str(a,get_var(a,"RS",NULL));
+            /* 当前版本支持单字节分隔符；其余形式沿用换行分隔。 */
+            char delim=rs[0] && !rs[1]?rs[0]:'\n';
+            const char *end=memchr(buf+i,delim,(size_t)n-i);
             size_t len=end?(size_t)(end-(buf+i)):(size_t)n-i;
             if (len>1024*1024-a->line.len || !bw_sb_append(&a->line,buf+i,len))
                 awk_fail(a,"awk record too long");
@@ -1028,13 +1071,18 @@ static void read_program(Awk *a,const char *name)
     if (n<0) longjmp(a->fail,1);
     if (!bw_sb_push_char(&a->program,'\n')) awk_fail(a,"memory exhausted");
 }
-static void assign_option(Awk *a,const char *assignment)
+static const char *assignment_eq(const char *assignment)
 {
     const char *eq=strchr(assignment,'=');
-    if (!eq || eq==assignment || !(isalpha((unsigned char)*assignment) || *assignment=='_'))
-        awk_fail(a,"invalid awk option assignment");
+    if (!eq || eq==assignment || !(isalpha((unsigned char)*assignment) || *assignment=='_')) return NULL;
     for (const char *p=assignment;p<eq;++p)
-        if (!isalnum((unsigned char)*p) && *p!='_') awk_fail(a,"invalid awk option assignment");
+        if (!isalnum((unsigned char)*p) && *p!='_') return NULL;
+    return eq;
+}
+static void assign_option(Awk *a,const char *assignment)
+{
+    const char *eq=assignment_eq(assignment);
+    if (!eq) awk_fail(a,"invalid awk option assignment");
     const char *name=copy_text(a,&a->temp,assignment,(size_t)(eq-assignment));
     set_var(a,name,NULL,string_value(escaped_text(a,&a->temp,eq+1,strlen(eq+1)),true));
 }
@@ -1045,6 +1093,9 @@ static int run_awk(Awk *a,int argc,char **argv)
     set_var(a,"FS",NULL,string_value(" ",false));
     set_var(a,"OFS",NULL,string_value(" ",false));
     set_var(a,"ORS",NULL,string_value("\n",false));
+    set_var(a,"RS",NULL,string_value("\n",false));
+    set_var(a,"OFMT",NULL,string_value("%.6g",false));
+    set_var(a,"CONVFMT",NULL,string_value("%.6g",false));
     set_var(a,"NR",NULL,number_value(0)); set_var(a,"FNR",NULL,number_value(0));
     set_var(a,"NF",NULL,number_value(0)); set_var(a,"FILENAME",NULL,string_value("",false));
     reset_temp(a);
@@ -1081,9 +1132,15 @@ static int run_awk(Awk *a,int argc,char **argv)
     }
     double nr=0;
     if (running && needs_input) {
-        if (i==argc) (void)read_records(a,"-",&nr);
-        else for (;i<argc;++i)
-            if (!read_records(a,argv[i],&nr)) break;
+        bool had_file=false;
+        for (;i<argc && running;++i) {
+            if (assignment_eq(argv[i])) assign_option(a,argv[i]);
+            else {
+                had_file=true;
+                running=read_records(a,argv[i],&nr);
+            }
+        }
+        if (running && !had_file) (void)read_records(a,"-",&nr);
     }
     a->steps=0;
     for (Rule *r=a->rules;r;r=r->next) {

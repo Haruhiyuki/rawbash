@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef struct {
     char *line;
@@ -20,15 +21,27 @@ struct BwHistory {
     size_t loaded;
 };
 
+size_t bw_history_parse_limit(const char *value, size_t fallback)
+{
+    size_t limit = 0;
+    if (!value || !*value) return fallback;
+    for (; *value; value++) {
+        if (*value < '0' || *value > '9') return fallback;
+        size_t digit = (size_t)(*value - '0');
+        if (limit > (SIZE_MAX - digit) / 10) return fallback;
+        limit = limit * 10 + digit;
+    }
+    return limit <= SIZE_MAX / sizeof(HistoryEntry) ? limit : fallback;
+}
+
 BwHistory *bw_history_create(size_t max_entries)
 {
-    if (!max_entries) max_entries = 500;
     if (max_entries > SIZE_MAX / sizeof(HistoryEntry)) return NULL;
     BwHistory *h = malloc(sizeof(*h));
     if (!h) return NULL;
     h->cap = max_entries < 16 ? max_entries : 16;
-    h->entries = calloc(h->cap, sizeof(*h->entries));
-    if (!h->entries) {
+    h->entries = h->cap ? calloc(h->cap, sizeof(*h->entries)) : NULL;
+    if (h->cap && !h->entries) {
         free(h);
         return NULL;
     }
@@ -54,9 +67,23 @@ void bw_history_destroy(BwHistory *h)
     free(h);
 }
 
+void bw_history_set_limit(BwHistory *h, size_t max_entries)
+{
+    if (!h || max_entries > SIZE_MAX / sizeof(HistoryEntry)) return;
+    if (h->len > max_entries) {
+        size_t drop = h->len - max_entries;
+        for (size_t i = 0; i < drop; ++i) free(h->entries[i].line);
+        memmove(h->entries, h->entries + drop, max_entries * sizeof(*h->entries));
+        h->len = max_entries;
+        h->loaded = h->loaded > drop ? h->loaded - drop : 0;
+    }
+    h->max_entries = max_entries;
+}
+
 bool bw_history_add(BwHistory *h, const char *line, size_t len)
 {
     if (!h || (!line && len) || len == SIZE_MAX) return false;
+    if (!h->max_entries) return true;
     size_t i = 0;
     while (i < len && isspace((unsigned char)line[i])) i++;
     if (i == len) return true;
@@ -74,7 +101,7 @@ bool bw_history_add(BwHistory *h, const char *line, size_t len)
         if (h->loaded) h->loaded--;
         memmove(h->entries, h->entries + 1, h->len * sizeof(*h->entries));
     } else if (h->len == h->cap) {
-        size_t cap = h->cap > h->max_entries / 2 ? h->max_entries : h->cap * 2;
+        size_t cap = h->cap > h->max_entries / 2 ? h->max_entries : (h->cap ? h->cap * 2 : 1);
         HistoryEntry *entries = realloc(h->entries, cap * sizeof(*entries));
         if (!entries) { free(copy); return false; }
         h->entries = entries;
@@ -105,6 +132,7 @@ static bool history_read(BwHistory *h, const char *cwd, const char *path, bool *
     BwFd *fd = bw_fd_open_raw(cwd, path, BW_OPEN_READ, &err);
     *exists = fd != NULL;
     if (!fd) return err == ENOENT;
+    if (!h->max_entries) { bw_fd_release(fd); return true; }
     BwStrBuf line = {0};
     char buf[4096];
     ptrdiff_t n = 0;
@@ -162,7 +190,7 @@ static bool history_merge_lines(BwHistory *h, const HistoryEntry *entry)
 
 bool bw_history_save_file(BwHistory *h, const char *cwd, const char *path, size_t max_lines)
 {
-    if (!h || !path || !*path || !max_lines) return false;
+    if (!h || !path || !*path) return false;
     BwHistory *merged = bw_history_create(max_lines);
     BwStrBuf target = {0}, lock = {0}, tmpl = {0}, temp = {0};
     bool ok = false, locked = false, exists = false;
@@ -170,10 +198,22 @@ bool bw_history_save_file(BwHistory *h, const char *cwd, const char *path, size_
         !bw_sb_append_cstr(&lock, target.data) || !bw_sb_append_cstr(&lock, ".rawbash-lock") ||
         !bw_sb_append_cstr(&tmpl, target.data) || !bw_sb_append_cstr(&tmpl, ".XXXXXX")) goto done;
     /* 串行合并并原子替换；避免两个正常退出的会话相互覆盖。 */
+    bool recovered = false;
     for (size_t i = 0; i < 100; i++) {
         int err = 0;
         locked = bw_pal_mkdir(cwd, lock.data, &err);
         if (locked || err != EEXIST) break;
+        BwStat st = {0};
+        time_t now = time(NULL);
+        if (!recovered && now != (time_t)-1 &&
+            bw_pal_stat(cwd, lock.data, false, &st) && st.is_dir && !st.is_symlink &&
+            difftime(now, (time_t)st.mtime_sec) > 10.0) {
+            recovered = true;
+            if (bw_pal_rmdir(cwd, lock.data, NULL)) {
+                locked = bw_pal_mkdir(cwd, lock.data, &err);
+                if (locked || err != EEXIST) break;
+            }
+        }
         bw_pal_sleep_ms(10, NULL);
     }
     if (!locked || !history_read(merged, cwd, target.data, &exists)) goto done;

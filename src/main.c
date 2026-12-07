@@ -190,27 +190,23 @@ static void shell_complete_provider(BwCompKind kind, const char *prefix, size_t 
 }
 static size_t history_limit(BwShell *sh, const char *name, size_t fallback)
 {
-    const char *value = bw_var_get(sh, name);
-    size_t limit = 0;
-    if (!value || !*value) return fallback;
-    for (; *value; value++) {
-        if (*value < '0' || *value > '9') return fallback;
-        size_t digit = (size_t)(*value - '0');
-        if (limit > (SIZE_MAX - digit) / 10) return fallback;
-        limit = limit * 10 + digit;
-    }
-    return limit ? limit : fallback;
+    return bw_history_parse_limit(bw_var_get(sh, name), fallback);
 }
 
 static bool history_path(BwShell *sh, const char *cwd, BwStrBuf *out)
 {
     const char *file = bw_var_get(sh, "HISTFILE");
-    if (file) return *file && bw_pal_resolve_path(cwd, file, out);
+    return file && *file && bw_pal_resolve_path(cwd, file, out);
+}
+
+static bool history_default(BwShell *sh)
+{
+    if (bw_var_get(sh, "HISTFILE")) return true;
     const char *home = bw_var_get(sh, "HOME");
-    if (!home || !*home) return false;
+    if (!home || !*home) return true;
     BwStrBuf path = {0};
     bool ok = bw_sb_append_cstr(&path, home) && bw_sb_append_cstr(&path, "/.bash_history") &&
-        bw_pal_resolve_path(cwd, path.data, out);
+        bw_var_set(sh, "HISTFILE", path.data);
     bw_sb_destroy(&path);
     return ok;
 }
@@ -247,6 +243,7 @@ static int interactive(BwShell *sh, BwConsole *console)
     };
     int status=0;
     for(;;) {
+        bw_history_set_limit(history,history_limit(sh,"HISTSIZE",1000));
         bw_reap_background(sh);
         const char *user=bw_var_get(sh,"USER");if(!user) user=bw_var_get(sh,"USERNAME");
         const char *host=bw_var_get(sh,"HOSTNAME");if(!host) host=bw_var_get(sh,"COMPUTERNAME");
@@ -291,6 +288,7 @@ static int interactive(BwShell *sh, BwConsole *console)
     bw_shell_set_last_status(sh,status);
     bw_shell_run_exit_trap(sh);
     status=bw_shell_last_status(sh);
+    bw_history_set_limit(history,history_limit(sh,"HISTSIZE",1000));
     bw_sb_clear(&history_file);
     if (history_cwd.len && history_path(sh,history_cwd.data,&history_file))
         (void)bw_history_save_file(history,history_cwd.data,history_file.data,
@@ -374,6 +372,7 @@ static int bw_main_utf8(int argc,char **argv)
     bool interactive_loop=!cmd&&!file&&(bw_shell_opts(sh)->interactive||
         (bw_fd_is_tty(bw_ctx_get_fd(sh,0))&&bw_fd_is_tty(bw_ctx_get_fd(sh,2))));
     if(interactive_loop) bw_shell_opts(sh)->interactive=true;
+    if(bw_shell_opts(sh)->interactive && !history_default(sh)) {status=1;goto done;}
     BwExecResult init=startup(sh,login,norc,noprofile);
     if(init.flow==BW_FLOW_EXIT_SHELL) {status=init.status;goto exit_trap;}
     if(interactive_loop) {status=interactive(sh,console);goto done;}

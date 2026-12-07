@@ -52,9 +52,63 @@ static void cli(BwShell *sh,const char *const *argv,size_t argc,const char *inpu
     if(res.status!=code||strcmp(buf.data?buf.data:"",expected)) fprintf(stderr,"CLI 实际: [%s] %d, 期望: [%s] %d\n",buf.data?buf.data:"",res.status,expected,code);
     CHECK(res.status==code);CHECK(n==0);CHECK(!strcmp(buf.data?buf.data:"",expected));bw_sb_destroy(&buf);
 }
+static void history_rc(const char *home,const char *content)
+{
+    BwFd *fd=bw_fd_open_raw(home,".bashrc",BW_OPEN_WRITE_TRUNC,NULL);
+    CHECK(fd);
+    CHECK(bw_fd_write(fd,content,strlen(content),NULL)==(ptrdiff_t)strlen(content));
+    bw_fd_release(fd);
+}
+static void history_file_expect(const char *home,const char *expected)
+{
+    BwFd *fd=bw_fd_open_raw(home,".bash_history",BW_OPEN_READ,NULL);
+    CHECK(fd);
+    char buf[512]={0};
+    ptrdiff_t n=bw_fd_read(fd,buf,sizeof(buf),NULL);
+    CHECK(n==(ptrdiff_t)strlen(expected) && !memcmp(buf,expected,(size_t)n));
+    bw_fd_release(fd);
+}
+static void history_cli(const char *exe)
+{
+    BwShell *sh=bw_shell_create();CHECK(sh);
+    BwStrBuf home={0};
+    CHECK(bw_pal_mktemp(bw_shell_cwd(sh),"rawbash-cli-hist-XXXXXX",true,&home,NULL));
+    BwStrBuf full={0};
+    CHECK(bw_pal_resolve_path(bw_shell_cwd(sh),home.data,&full));
+    CHECK(bw_var_set(sh,"HOME",full.data) && bw_var_set_attr(sh,"HOME",BW_VAR_EXPORT,true));
+    CHECK(bw_var_unset(sh,"HISTFILE") && bw_var_unset(sh,"HISTSIZE") && bw_var_unset(sh,"HISTFILESIZE"));
+    const char *args[]={exe,"-i"};
+    BwStat st={0};
+    history_rc(full.data,"test \"$HISTFILE\" = \"$HOME/.bash_history\" && echo default; unset HISTFILE\n");
+    cli(sh,args,2,"echo hello\nexit\n","default\nhello\n",0);
+    CHECK(!bw_pal_stat(full.data,".bash_history",true,&st));
+    history_rc(full.data,"HISTFILE=\n");
+    cli(sh,args,2,"echo hello\nexit\n","hello\n",0);
+    CHECK(!bw_pal_stat(full.data,".bash_history",true,&st));
+    history_rc(full.data,"HISTSIZE=0\n");
+    cli(sh,args,2,"echo hello\nhistory\nexit\n","hello\n",0);
+    history_file_expect(full.data,"");
+    history_rc(full.data,"HISTSIZE=10; HISTFILESIZE=10\n");
+    cli(sh,args,2,"echo hello\nexit\n","hello\n",0);
+    history_file_expect(full.data,"echo hello\nexit\n");
+    cli(sh,args,2,"unset HISTFILE\nexit\n","",0);
+    history_file_expect(full.data,"echo hello\nexit\n");
+    cli(sh,args,2,"HISTFILE=\nexit\n","",0);
+    history_file_expect(full.data,"echo hello\nexit\n");
+    cli(sh,args,2,"HISTSIZE=0; history\nexit\n","",0);
+    history_file_expect(full.data,"echo hello\nexit\n");
+    history_rc(full.data,"HISTFILESIZE=0\n");
+    cli(sh,args,2,"echo hello\nexit\n","hello\n",0);
+    history_file_expect(full.data,"");
+    CHECK(bw_pal_unlink(full.data,".bashrc",false,NULL));
+    CHECK(bw_pal_unlink(full.data,".bash_history",false,NULL));
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh),home.data,NULL));
+    bw_sb_destroy(&home);bw_sb_destroy(&full);bw_shell_destroy(sh);
+}
 int main(int argc,char **argv)
 {
     CHECK(argc==3);
+    history_cli(argv[1]);
     BwShell *sh=bw_shell_create();CHECK(sh);
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
     size_t count=0;
@@ -111,6 +165,9 @@ int main(int argc,char **argv)
     capture(sh,"(base=$PWD; dirs -c; pushd uxcd_correct >/dev/null; test \"$PWD\" = \"${DIRSTACK[0]}\" && "
         "test \"$base\" = \"${DIRSTACK[1]}\" && pushd >/dev/null && test \"$PWD\" = \"$base\" && "
         "popd -n >/dev/null && test \"${#DIRSTACK[@]}\" = 1 && HOME=$PWD && dirs -p)","~\n",0);
+    capture(sh,"(target=$(cd uxcd_pair_a && pwd); dirs -c; pushd uxcd_correct >/dev/null; "
+        "DIRSTACK[1]=\"$target\"; dirs +1 >/dev/null; "
+        "popd >/dev/null && test \"$PWD\" = \"$target\")","",0);
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_correct",NULL));
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_a",NULL));
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),"uxcd_pair_b",NULL));
@@ -254,6 +311,29 @@ int main(int argc,char **argv)
         "printf '%s:%s:%s\\n' \"$opt\" \"$OPTIND\" \"${OPTARG-unset}\"; done; "
         "OPTIND=1; getopts ab opt; echo \"$opt:$OPTIND\"",
         "a:1:unset\nb:2:unset\no:3:arg\n?:4:z\n::5:x\na:1\n",0);
+    capture(sh,"set -- -ab; OPTIND=1; getopts ab opt; echo \"$opt:$OPTIND\"; "
+        "uxgetopts() { local OPTIND=1; getopts xy inner -xy; echo \"$inner:$OPTIND\"; }; "
+        "uxgetopts; getopts ab opt; echo \"$opt:$OPTIND\"",
+        "a:1\nx:1\nb:2\n",0);
+    capture(sh,"ux_lines=([0]=old [3]=keep [5]=tail); mapfile -t -O 1 ux_lines <<<$'one\\ntwo'; "
+        "printf '<%s>' \"${ux_lines[@]}\"","<old><one><two><keep><tail>",0);
+    capture(sh,"declare -ai ux_integers; mapfile -t ux_integers <<<$'1+2\\n4+5'; "
+        "printf '<%s>' \"${ux_integers[@]}\"","<3><9>",0);
+    char big[100001];
+    memset(big,'a',sizeof(big)-1);big[sizeof(big)-1]='\n';
+    BwFd *bigfd=bw_fd_open_raw(bw_shell_cwd(sh),"read-big.tmp",BW_OPEN_WRITE_TRUNC,NULL);
+    CHECK(bigfd && bw_fd_write(bigfd,big,sizeof(big),NULL)==(ptrdiff_t)sizeof(big));
+    bw_fd_release(bigfd);
+    capture(sh,"read -r -t 0.001 x <read-big.tmp && echo \"${#x}\"","100000\n",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"read-big.tmp",false,NULL));
+    /* 顺序写入大量记录；旧实现的逐项从头搜索会呈平方级增长。 */
+    for(size_t j=0;j<40000;j+=2) {big[j]='x';big[j+1]='\n';}
+    bigfd=bw_fd_open_raw(bw_shell_cwd(sh),"mapfile-big.tmp",BW_OPEN_WRITE_TRUNC,NULL);
+    CHECK(bigfd && bw_fd_write(bigfd,big,40000,NULL)==40000);
+    bw_fd_release(bigfd);
+    capture(sh,"mapfile -t ux_lines <mapfile-big.tmp && echo \"${#ux_lines[@]}\" \"${ux_lines[19999]}\"",
+        "20000 x\n",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"mapfile-big.tmp",false,NULL));
     capture(sh,"(printf partial; \"$BW_JOB_PROBE\" --sleep-ms 200) | "
         "{ read -r -t 0.05 x; printf '%s:%s' \"$?\" \"$x\"; }","142:partial",0);
     capture(sh,"x=unchanged; read -t 0 x <<<ready; test \"$x\" = unchanged && read -t 1 x <<<ready && echo \"$x\"","ready\n",0);
@@ -264,7 +344,7 @@ int main(int argc,char **argv)
     capture(sh,"set >&-","",1);
     capture(sh,"alias out='echo test'; alias >&-","",1);
     capture(sh,"trap 'echo ignored' EXIT; trap >&-","",1);
-    BwHistory *history=bw_history_create(0);CHECK(history);
+    BwHistory *history=bw_history_create(10);CHECK(history);
     CHECK(bw_history_add(history,"echo history",12));
     bw_shell_set_history(sh,history);
     capture(sh,"history >&-","",1);

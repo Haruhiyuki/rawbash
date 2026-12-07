@@ -168,7 +168,7 @@ static void run(Match *m,const Task *t,size_t pos,Captures *c,unsigned depth) {
         break;
     }
 }
-BwRegexStatus bw_regex_ere_match(const char *p,size_t pn,const char *s,size_t sn,bool nc,BwRegexGroup *g,size_t cap,size_t *gc) {
+BwRegexStatus bw_regex_ere_match_from(const char *p,size_t pn,const char *s,size_t sn,size_t start,bool nc,BwRegexGroup *g,size_t cap,size_t *gc) {
     if(gc) *gc=0;
     if(g) for(size_t i=0;i<cap;++i) g[i]=(BwRegexGroup){0};
     Parse parse={0}; parse.p=p; parse.n=pn;
@@ -176,7 +176,8 @@ BwRegexStatus bw_regex_ere_match(const char *p,size_t pn,const char *s,size_t sn
     if(parse.i!=pn) syntax(&parse);
     if(parse.err) return parse.err;
     Match m={0}; m.p=&parse; m.s=s; m.n=sn; m.nc=nc;
-    for(size_t i=0;;) {
+    if(start>sn) return BW_REGEX_NOMATCH;
+    for(size_t i=start;;) {
         Captures c={0}; Task t={root,0,0,0,NULL};
         run(&m,&t,i,&c,0);
         if(m.limit) return BW_REGEX_ERR_LIMIT;
@@ -190,4 +191,7 @@ BwRegexStatus bw_regex_ere_match(const char *p,size_t pn,const char *s,size_t sn
         uint32_t cp; i+=bw_utf8_decode(s+i,sn-i,&cp);
     }
     return BW_REGEX_NOMATCH;
+}
+BwRegexStatus bw_regex_ere_match(const char *p,size_t pn,const char *s,size_t sn,bool nc,BwRegexGroup *g,size_t cap,size_t *gc) {
+    return bw_regex_ere_match_from(p,pn,s,sn,0,nc,g,cap,gc);
 }

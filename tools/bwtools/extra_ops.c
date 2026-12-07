@@ -124,13 +124,13 @@ int tool_stat(Tool *t, int argc, char **argv)
             diagnostic(t, argv[i], "cannot stat", ENOENT); continue;
         }
         char perm[11] = {st.is_symlink ? 'l' : st.is_dir ? 'd' : '-'};
-        unsigned mode = 0;
-        for (size_t j = 0; j < 3; ++j) {
-            perm[1+j*3] = st.readable ? 'r' : '-';
-            perm[2+j*3] = st.writable ? 'w' : '-';
-            perm[3+j*3] = st.executable ? 'x' : '-';
-            mode = (mode << 3) | (st.readable ? 4u : 0u) | (st.writable ? 2u : 0u) | (st.executable ? 1u : 0u);
-        }
+        /* PAL 仅提供当前用户的访问能力，其他权限未知。 */
+        memcpy(perm + 1, "---------", 9);
+        perm[1] = st.readable ? 'r' : '-';
+        perm[2] = st.writable ? 'w' : '-';
+        perm[3] = st.executable ? 'x' : '-';
+        unsigned mode = (st.readable ? 0400u : 0u) | (st.writable ? 0200u : 0u) |
+            (st.executable ? 0100u : 0u);
         mode |= st.is_symlink ? 0120000u : st.is_dir ? 0040000u : st.is_regular ? 0100000u : 0u;
         BwStrBuf line = {0};
         bool ok = true;

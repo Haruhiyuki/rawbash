@@ -126,6 +126,12 @@ static void test_extra_commands(const char *binary, size_t binary_len)
         "4009326a08802e88f84e5ba9df2d92bad9a9e09568dabd2e5d7a289aa2d2c240  input\n";
     write_file("manifest", manifest, strlen(manifest));
     EXPECT("hashdata: OK\ninput: OK\n", "sha256sum", "-c", "manifest");
+    write_file("hash\\name\nline", "abc", 3);
+    EXPECT("\\ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  hash\\\\name\\nline\n",
+           "sha256sum", "hash\\name\nline");
+    write_file("escaped-manifest",out.data,out.len);
+    EXPECT("\\hash\\\\name\\nline: OK\n", "sha256sum", "-c", "escaped-manifest");
+    remove_file("escaped-manifest"); remove_file("hash\\name\nline");
     write_file("hashdata", "", 0);
     EXPECT("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  hashdata\n",
            "sha256sum", "hashdata");
@@ -135,6 +141,11 @@ static void test_extra_commands(const char *binary, size_t binary_len)
 
     EXPECT("", "ln", "input", "hard");
     EXPECT("", "ln", "-s", "input", "symbolic");
+    BwStrBuf private_path={0};
+    assert(bw_pal_resolve_path(directory,"hashdata",&private_path));
+    assert(chmod(private_path.data,0600)==0);
+    EXPECT("-rw------- 8180\n","stat","-c","%A %f","hashdata");
+    bw_sb_destroy(&private_path);
     EXPECT("hard|10|regular file\n", "stat", "-c", "%n|%s|%F", "hard");
     EXPECT("symbolic link\n", "stat", "--format=%F", "symbolic");
     EXPECT("10 regular file\n", "stat", "-L", "-c", "%s %F", "symbolic");
@@ -193,6 +204,15 @@ static void test_extra_commands(const char *binary, size_t binary_len)
            "for(k in a) sum+=k; print sum}");
     EXPECT("2 XbX\n1 !XbX\n", "awk",
            "BEGIN{x=\"ab\"; print gsub(/a*/,\"X\",x),x; print sub(/^/,\"!\",x),x}");
+    EXPECT("1 Xa\n2 XaaX\n", "awk",
+           "BEGIN{x=\"aa\"; print gsub(/^a|z/,\"X\",x),x; x=\"zaaz\"; print gsub(/^a|z/,\"X\",x),x}");
+    write_file("awk-rs1","a:b:",4);
+    write_file("awk-rs2","c:d",3);
+    EXPECT("A a\nA b\nB c\nB d\n", "awk","-v","RS=:","{print tag,$0}","tag=A","awk-rs1","tag=B","awk-rs2");
+    EXPECT("a\nb\n", "awk","BEGIN{RS=\":\"} {print}","awk-rs1");
+    EXPECT("0.33 2\n[0.3333] [2]\n", "awk",
+           "BEGIN{OFMT=\"%.2f\"; CONVFMT=\"%.4f\"; x=1/3; print x,2; print \"[\" x \"]\",\"[\" 2 \"]\"}");
+    remove_file("awk-rs1"); remove_file("awk-rs2");
     EXPECT("a|b\n", "awk", "-F", "[,:]+", "BEGIN{OFS=\"|\"; $0=\"a,::b\"; print $1,$2}");
     EXPECT("a\tb\n", "awk", "-v", "OFS=\\t", "BEGIN{print \"a\",\"b\"}");
     EXPECT("3 6 5\n", "awk",

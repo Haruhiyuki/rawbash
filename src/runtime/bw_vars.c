@@ -69,6 +69,7 @@ bool bw_var_temp(BwShell *sh, const char *name)
     if (!outer) return true;
     BwVar *v = bw_find_var(sh, name);
     v->attrs = outer->attrs;
+    v->opt_char = outer->opt_char;
     if (outer->value && !replace(&v->value, outer->value)) return false;
     BwArrayItem **slot = &v->items;
     for (BwArrayItem *it = outer->items; it; it = it->next) {
@@ -138,7 +139,7 @@ bool bw_var_unset(BwShell *sh, const char *name)
         if (!strcmp((*p)->name, name)) {
             BwVar *v = *p;
             if (v->attrs & BW_VAR_READONLY) return false;
-            if (!strcmp(name, "OPTIND")) sh->opt_char = 0;
+            if (!strcmp(name, "OPTIND")) v->opt_char = 0;
             if (sh->in_func_depth && v->scope == sh->scope) {
                 free(v->value); v->value = NULL; free_items(v->items); v->items = NULL; v->attrs = 0;
             } else { *p = v->next; free_var(v); }
@@ -188,14 +189,20 @@ bool bw_var_array_unset(BwShell *sh, const char *name, const char *key)
 static bool set_value(BwShell *sh, BwVar *v, char **slot, const char *value)
 {
     if (v->attrs & BW_VAR_READONLY) return false;
-    if (!strcmp(v->name, "OPTIND")) sh->opt_char = 0;
+    if (!strcmp(v->name, "OPTIND")) v->opt_char = 0;
+    char buf[32];
     if (v->attrs & BW_VAR_INTEGER) {
         int64_t n = 0;
         if (*value && !bw_arithmetic(sh, (BwSlice){value, strlen(value)}, &n)) return false;
-        char buf[32]; snprintf(buf, sizeof(buf), "%" PRId64, n);
-        return replace(slot, buf);
+        snprintf(buf, sizeof(buf), "%" PRId64, n);
+        value = buf;
     }
-    return replace(slot, value);
+    if (!replace(slot, value)) return false;
+    /* 同一语法单元内的 HISTSIZE=0; history 也必须立即清空。 */
+    if (sh->history && slot == &v->value && !strcmp(v->name, "HISTSIZE") &&
+        bw_find_var(sh, v->name) == v)
+        bw_history_set_limit(sh->history, bw_history_parse_limit(v->value, 1000));
+    return true;
 }
 bool bw_var_set(BwShell *sh, const char *name, const char *value)
 {
@@ -270,6 +277,39 @@ bool bw_array_set_var(BwShell *sh, BwVar *v, const char *key, const char *value)
     }
     it->next = *slot; *slot = it; return true;
 }
+/* 顺序写入使用单调游标，保留稀疏数组中的未覆盖元素。 */
+bool bw_array_set_index_next(BwShell *sh, BwVar *v, BwArrayItem ***cursor,
+                             int64_t index, const char *value)
+{
+    if (!v || !(v->attrs & BW_VAR_INDEXED_ARRAY) || (v->attrs & BW_VAR_READONLY)) return false;
+    char key[32];
+    snprintf(key, sizeof(key), "%" PRId64, index);
+    /* 先处理整数表达式的副作用，再定位插入点。算术赋值只能插入或更新项，
+       不会删除已写入的节点，因此顺序游标仍然有效。 */
+    char integer[32];
+    if (v->attrs & BW_VAR_INTEGER) {
+        int64_t n = 0;
+        if (*value && !bw_arithmetic(sh, (BwSlice){value, strlen(value)}, &n)) return false;
+        snprintf(integer, sizeof(integer), "%" PRId64, n);
+        value = integer;
+    }
+    if (!strcmp(v->name, "OPTIND")) v->opt_char = 0;
+    BwArrayItem **slot = *cursor ? *cursor : &v->items;
+    while (*slot && strtoll((*slot)->key, NULL, 10) < index) slot = &(*slot)->next;
+    if (*slot && !strcmp((*slot)->key, key)) {
+        if (!replace(&(*slot)->value, value)) return false;
+    } else {
+        BwArrayItem *it = calloc(1, sizeof(*it));
+        if (!it) return false;
+        it->key = bw_dup(key, strlen(key));
+        if (!it->key || !replace(&it->value, value)) {
+            free_items(it); return false;
+        }
+        it->next = *slot; *slot = it;
+    }
+    *cursor = &(*slot)->next;
+    return true;
+}
 bool bw_var_array_set(BwShell *sh, const char *name, const char *key, const char *value)
 {
     return bw_array_set_var(sh, ensure(sh, name), key, value);
@@ -338,7 +378,7 @@ bool bw_vars_clone(BwShell *dst, const BwShell *src)
         BwVar *n = calloc(1, sizeof(*n));
         if (!n) return false;
         *slot = n; slot = &n->next;
-        n->scope = v->scope; n->attrs = v->attrs;
+        n->scope = v->scope; n->attrs = v->attrs; n->opt_char = v->opt_char;
         n->name = bw_dup(v->name, strlen(v->name));
         if (!n->name || (v->value && !replace(&n->value, v->value))) return false;
         BwArrayItem **item = &n->items;

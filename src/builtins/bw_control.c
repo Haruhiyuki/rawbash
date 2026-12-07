@@ -183,7 +183,8 @@ BI(getopts)
     if (!index || !integer(index, &parsed, 10) || parsed < 1 ||
         (uintmax_t)parsed > SIZE_MAX) parsed = 1;
     size_t i = (size_t)parsed - 1;
-    size_t offset = sh->opt_char ? sh->opt_char : 1;
+    BwVar *optind = bw_find_var(sh, "OPTIND");
+    size_t offset = optind && optind->opt_char ? optind->opt_char : 1;
     const char *arg = i < count ? (argc > 3 ? argv[i + 3] : bw_shell_arg(sh, i)) : NULL;
     char name[2] = {'?', 0}, option[2] = {0};
     const char *value = NULL;
@@ -229,6 +230,7 @@ BI(getopts)
     bool ok = bw_var_set(sh, "OPTIND", next) &&
         (value ? bw_var_set(sh, "OPTARG", value) : bw_var_unset(sh, "OPTARG")) &&
         bw_var_set(sh, argv[2], name);
-    sh->opt_char = offset;
+    optind = bw_find_var(sh, "OPTIND");
+    if (ok && optind) optind->opt_char = offset;
     return result(ok ? status : 1);
 }

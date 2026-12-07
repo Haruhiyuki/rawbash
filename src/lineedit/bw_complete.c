@@ -193,7 +193,7 @@ bool bw_complete_apply(BwStrBuf *line, size_t *cursor, const BwLineEditOpts *opt
             token = true;
             bool escaped = false;
             if (ch == '\\' && i + 1 < *cursor &&
-                ((!quote && !win_path) ||
+                ((!quote && (!win_path || (line->data[i+1] != '\\' && escape_needed(line->data[i+1])))) ||
                  (quote == '"' && strchr("$`\\\"\n", line->data[i+1])) ||
                  (!quote && quote_style == '\'' && i > start &&
                   line->data[i-1] == '\'' && line->data[i+1] == '\''))) {

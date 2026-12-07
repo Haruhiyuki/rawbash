@@ -9,4 +9,9 @@ typedef enum { BW_REGEX_MATCH = 0, BW_REGEX_NOMATCH = 1, BW_REGEX_ERR_SYNTAX = 2
 BwRegexStatus bw_regex_ere_match(const char *pattern, size_t pat_len, const char *text,
                                  size_t text_len, bool nocase, BwRegexGroup *groups,
                                  size_t max_groups, size_t *out_group_count);
+/* 从原串的字节偏移开始搜索；锚点仍相对于完整原串。 */
+BwRegexStatus bw_regex_ere_match_from(const char *pattern, size_t pat_len, const char *text,
+                                      size_t text_len, size_t start_offset, bool nocase,
+                                      BwRegexGroup *groups, size_t max_groups,
+                                      size_t *out_group_count);
 #endif

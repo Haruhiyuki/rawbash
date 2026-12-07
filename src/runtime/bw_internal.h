@@ -12,7 +12,7 @@ typedef struct BwArrayItem {
 struct BwVar {
     char *name, *value;
     unsigned attrs;
-    size_t scope;
+    size_t scope, opt_char;
     BwArrayItem *items;
     BwVar *next;
 };
@@ -34,7 +34,6 @@ struct BwShell {
     char *cwd, *pwd, *arg0;
     BwStrList args;
     BwStrList dirs; /* 当前目录以外的栈项，栈顶在前。 */
-    size_t opt_char;
     BwBuiltinLookupFn lookup;
     BwJob *job;
     BwCancelToken *cancel;
@@ -73,6 +72,8 @@ bool bw_var_temp(BwShell *, const char *);
 bool bw_var_array_clear(BwShell *, const char *, unsigned);
 void bw_vars_pop(BwShell *);
 bool bw_sync_dirstack(BwShell *);
+bool bw_reconcile_dirstack(BwShell *);
+bool bw_array_set_index_next(BwShell *, BwVar *, BwArrayItem ***, int64_t, const char *);
 void bw_vars_free(BwVar *);
 bool bw_vars_clone(BwShell *, const BwShell *);
 BwNamed *bw_named_get(BwNamed *, const char *, size_t);

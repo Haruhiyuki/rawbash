@@ -380,6 +380,22 @@ OPTIND=1; OPTERR=0; getopts x opt -z; echo "$opt:$OPTIND:${OPTARG-unset}"
 OPTIND=1; OPTERR=1; getopts x: opt -z -x; echo "$opt:$OPTIND:${OPTARG-unset}"
 getopts x: opt -z -x; echo "$opt:$OPTIND:${OPTARG-unset}"
 SCRIPT
+case_test getopts_local_cursor <<'SCRIPT'
+set -- -ab
+OPTIND=1; getopts ab opt; echo "$opt:$OPTIND"
+f() { local OPTIND=1; getopts xy inner -xy; echo "$inner:$OPTIND"; }
+f; getopts ab opt; echo "$opt:$OPTIND"
+SCRIPT
+case_test dirstack_mutation <<'SCRIPT'
+mkdir a b
+HOME=$PWD
+base=$PWD
+pushd a >/dev/null
+DIRSTACK[1]=$base/b
+dirs +1
+popd
+test "$PWD" = "$base/b" && echo changed
+SCRIPT
 case_test directory_stack <<'SCRIPT'
 mkdir a b
 HOME=$PWD
@@ -388,6 +404,15 @@ pushd; pushd +2; popd -n +1; dirs -p
 pushd -n extra; dirs -v; popd -n; dirs
 test "${DIRSTACK[0]}" = "$PWD" && echo synced
 dirs -c; dirs
+SCRIPT
+case_test mapfile_sparse_origin <<'SCRIPT'
+a=([0]=old [3]=keep [5]=tail)
+mapfile -t -O 1 a <<<$'one\ntwo'
+printf '<%s>\n' "${a[@]}"
+SCRIPT
+case_test read_regular_file_timeout <<'SCRIPT'
+printf '%0100000d\n' 0 > big
+read -r -t 0.001 x <big && echo "${#x}"
 SCRIPT
 case_test read_timeout <<'SCRIPT'
 (printf partial; "$BW_TEST_PROBE" --sleep-ms 200) | { read -r -t 0.05 x; printf '%s:<%s>\n' "$?" "$x"; }

@@ -7,7 +7,10 @@
 typedef struct BwHistory BwHistory;
 
 /* 上限为 0 时使用默认的 500 条；索引 0 为最旧记录。 */
+/* 仅无效或未设置的值使用默认容量，显式零合法。 */
+size_t bw_history_parse_limit(const char *value, size_t fallback);
 BwHistory *bw_history_create(size_t max_entries);
+void bw_history_set_limit(BwHistory *h, size_t max_entries);
 void bw_history_destroy(BwHistory *h);
 bool bw_history_add(BwHistory *h, const char *line, size_t len);
 size_t bw_history_len(const BwHistory *h);

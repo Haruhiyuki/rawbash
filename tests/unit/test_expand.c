@@ -117,6 +117,11 @@ static void regex(void) {
     const char *bad="^(a|aa)*b$";
     assert(bw_regex_ere_match(bad,strlen(bad),"aaaaaaaaaaaaaaaaaaaaaaaaaaaa",28,false,g,4,&n)==BW_REGEX_ERR_LIMIT);
     assert(bw_regex_ere_match("^b$",3,"ab",2,false,g,4,&n)==BW_REGEX_NOMATCH);
+    assert(bw_regex_ere_match_from("^a|z",4,"aaz",3,1,false,g,4,&n)==BW_REGEX_MATCH);
+    assert(g[0].start==2 && g[0].end==3);
+    assert(bw_regex_ere_match_from("^a",2,"aa",2,1,false,g,4,&n)==BW_REGEX_NOMATCH);
+    assert(bw_regex_ere_match_from("$",1,"aa",2,2,false,g,4,&n)==BW_REGEX_MATCH);
+    assert(g[0].start==2 && g[0].end==2);
 }
 int main(void) {
     arith(); patterns(); regex();
