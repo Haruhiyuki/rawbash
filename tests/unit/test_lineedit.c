@@ -105,7 +105,7 @@ static void writer(void *arg)
 
 static void test_stream(void)
 {
-    BwFd *r, *w, *prompt_r, *prompt_w;
+    BwFd *r = NULL, *w = NULL, *prompt_r = NULL, *prompt_w = NULL;
     assert(bw_fd_pipe(&r, &w, NULL));
     assert(bw_fd_pipe(&prompt_r, &prompt_w, NULL));
     BwHistory *h = bw_history_create(10);
@@ -154,7 +154,7 @@ static void test_stream(void)
 
 static void test_cancel(void)
 {
-    BwFd *r, *w;
+    BwFd *r = NULL, *w = NULL;
     BwStrBuf out;
     bw_sb_init(&out);
     BwCancelToken *cancel = bw_cancel_create();
@@ -341,7 +341,7 @@ static void capture_keys(const BwKeyEvent *keys, size_t n, const char *prompt,
                          BwHistory *h, const BwLineEditOpts *opts, const char *expected,
                          BwStrBuf *render)
 {
-    BwFd *r, *w;
+    BwFd *r = NULL, *w = NULL;
     assert(bw_fd_pipe(&r, &w, NULL));
     BwStrBuf out = {0};
     assert(bw_lineedit_run_keys(keys, n, w, prompt, h, opts, &out) == BW_LINE_OK);

@@ -200,7 +200,7 @@ static int run_shell(const wchar_t *script, DWORD limit, Result *r)
 static int expect(const char *name, const wchar_t *script, DWORD code,
                   const char *out, const char *err)
 {
-    Result r;
+    Result r = {0};
     int ok = run_shell(script, 5000, &r) && r.status == code &&
              same(&r.out, out) && same(&r.err, err);
     if (!ok) show_result(name, &r);
@@ -298,7 +298,7 @@ static void test_batch(void)
     };
     for (size_t i = 0; i < COUNT(blocked); ++i) {
         DeleteFileW(marker);
-        Result r;
+        Result r = {0};
         ok = run_shell(blocked[i].script, 5000, &r) && r.status == 126 &&
              r.out.length == 0 && r.err.length != 0 &&
              GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES &&
@@ -318,7 +318,7 @@ static void test_job(void)
     HANDLE grandchild = NULL;
     ULONGLONG deadline = GetTickCount64() + 5000;
     while (GetTickCount64() < deadline) {
-        Bytes bytes;
+        Bytes bytes = {0};
         if (read_bytes(L"grandchild.pid", &bytes) && bytes.length > 1 &&
             bytes.bytes[bytes.length - 1] == '\n') {
             char *end = NULL;
@@ -350,7 +350,7 @@ static void test_job(void)
 
 static void test_pipeline(void)
 {
-    Result r;
+    Result r = {0};
     int ok = run_shell(L"\"$BW_TEST_PROBE\" --write-bytes 200000 65 | "
                        L"\"$BW_TEST_PROBE\" --early-close", 5000, &r) &&
              r.status == 0 && r.out.length == 0;
@@ -558,7 +558,7 @@ static void test_bwtools(void)
            L"\"$BW_TEST_TOOLS\" dirname 'C:\\foo\\bar.txt'; "
            L"\"$BW_TEST_TOOLS\" ls -F '工具 空格'",
            0, "bar\nC:\\foo\nsub/\n", "");
-    Result r;
+    Result r = {0};
     const char binary[] = {'a', '\r', '\n', 0, 26, '\n', 'z'};
     wchar_t path[MAX_PATH];
     DWORD written = 0;
@@ -596,7 +596,7 @@ static void test_bwtools(void)
                    L"\"$BW_TEST_TOOLS\" --install conflict", 5000, &r) &&
          r.status != 0 && r.err.length != 0 && path_for(path, L"conflict\\basename.exe") &&
          GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
-    Bytes preserved;
+    Bytes preserved = {0};
     ok = ok && read_bytes(L"conflict\\tail.exe", &preserved) && same(&preserved, "keep");
     report("bwtools 安装冲突无半套入口并保留原文件", ok);
     if (path_for(path, L"conflict\\tail.exe")) DeleteFileW(path);
@@ -648,7 +648,7 @@ static void test_ntfs_rm_and_procsub(void)
              SetFileAttributesW(ro_sub, FILE_ATTRIBUTE_READONLY) != 0 &&
              SetFileAttributesW(tree, FILE_ATTRIBUTE_READONLY) != 0;
     }
-    Result r;
+    Result r = {0};
     ok = ok && run_shell(L"\"$BW_TEST_TOOLS\" rm -rf ro_tree", 5000, &r) &&
          r.status == 0 && r.err.length == 0 &&
          GetFileAttributesW(tree) == INVALID_FILE_ATTRIBUTES;

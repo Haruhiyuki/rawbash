@@ -243,7 +243,7 @@ int main(int argc, char **argv)
     file_value(sh, "runtime-redir-a", "replaced\n\n");
     (void)remove("runtime-redir-f");
     check(sh, "f() { echo body; } >runtime-redir-f");
-    BwStat st;
+    BwStat st = {0};
     assert(!bw_pal_stat(bw_shell_cwd(sh), "runtime-redir-f", true, &st));
     check(sh, "f");
     file_value(sh, "runtime-redir-f", "body\n\n");
