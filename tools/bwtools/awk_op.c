@@ -49,7 +49,7 @@ struct Redirect {
 typedef struct {
     Tool *tool;
     BwArena syntax,temp;
-    jmp_buf fail;
+    jmp_buf *fail;
     const char *p,*lexeme;
     double number;
     int token,depth,exit_code;
@@ -68,7 +68,7 @@ typedef struct {
 static void awk_fail(Awk *a,const char *message)
 {
     diagnostic(a->tool,NULL,message,0);
-    longjmp(a->fail,1);
+    longjmp(*a->fail,1);
 }
 
 static void *allocate(Awk *a,BwArena *arena,size_t bytes,size_t align)
@@ -902,20 +902,20 @@ static BwFd *redirect(Awk *a,const char *name,bool append)
     r->name=heap_text(a,name);
     int error=0;
     r->fd=bw_fd_open(a->tool->cwd,name,append?BW_OPEN_WRITE_APPEND:BW_OPEN_WRITE_TRUNC,&error);
-    if (!r->fd) { diagnostic(a->tool,name,"cannot open",error); longjmp(a->fail,1); }
+    if (!r->fd) { diagnostic(a->tool,name,"cannot open",error); longjmp(*a->fail,1); }
     return r->fd;
 }
 static void print_text(Awk *a,BwFd *fd,const char *s)
 {
     if (!fd) {
-        if (!say(a->tool,s)) longjmp(a->fail,1);
+        if (!say(a->tool,s)) longjmp(*a->fail,1);
         return;
     }
     size_t n=strlen(s);
     while (n) {
         int error=0;
         ptrdiff_t wrote=bw_fd_write(fd,s,n,&error);
-        if (wrote<=0) { diagnostic(a->tool,NULL,"write error",error); longjmp(a->fail,1); }
+        if (wrote<=0) { diagnostic(a->tool,NULL,"write error",error); longjmp(*a->fail,1); }
         n-=(size_t)wrote; s+=wrote;
     }
 }
@@ -1060,7 +1060,7 @@ static bool read_records(Awk *a,const char *name,double *nr)
 static void read_program(Awk *a,const char *name)
 {
     a->input=input(a->tool,name);
-    if (!a->input) longjmp(a->fail,1);
+    if (!a->input) longjmp(*a->fail,1);
     char buf[4096];
     ptrdiff_t n;
     while ((n=read_input(a->tool,a->input,name,buf,sizeof(buf)))>0) {
@@ -1068,7 +1068,7 @@ static void read_program(Awk *a,const char *name)
             !bw_sb_append(&a->program,buf,(size_t)n)) awk_fail(a,"invalid or oversized awk program");
     }
     bw_fd_release(a->input); a->input=NULL;
-    if (n<0) longjmp(a->fail,1);
+    if (n<0) longjmp(*a->fail,1);
     if (!bw_sb_push_char(&a->program,'\n')) awk_fail(a,"memory exhausted");
 }
 static const char *assignment_eq(const char *assignment)
@@ -1158,8 +1158,10 @@ int tool_awk(Tool *t,int argc,char **argv)
     Awk *a=calloc(1,sizeof(*a));
     if (!a) { diagnostic(t,NULL,"memory exhausted",ENOMEM); return 1; }
     a->tool=t; bw_arena_init(&a->syntax,4096); bw_arena_init(&a->temp,4096);
-    int status=1;
-    if (setjmp(a->fail)==0) status=run_awk(a,argc,argv);
+    jmp_buf fail_env;
+    a->fail=&fail_env;
+    volatile int status=1;
+    if (setjmp(fail_env)==0) status=run_awk(a,argc,argv);
     bw_fd_release(a->input);
     while (a->redirects) {
         Redirect *r=a->redirects; a->redirects=r->next;
