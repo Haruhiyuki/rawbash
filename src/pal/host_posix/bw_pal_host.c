@@ -1140,10 +1140,11 @@ static void procsub_worker(void *ud)
         int flags = fcntl(ps->pump->fd, F_GETFL);
         sigset_t mask, pending;
         sigemptyset(&mask); sigaddset(&mask, SIGPIPE);
+        bool saw_writer = false;
         if (flags >= 0 && !fcntl(ps->pump->fd, F_SETFL, flags|O_NONBLOCK) &&
             !pthread_sigmask(SIG_BLOCK, &mask, NULL)) {
             bool had = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
-            bool got_epipe = false, saw_writer = false;
+            bool got_epipe = false;
             char buf[8192];
             /* Darwin 对 FIFO/匿名管道的 poll 就绪通知存在 EOF 竞态。
              * 数据端始终非阻塞，先尝试 I/O，再在 EAGAIN 时等待控制管道。 */
@@ -1177,6 +1178,19 @@ static void procsub_worker(void *ud)
             }
             if (got_epipe && !had && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
                 int sig_num; (void)sigwait(&mask, &sig_num);
+            }
+        }
+        bw_fd_release(ps->pump); ps->pump = NULL;
+        if (!ps->for_read && !saw_writer) {
+            /* 取消与客户阻塞 open(O_WRONLY) 可能同时发生：在首次见到写端或
+             * finish 前保持 FIFO 读端开启，避免客户永久等不到读端。 */
+            char discard[1];
+            while (!atomic_load(&ps->finish_requested) && procsub_wait(ps, 0, false)) {
+                ssize_t probe = read(fifo, discard, sizeof(discard));
+                if (probe > 0 || (probe < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
+                    break;
+                if (probe < 0 && errno == EINTR) continue;
+                if (!procsub_wait(ps, 1, false)) break;
             }
         }
         close(fifo);

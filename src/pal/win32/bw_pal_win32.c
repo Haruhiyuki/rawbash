@@ -443,7 +443,7 @@ bool bw_fd_same_file(const BwFd *a, const BwFd *b)
 {
     if (!a || !b) return false;
     if (GetFileType(a->h) != FILE_TYPE_DISK || GetFileType(b->h) != FILE_TYPE_DISK) return false;
-    BY_HANDLE_FILE_INFORMATION ia, ib;
+    BY_HANDLE_FILE_INFORMATION ia = {0}, ib = {0};
     return GetFileInformationByHandle(a->h, &ia) && GetFileInformationByHandle(b->h, &ib) &&
         ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
         ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
@@ -609,12 +609,12 @@ bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
     wchar_t *p = wide_path(cwd, path, NULL); if (!p) return false;
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
     HANDLE h = CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, flags, NULL);
-    BY_HANDLE_FILE_INFORMATION info;
+    BY_HANDLE_FILE_INFORMATION info = {0};
     bool ok = valid_handle(h) && GetFileInformationByHandle(h, &info);
     if (ok) {
         DWORD a = info.dwFileAttributes;
         out->exists = true; out->is_dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        FILE_ATTRIBUTE_TAG_INFO tag;
+        FILE_ATTRIBUTE_TAG_INFO tag = {0};
         if (!follow && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
             if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, sizeof(tag)) ||
                 tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || tag.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
@@ -685,7 +685,7 @@ static int delete_locked_handle(HANDLE h, bool force, DWORD attrs)
         }
         /* 旧文件系统（如 FAT32/SMB）不支持 FileDispositionInfoEx 时，退回清除只读属性再删除。 */
         if (attrs & FILE_ATTRIBUTE_READONLY) {
-            FILE_BASIC_INFO basic;
+            FILE_BASIC_INFO basic = {0};
             if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic)))
                 return winerr(GetLastError());
             basic.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
@@ -760,7 +760,7 @@ bool bw_pal_unlink_same_file(const char *cwd, const char *path, BwFd *expected, 
     if (!valid_handle(h)) { err(out_err, winerr(GetLastError())); return false; }
     BwFd view = {h, 1, false};
     int e = 0;
-    FILE_ATTRIBUTE_TAG_INFO info;
+    FILE_ATTRIBUTE_TAG_INFO info = {0};
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
     else if ((info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
              !bw_fd_same_file(expected, &view)) e = EAGAIN;
@@ -857,7 +857,7 @@ static bool remove_locked(const char *cwd, const char *path, const char *display
         int e = winerr(GetLastError());
         err(out_err, force && e == ENOENT ? 0 : e); return force && e == ENOENT;
     }
-    FILE_ATTRIBUTE_TAG_INFO info;
+    FILE_ATTRIBUTE_TAG_INFO info = {0};
     int e = 0;
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) e = winerr(GetLastError());
     else {
@@ -1253,7 +1253,7 @@ void bw_console_enter_foreground(BwConsole *c)
 }
 int bw_console_width(const BwConsole *c)
 {
-    CONSOLE_SCREEN_BUFFER_INFO info;
+    CONSOLE_SCREEN_BUFFER_INFO info = {0};
     if (c) for (int i = 1; i >= 0; i--) {
         if (c->output_valid[i] && GetConsoleScreenBufferInfo(c->outputs[i], &info))
             return info.srWindow.Right - info.srWindow.Left + 1;

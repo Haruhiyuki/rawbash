@@ -50,7 +50,10 @@ static void test_arena(void)
     bw_arena_destroy(&a);
     bw_arena_destroy(&a);
     bw_arena_init(&a, 0);
-    CHECK(bw_arena_alloc(&a, 12, _Alignof(max_align_t)) != NULL);
+    {
+        typedef union { long long ll; double d; void *p; } BwMaxAlign;
+        CHECK(bw_arena_alloc(&a, 12, _Alignof(BwMaxAlign)) != NULL);
+    }
     bw_arena_destroy(&a);
     bw_arena_init(&a, 1);
     CHECK(bw_arena_alloc(&a, 1, 3) != NULL);

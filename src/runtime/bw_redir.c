@@ -56,6 +56,7 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *change
             if (status == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
             bw_ctx_printf_fd(sh, 2, "%s\n", msg); bw_sb_destroy(&target); return false;
         }
+        if (bw_cancel_is_set(sh->cancel)) { bw_sb_destroy(&target); return false; }
         const char *path = bw_text(&target);
         /* 展开器返回 NUL，交由 PAL 的精确空设备分支打开，避免长路径前缀屏蔽设备语义。 */
         if (!strcmp(path, "NUL")) path = "/dev/null";
