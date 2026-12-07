@@ -283,10 +283,10 @@ static int bw_main_utf8(int argc,char **argv)
     for(;i<argc;++i) {
         const char *p=argv[i];
         if(!strcmp(p,"--")) {++i;break;}
-        if(!strcmp(p,"--version")) {bw_ctx_printf_fd(sh,1,"GNU bash, version 5.2 (bash-win 0.1.0)\n");goto done;}
+        if(!strcmp(p,"--version")) {bw_ctx_printf_fd(sh,1,"GNU bash, version 5.2 (rawbash 0.1.0)\n");goto done;}
         if(!strcmp(p,"--help")) {
             bw_ctx_printf_fd(sh,1,
-                "GNU bash, version 5.2 (bash-win 0.1.0)\n"
+                "GNU bash, version 5.2 (rawbash 0.1.0)\n"
                 "Usage:\tbash [option ...] [script-file [arg ...]]\n"
                 "\tbash [option ...] -c command_string [command_name [arg ...]]\n"
                 "Options:\n"

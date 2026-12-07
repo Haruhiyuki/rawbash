@@ -133,7 +133,7 @@ static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool 
         }
     }
     BwFd *fd = wrap(raw);
-    static const char prefix[] = "/tmp/bash-win-procsub-";
+    static const char prefix[] = "/tmp/rawbash-procsub-";
     if (fd && p.len == sizeof(prefix)-1 + 6 + sizeof("/fifo")-1 &&
         !strncmp(p.data, prefix, sizeof(prefix)-1) && !strcmp(p.data + sizeof(prefix)-1+6, "/fifo")) {
         struct stat st;
@@ -181,7 +181,7 @@ BwFd *bw_fd_temp_readonly(const void *data, size_t len, int *out_err)
     if (!file) {
         if (!bw_fd_pipe(&r, &w, out_err)) return NULL;
     } else {
-        char path[] = "/tmp/bash-win-here-XXXXXX";
+        char path[] = "/tmp/rawbash-here-XXXXXX";
         pthread_mutex_lock(&spawn_lock);
         int raw = mkstemp(path), rd = -1;
         if (raw >= 0) {
@@ -1195,7 +1195,7 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     atomic_init(&ps->finish_requested, false);
     ps->fifo = -1;
     int e = 0;
-    strcpy(ps->dir, "/tmp/bash-win-procsub-XXXXXX");
+    strcpy(ps->dir, "/tmp/rawbash-procsub-XXXXXX");
     if (!mkdtemp(ps->dir)) { e = errno; ps->dir[0] = 0; goto fail; }
     snprintf(ps->path, sizeof(ps->path), "%s/fifo", ps->dir);
     if (mkfifo(ps->path, 0600)) { e = errno; goto fail; }

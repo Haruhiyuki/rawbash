@@ -1,20 +1,20 @@
 ---
-name: bash-win
-description: Use native Windows GNU Bash 5.2 (bash.exe) and its companion POSIX utilities (bwtools) on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
+name: rawbash
+description: Use rawbash — native Windows GNU Bash 5.2 (rawbash.exe) and its 28 Win32-native companion utilities (bwtools) — on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
 ---
 
-# bash-win (Native Windows GNU Bash 5.2)
+# rawbash (Native Windows GNU Bash 5.2)
 
-This Windows machine has **bash-win** installed: a pure C11 native Windows GNU Bash 5.2 compatible shell (`bash.exe`) with 28 companion POSIX utilities (`bwtools`) appended to `PATH`.
+This Windows machine has **rawbash** installed: a pure C11 native Windows GNU Bash 5.2 compatible shell (`rawbash.exe`) with 28 companion POSIX-style utilities (`bwtools`, built directly on native Win32 APIs) appended to `PATH`.
 
 ## When to Use
 
-Prefer `bwbash` (native alias for `bash-win`'s `bash.exe`, avoiding collisions with `C:\Windows\System32\bash.exe` WSL stubs or Git Bash) over PowerShell or `cmd.exe` on Windows when running:
-- Multi-step commands, pipelines, loops, arrays, or redirections (`bwbash -euo pipefail -c '...'`);
-- POSIX text/file workflows (`find`, `grep`, `sed`, `diff`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `seq`, `ls`, `rm`, `cp`, `mv`, `mkdir`, `mktemp`, `realpath`, `tee`);
+Prefer `rawbash` (avoids colliding with `C:\Windows\System32\bash.exe` WSL stubs or Git Bash) over PowerShell or `cmd.exe` on Windows when running:
+- Multi-step commands, pipelines, loops, arrays, or redirections (`rawbash -euo pipefail -c '...'`);
+- Standard Unix-style text/file workflows (`find`, `grep`, `sed`, `diff`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `seq`, `ls`, `rm`, `cp`, `mv`, `mkdir`, `mktemp`, `realpath`, `tee`);
 - Process substitution (`diff <(sort a.txt) <(sort b.txt)`), heredocs, and `git` automation.
 
-Invoke `bwbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\bash-win\bin\bwbash.exe"` (or `"$env:LOCALAPPDATA\bash-win\bin\bwbash.exe"` in PowerShell).
+Invoke `rawbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\rawbash\bin\rawbash.exe"` (or `"$env:LOCALAPPDATA\rawbash\bin\rawbash.exe"` in PowerShell).
 
 ## Critical Rules (Unlike Git Bash / MSYS2)
 
@@ -24,13 +24,13 @@ Invoke `bwbash -c '...'` directly from `PATH`. If the current terminal has not r
    - `/dev/null` maps to `NUL` **only** as a redirection target (`>/dev/null 2>&1`).
 2. **Tool precedence:**
    - The 28 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
-   - Every `bwtools` utility supports `--help` and standard POSIX exit codes.
+   - Every `bwtools` utility supports `--help` and standard exit codes.
 3. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).
    - When capturing output from native Windows tools (`where`, `cmd`, `powershell`) in `$(...)` or `read`, enable `shopt -s igncr` at the top of the script.
 4. **Process-tree cleanup (Job Object):**
-   - Background jobs (`server &`, `jobs`, `kill -0`, `wait`) work inside a single `bash -c` invocation.
-   - Because `bash.exe` attaches all descendants to a Windows Job Object with `KILL_ON_JOB_CLOSE`, every child process is automatically terminated when `bash.exe` exits. Do not expect background daemons to survive after `bash.exe` finishes.
+   - Background jobs (`server &`, `jobs`, `kill -0`, `wait`) work inside a single `rawbash -c` invocation.
+   - Because `rawbash` attaches all descendants to a Windows Job Object with `KILL_ON_JOB_CLOSE`, every child process is automatically terminated when `rawbash` exits. Do not expect background daemons to survive after `rawbash` finishes.
 5. **`.bat` / `.cmd` safety boundary:**
    - Batch paths with parentheses (such as `C:\Program Files (x86)\...`) are allowed.
    - Arguments passed to `.bat`/`.cmd` wrappers cannot contain `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) or control characters (other than horizontal tab `\t`).
@@ -41,20 +41,20 @@ Invoke `bwbash -c '...'` directly from `PATH`. If the current terminal has not r
 
 ```bash
 # Strict pipeline + repo search + diff
-bwbash -euo pipefail -c '
+rawbash -euo pipefail -c '
   find src -name "*.ts" | xargs grep -n "TODO" || true
   diff -u <(sort expected.txt) <(sort actual.txt)
 '
 
 # Capturing Windows native tool output cleanly
-bwbash -euo pipefail -c '
+rawbash -euo pipefail -c '
   shopt -s igncr
   py="$(where python | head -n 1)"
   echo "python=$py"
 '
 
 # Scoped background server test (auto-cleaned on exit)
-bwbash -euo pipefail -c '
+rawbash -euo pipefail -c '
   python -m http.server 18080 >/dev/null 2>&1 &
   pid=$!
   trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT

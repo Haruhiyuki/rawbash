@@ -188,7 +188,7 @@ static int dispatch(int argc, char **argv)
         } else if (argc == 2 && !strcmp(argv[1], "--list")) {
             for (size_t j = 0; j < COUNT; ++j) { say(&t, applets[j].name); say(&t, "\n"); }
         } else if (argc == 2 && !strcmp(argv[1], "--version")) {
-            say(&t, "bwtools 0.1.0 (bash-win)\n");
+            say(&t, "bwtools 0.1.0 (rawbash)\n");
         } else if (argc == 3 && !strcmp(argv[1], "--install") && argv[2][0]) {
             install(&t, argv[2]);
         } else if (argc > 1) {

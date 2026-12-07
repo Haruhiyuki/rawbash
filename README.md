@@ -1,19 +1,19 @@
-# bash-win
+# rawbash
 
 English | [简体中文](README.zh-CN.md)
 
-A native Windows GNU Bash 5.2 compatible shell written from scratch in pure C11, with an optional standalone POSIX utility bundle (`bwtools.exe`).
+A native Windows GNU Bash 5.2 compatible shell written from scratch in pure C11, with an optional standalone utility bundle (`bwtools.exe`).
 
 No WSL, no Cygwin, no MSYS2 runtime, and no third-party DLLs. Both stripped x86_64 binaries link only against Windows system libraries (`KERNEL32.dll`, `ADVAPI32.dll`, and Windows UCRT).
 
 | Binary | Size (x86_64, stripped) | Scope |
 |---|---|---|
-| `bash.exe` | ~322 KB | GNU Bash 5.2 compatible shell, 38 builtins, interactive line editor |
+| `bash.exe` (`rawbash.exe`) | ~322 KB | GNU Bash 5.2 compatible shell, 38 builtins, interactive line editor |
 | `bwtools.exe` | ~217 KB | Optional decoupled toolkit with 28 standard POSIX-style utilities built directly on native Win32 APIs (zero compatibility layer) |
 
 ## Why
 
-Running POSIX shell commands on Windows usually means pulling in a full MSYS2/Cygwin layer (with implicit `/c/...` path rewriting) or booting WSL. `bash-win` targets automation, coding agents, and local terminals that want standard Bash syntax on top of native Windows processes and paths:
+Running Unix shell commands on Windows usually means pulling in a full MSYS2/Cygwin layer (with implicit `/c/...` path rewriting) or booting WSL. `rawbash` targets automation, coding agents, and local terminals that want standard Bash syntax on top of raw Windows processes and paths:
 
 - **Zero path rewriting.** Arguments such as `/F`, `/c`, or `/api/v1` are passed to external programs untouched. Only a single redirection target `/dev/null` maps to `NUL`.
 - **Clean process-tree cleanup.** Child processes are atomically attached to a Windows Job Object with `KILL_ON_JOB_CLOSE` (breakaway disabled), so cancelling or exiting the shell does not leave orphaned background processes.
@@ -24,32 +24,32 @@ Running POSIX shell commands on Windows usually means pulling in a full MSYS2/Cy
 
 ### One-command install (recommended)
 
-Installs native `bash.exe` + `bwtools.exe` into `%LOCALAPPDATA%\bash-win\bin`, expands all 28 POSIX utilities into `tools\` (NTFS hard links), updates Windows User `PATH` (`bin` first, `tools` last so existing tools keep priority), and places the global Agent Skill (`SKILL.md`) into `%USERPROFILE%\.agents\skills\bash-win\` (plus any detected `.claude`, `.codex`, `.cursor`, or `.gemini` skill directories):
+Installs native `rawbash.exe` (+ `bash.exe` hard link) and `bwtools.exe` into `%LOCALAPPDATA%\rawbash\bin`, expands all 28 POSIX-style utilities into `tools\` (NTFS hard links), updates Windows User `PATH` (`bin` first, `tools` last so existing tools keep priority), and places the global Agent Skill (`SKILL.md`) into `%USERPROFILE%\.agents\skills\rawbash\` (plus any detected `.claude`, `.codex`, `.cursor`, or `.gemini` skill directories):
 
 **Via npm (Node.js >= 18, zero `postinstall` downloads):**
 
 ```powershell
-npx bash-win install
+npx rawbash install
 ```
 
 **Via PowerShell (zero dependencies, verifies SHA-256):**
 
 ```powershell
-irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 ```
 
-Open a new terminal and use `bwbash` (hard-link alias for `bash.exe` that never collides with WSL's `System32\bash.exe`), `bash`, `ls`, `grep`, `find`, `sed`, and `diff` right away:
+Open a new terminal and use `rawbash` (never collides with WSL's `System32\bash.exe`), `ls`, `grep`, `find`, `sed`, and `diff` right away:
 
 ```powershell
-bwbash
-bwbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
+rawbash
+rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
 ```
 
 Check installation health or uninstall cleanly at any time:
 
 ```powershell
-npx bash-win doctor
-npx bash-win uninstall
+npx rawbash doctor
+npx rawbash uninstall
 # Or with PowerShell:
 .\scripts\install.ps1 -Uninstall
 ```
@@ -58,7 +58,7 @@ npx bash-win uninstall
 
 ```ts
 import { spawn } from 'node:child_process';
-import { bashPath, createShellEnv } from 'bash-win';
+import { bashPath, createShellEnv } from 'rawbash';
 
 // Expands bwtools on demand and appends it to the end of child PATH
 const env = createShellEnv();
@@ -75,7 +75,7 @@ Run `bash.exe` or `bwtools.exe` directly from any folder:
 .\bwtools.exe --install C:\tools\bwtools-bin
 ```
 
-For fast repository search alongside `bash-win`, drop an official static `rg.exe` (ripgrep) anywhere in `PATH`. To install only the Agent Skill via the Skills CLI: `npx skills add Haruhiyuki/bash-win`.
+For fast repository search alongside `rawbash`, drop an official static `rg.exe` (ripgrep) anywhere in `PATH`. To install only the Agent Skill via the Skills CLI: `npx skills add Haruhiyuki/rawbash`.
 
 ## Features
 
@@ -89,7 +89,7 @@ See [docs/reference.md](docs/reference.md) for the full command and keybinding r
 
 ## Non-Goals & Windows Boundaries
 
-`bash-win` deliberately exposes real Windows semantics rather than faking a POSIX kernel:
+`rawbash` deliberately exposes real Windows semantics rather than faking a POSIX kernel:
 
 - **No heuristic path conversion** (no `/c/Users/...` virtual mounts or `MSYS_NO_PATHCONV` hacks).
 - **No `Ctrl+Z` / `SIGTSTP` job suspension (`fg`/`bg`)** — Windows has no safe equivalent to POSIX terminal job suspension.
@@ -114,7 +114,7 @@ ctest --test-dir build-msvc --output-on-failure
 ### macOS / Linux (host engine tests + ASan/UBSan + GNU Bash differential suite)
 
 ```bash
-cmake -S . -B build-host -G Ninja -DBASHWIN_ENABLE_ASAN=ON
+cmake -S . -B build-host -G Ninja -DRAWBASH_ENABLE_ASAN=ON
 cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 ```
@@ -149,12 +149,12 @@ src/
 tools/
   bwtools/     Standalone 28-command multicall POSIX utility binary
 packages/
-  bash-win/    npm installer CLI (`npx bash-win install`) and Node.js SDK
-  win32-x64/   Platform binary package (`@bash-win/win32-x64`)
+  rawbash/     npm installer CLI (`npx rawbash install`) and Node.js SDK
+  win32-x64/   Platform binary package (`@rawbash/win32-x64`)
 scripts/
   install.ps1  Zero-dependency PowerShell one-command installer / uninstaller
 skills/
-  bash-win/    Global Agent Skill (`SKILL.md`) for Windows Coding Agents
+  rawbash/     Global Agent Skill (`SKILL.md`) for Windows Coding Agents
 tests/
   probe/       Native child-process test probe
   unit/        C unit test suites

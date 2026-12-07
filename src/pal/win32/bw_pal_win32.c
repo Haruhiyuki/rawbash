@@ -177,7 +177,7 @@ static bool procsub_lookup(const char *path, bool *out_for_read)
 }
 static bool procsub_path_dir(const char *path, bool *out_for_read)
 {
-    const char prefix[] = "\\\\.\\pipe\\bash-win-";
+    const char prefix[] = "\\\\.\\pipe\\rawbash-";
     if (strncmp(path, prefix, sizeof(prefix) - 1)) return false;
     const char *p = path + sizeof(prefix) - 1;
     if ((*p != 'r' && *p != 'w') || p[1] != '-') return false;
@@ -1574,7 +1574,7 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     wchar_t name[128];
     uint64_t nonce;
     if (!SystemFunction036(&nonce, sizeof(nonce))) { e = EIO; goto fail; }
-    int name_len = swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\bash-win-%lc-%lu-%lu-%016llx",
+    int name_len = swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\rawbash-%lc-%lu-%lu-%016llx",
         for_read ? L'r' : L'w',
         (unsigned long)GetCurrentProcessId(), (unsigned long)InterlockedIncrement(&serial),
         (unsigned long long)nonce);

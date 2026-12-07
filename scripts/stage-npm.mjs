@@ -19,7 +19,7 @@ for (let i = 0; i < args.length; i += 1) {
     }
 }
 
-const mainPkgDir = path.join(root, 'packages', 'bash-win');
+const mainPkgDir = path.join(root, 'packages', 'rawbash');
 const win64PkgDir = path.join(root, 'packages', 'win32-x64');
 
 function copyRequired(src, dst) {
@@ -34,7 +34,7 @@ copyRequired(path.join(binDir, 'bash.exe'), path.join(win64PkgDir, 'bin', 'bash.
 copyRequired(path.join(binDir, 'bwtools.exe'), path.join(win64PkgDir, 'bin', 'bwtools.exe'));
 copyRequired(path.join(root, 'LICENSE'), path.join(win64PkgDir, 'LICENSE'));
 
-copyRequired(path.join(root, 'skills', 'bash-win', 'SKILL.md'), path.join(mainPkgDir, 'skills', 'bash-win', 'SKILL.md'));
+copyRequired(path.join(root, 'skills', 'rawbash', 'SKILL.md'), path.join(mainPkgDir, 'skills', 'rawbash', 'SKILL.md'));
 copyRequired(path.join(root, 'LICENSE'), path.join(mainPkgDir, 'LICENSE'));
 copyRequired(path.join(root, 'README.md'), path.join(mainPkgDir, 'README.md'));
 
@@ -42,8 +42,8 @@ if (version) {
     for (const pkgFile of [path.join(mainPkgDir, 'package.json'), path.join(win64PkgDir, 'package.json')]) {
         const pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
         pkg.version = version;
-        if (pkg.optionalDependencies && pkg.optionalDependencies['@bash-win/win32-x64']) {
-            pkg.optionalDependencies['@bash-win/win32-x64'] = version;
+        if (pkg.optionalDependencies && pkg.optionalDependencies['@rawbash/win32-x64']) {
+            pkg.optionalDependencies['@rawbash/win32-x64'] = version;
         }
         fs.writeFileSync(pkgFile, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
     }

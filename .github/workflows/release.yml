@@ -73,18 +73,18 @@ jobs:
       - name: Smoke-test installers (PowerShell + npm CLI)
         shell: pwsh
         run: |
-          $prefix1 = Join-Path $env:RUNNER_TEMP 'bw-smoke-ps1'
-          $skill1  = Join-Path $env:RUNNER_TEMP 'bw-smoke-ps1-skill'
+          $prefix1 = Join-Path $env:RUNNER_TEMP 'rb-smoke-ps1'
+          $skill1  = Join-Path $env:RUNNER_TEMP 'rb-smoke-ps1-skill'
           & .\scripts\install.ps1 -FromDir .\out -Prefix $prefix1 -SkillDir $skill1 -NoPath
-          if (-not (Test-Path (Join-Path $skill1 'bash-win\SKILL.md'))) { throw 'Missing skill from install.ps1' }
+          if (-not (Test-Path (Join-Path $skill1 'rawbash\SKILL.md'))) { throw 'Missing skill from install.ps1' }
           & .\scripts\install.ps1 -Prefix $prefix1 -SkillDir $skill1 -NoPath -Uninstall
 
           node .\scripts\stage-npm.mjs --bin-dir .\out --version '${{ steps.meta.outputs.version }}'
-          $prefix2 = Join-Path $env:RUNNER_TEMP 'bw-smoke-npm'
-          $skill2  = Join-Path $env:RUNNER_TEMP 'bw-smoke-npm-skill'
-          node .\packages\bash-win\bin\bash-win.js install --from .\out --prefix $prefix2 --skill-dir $skill2 --no-path
-          if (-not (Test-Path (Join-Path $skill2 'bash-win\SKILL.md'))) { throw 'Missing skill from npm CLI' }
-          node .\packages\bash-win\bin\bash-win.js uninstall --prefix $prefix2 --no-path
+          $prefix2 = Join-Path $env:RUNNER_TEMP 'rb-smoke-npm'
+          $skill2  = Join-Path $env:RUNNER_TEMP 'rb-smoke-npm-skill'
+          node .\packages\rawbash\bin\rawbash.js install --from .\out --prefix $prefix2 --skill-dir $skill2 --no-path
+          if (-not (Test-Path (Join-Path $skill2 'rawbash\SKILL.md'))) { throw 'Missing skill from npm CLI' }
+          node .\packages\rawbash\bin\rawbash.js uninstall --prefix $prefix2 --no-path
 
       - name: Package release archive and SHA256SUMS
         shell: pwsh
@@ -92,11 +92,11 @@ jobs:
           $tag = '${{ steps.meta.outputs.tag }}'
           $stage = Join-Path $env:RUNNER_TEMP 'release-stage'
           New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
-          Copy-Item out/bash.exe, out/bwtools.exe, LICENSE, README.md, README.zh-CN.md, skills/bash-win/SKILL.md $stage
-          $zip = "dist/bash-win-$tag-win32-x64.zip"
+          Copy-Item out/bash.exe, out/bwtools.exe, LICENSE, README.md, README.zh-CN.md, skills/rawbash/SKILL.md $stage
+          $zip = "dist/rawbash-$tag-win32-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
-          "$hash  bash-win-$tag-win32-x64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          "$hash  rawbash-$tag-win32-x64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -104,7 +104,7 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
-            dist/bash-win-${{ steps.meta.outputs.tag }}-win32-x64.zip
+            dist/rawbash-${{ steps.meta.outputs.tag }}-win32-x64.zip
             dist/SHA256SUMS.txt
 
       - name: Publish npm packages (when NPM_TOKEN is configured)
@@ -118,5 +118,5 @@ jobs:
           }
           npm publish ./packages/win32-x64 --access public
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm publish ./packages/bash-win --access public
+          npm publish ./packages/rawbash --access public
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

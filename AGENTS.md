@@ -1,4 +1,4 @@
-# AGENTS.md — bash-win 工程协作与构建规范
+# AGENTS.md — rawbash 工程协作与构建规范
 
 ## 1. 项目定位与硬红线
 - **目标**：纯 C（C11）从零开发的 Windows 原生 GNU Bash 5.2 兼容 Shell（Agent-First，兼顾人工 `bash` 终端排查）。
@@ -19,13 +19,13 @@
 - `src/builtins/`：GNU Bash 内建命令（一律读写 `ctx->fds`，禁用全局 `printf`/`stdout`）
 - `src/lineedit/`：原生按键控制台行输入、Emacs 快捷键、历史搜索与 Tab 补全
 - `tools/bwtools/`：独立可解耦的 28 命令单文件工具包（POSIX 命令行规范，原生 Win32 实现，仅依赖 `base`/`pal`/`pattern`）
-- `packages/`、`scripts/`、`skills/`：一键分发层（npm 双包与 SDK、`install.ps1`、全局 Agent Skill `skills/bash-win/SKILL.md`）
+- `packages/`、`scripts/`、`skills/`：一键分发层（npm 双包与 SDK、`install.ps1`、全局 Agent Skill `skills/rawbash/SKILL.md`）
 - `tests/`：`probe/`（原生测试探针）、`unit/`（C 单元测试）、`difftest/`（GNU Bash 5.2 差分测试）、`win32/`（真机专项测试）
 
 ## 3. 常用构建与验证命令
 - **macOS/Linux 主机构建与 ASan/UBSan 回归**：
   ```bash
-  cmake -S . -B build-host -G Ninja -DBASHWIN_ENABLE_ASAN=ON
+  cmake -S . -B build-host -G Ninja -DRAWBASH_ENABLE_ASAN=ON
   cmake --build build-host
   ctest --test-dir build-host --output-on-failure
   ```
@@ -44,5 +44,5 @@
 ## 4. 代码质量与协作规范
 - 编译器警告视为错误：C11 标准，开启 `-Wall -Wextra -Wpedantic`（MSVC `/W4`），零编译警告；
 - 所有 C 文件采用 LF 行尾、UTF-8 无 BOM、4 空格缩进；
-- 禁止在 Codex 子任务内执行 `git commit` / `git push`；临时编译产物放 `/tmp/bash-win-*` 或项目外并在验证后清理；
+- 禁止在 Codex 子任务内执行 `git commit` / `git push`；临时编译产物放 `/tmp/rawbash-*` 或项目外并在验证后清理；
 - 详见 `docs/design.md` 中的核心语义契约与已声明平台差异，以及 `docs/reference.md` 中的命令与快捷键清单。

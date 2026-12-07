@@ -1,7 +1,7 @@
 {
-  "name": "bash-win",
+  "name": "rawbash",
   "version": "0.1.0",
-  "description": "One-command installer and Node.js SDK for bash-win (native Windows GNU Bash 5.2 + 28 bwtools POSIX utilities + Agent Skill).",
+  "description": "One-command installer and Node.js SDK for rawbash (native Windows GNU Bash 5.2 + 28 bwtools utilities + Agent Skill).",
   "type": "module",
   "license": "MIT",
   "main": "./index.js",
@@ -11,28 +11,29 @@
       "types": "./index.d.ts",
       "import": "./index.js"
     },
-    "./skill": "./skills/bash-win/SKILL.md"
+    "./skill": "./skills/rawbash/SKILL.md"
   },
   "bin": {
-    "bash-win": "./bin/bash-win.js"
+    "rawbash": "./bin/rawbash.js"
   },
   "files": [
     "bin/",
     "lib/",
-    "skills/bash-win/SKILL.md",
+    "skills/rawbash/SKILL.md",
     "index.js",
     "index.d.ts",
     "LICENSE",
     "README.md"
   ],
   "optionalDependencies": {
-    "@bash-win/win32-x64": "0.1.0"
+    "@rawbash/win32-x64": "0.1.0"
   },
   "engines": {
     "node": ">=18"
   },
   "keywords": [
     "bash",
+    "rawbash",
     "windows",
     "shell",
     "posix",
@@ -42,7 +43,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Haruhiyuki/bash-win.git",
-    "directory": "packages/bash-win"
+    "url": "https://github.com/Haruhiyuki/rawbash.git",
+    "directory": "packages/rawbash"
   }
 }

@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-  One-command installer / uninstaller for bash-win on Windows.
-  Installs bash.exe + bwtools.exe, expands the 28 bwtools utilities,
-  configures User PATH (bin first, tools last), and installs the global
-  Agent Skill (SKILL.md).
+  One-command installer / uninstaller for rawbash on Windows.
+  Installs rawbash.exe (+ bash.exe) and bwtools.exe, expands the 28 bwtools
+  utilities, configures User PATH (bin first, tools last), and installs the
+  global Agent Skill (SKILL.md).
 
 .EXAMPLE
-  irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+  irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 
 .EXAMPLE
   .\scripts\install.ps1 -FromDir .\out
@@ -16,9 +16,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'bash-win'),
+    [string]$Prefix = (Join-Path $env:LOCALAPPDATA 'rawbash'),
     [string]$FromDir = '',
-    [string]$Repo = 'Haruhiyuki/bash-win',
+    [string]$Repo = 'Haruhiyuki/rawbash',
     [string]$Version = 'latest',
     [string[]]$SkillDir = @(),
     [switch]$NoTools,
@@ -117,15 +117,15 @@ function Get-GlobalSkillTargets([string[]]$ExtraDirs) {
     }
 
     # Universal cross-agent global skill directory (agentskills.io / npx skills / Codex / Antigravity)
-    & $addTarget (Join-Path $homeDir '.agents\skills\bash-win')
+    & $addTarget (Join-Path $homeDir '.agents\skills\rawbash')
 
     # Auto-detect installed agent homes without creating unused top-level dotdirs
     $candidates = @(
-        @{ Parent = '.claude';              Rel = '.claude\skills\bash-win' },
-        @{ Parent = '.codex';               Rel = '.codex\skills\bash-win' },
-        @{ Parent = '.cursor';              Rel = '.cursor\skills\bash-win' },
-        @{ Parent = '.gemini\antigravity';  Rel = '.gemini\antigravity\skills\bash-win' },
-        @{ Parent = '.gemini\config';       Rel = '.gemini\config\skills\bash-win' }
+        @{ Parent = '.claude';              Rel = '.claude\skills\rawbash' },
+        @{ Parent = '.codex';               Rel = '.codex\skills\rawbash' },
+        @{ Parent = '.cursor';              Rel = '.cursor\skills\rawbash' },
+        @{ Parent = '.gemini\antigravity';  Rel = '.gemini\antigravity\skills\rawbash' },
+        @{ Parent = '.gemini\config';       Rel = '.gemini\config\skills\rawbash' }
     )
     foreach ($c in $candidates) {
         if (Test-Path (Join-Path $homeDir $c.Parent)) {
@@ -136,10 +136,10 @@ function Get-GlobalSkillTargets([string[]]$ExtraDirs) {
     foreach ($extra in $ExtraDirs) {
         if ([string]::IsNullOrWhiteSpace($extra)) { continue }
         $resolved = [System.IO.Path]::GetFullPath($extra)
-        if ((Split-Path -Leaf $resolved) -ieq 'bash-win') {
+        if ((Split-Path -Leaf $resolved) -ieq 'rawbash') {
             & $addTarget $resolved
         } else {
-            & $addTarget (Join-Path $resolved 'bash-win')
+            & $addTarget (Join-Path $resolved 'rawbash')
         }
     }
 
@@ -150,18 +150,18 @@ function Resolve-SkillContent([string]$SourceDir) {
     $candidates = @()
     if ($SourceDir) {
         $candidates += (Join-Path $SourceDir 'SKILL.md')
-        $candidates += (Join-Path $SourceDir 'skills\bash-win\SKILL.md')
+        $candidates += (Join-Path $SourceDir 'skills\rawbash\SKILL.md')
     }
     if ($PSScriptRoot) {
         $repoRoot = Split-Path -Parent $PSScriptRoot
-        $candidates += (Join-Path $repoRoot 'skills\bash-win\SKILL.md')
+        $candidates += (Join-Path $repoRoot 'skills\rawbash\SKILL.md')
     }
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c) {
             return [System.IO.File]::ReadAllText($c, [System.Text.UTF8Encoding]::new($false))
         }
     }
-    $rawUrl = "https://raw.githubusercontent.com/$Repo/main/skills/bash-win/SKILL.md"
+    $rawUrl = "https://raw.githubusercontent.com/$Repo/main/skills/rawbash/SKILL.md"
     return (Invoke-WebRequest -UseBasicParsing -Uri $rawUrl).Content
 }
 
@@ -171,7 +171,7 @@ $toolsDir = Join-Path $Prefix 'tools'
 $manifestPath = Join-Path $Prefix 'install-manifest.json'
 
 if ($Uninstall) {
-    Write-Host "Uninstalling bash-win from $Prefix ..."
+    Write-Host "Uninstalling rawbash from $Prefix ..."
     $pathRemovals = @($binDir, $toolsDir)
     $skillFiles = @()
     if (Test-Path -LiteralPath $manifestPath) {
@@ -214,7 +214,7 @@ if ($Uninstall) {
     if ((Test-Path -LiteralPath $Prefix) -and @(Get-ChildItem -LiteralPath $Prefix -Force).Count -eq 0) {
         Remove-Item -LiteralPath $Prefix -Force
     }
-    Write-Host 'bash-win uninstalled cleanly.'
+    Write-Host 'rawbash uninstalled cleanly.'
     return
 }
 
@@ -232,7 +232,7 @@ try {
             throw "bash.exe not found in -FromDir '$srcDir'"
         }
     } else {
-        $tempStage = Join-Path ([System.IO.Path]::GetTempPath()) ("bash-win-install-" + [Guid]::NewGuid().ToString('N'))
+        $tempStage = Join-Path ([System.IO.Path]::GetTempPath()) ("rawbash-install-" + [Guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Force -Path $tempStage | Out-Null
 
         $apiUrl = if ($Version -eq 'latest') {
@@ -241,7 +241,7 @@ try {
             "https://api.github.com/repos/$Repo/releases/tags/$Version"
         }
         Write-Host "Fetching release metadata from $Repo ($Version)..."
-        $release = Invoke-RestMethod -Headers @{ 'User-Agent' = 'bash-win-installer' } -Uri $apiUrl
+        $release = Invoke-RestMethod -Headers @{ 'User-Agent' = 'rawbash-installer' } -Uri $apiUrl
         $zipAsset = $release.assets | Where-Object { $_.name -match 'win32-x64\.zip$' } | Select-Object -First 1
         if (-not $zipAsset) {
             throw "No win32-x64.zip asset found in release '$($release.tag_name)'."
@@ -276,14 +276,14 @@ try {
     if (-not $NoTools -and -not (Test-Path -LiteralPath $srcBwtools)) { throw "Missing bwtools.exe in $srcDir" }
 
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $destRawbash = Join-Path $binDir 'rawbash.exe'
     $destBash = Join-Path $binDir 'bash.exe'
-    $destBwbash = Join-Path $binDir 'bwbash.exe'
-    Copy-Item -LiteralPath $srcBash -Destination $destBash -Force
-    if (Test-Path -LiteralPath $destBwbash) { Remove-Item -LiteralPath $destBwbash -Force }
+    Copy-Item -LiteralPath $srcBash -Destination $destRawbash -Force
+    if (Test-Path -LiteralPath $destBash) { Remove-Item -LiteralPath $destBash -Force }
     try {
-        New-Item -ItemType HardLink -Path $destBwbash -Target $destBash | Out-Null
+        New-Item -ItemType HardLink -Path $destBash -Target $destRawbash | Out-Null
     } catch {
-        Copy-Item -LiteralPath $destBash -Destination $destBwbash -Force
+        Copy-Item -LiteralPath $destRawbash -Destination $destBash -Force
     }
     if (Test-Path -LiteralPath $srcBwtools) {
         Copy-Item -LiteralPath $srcBwtools -Destination (Join-Path $binDir 'bwtools.exe') -Force
@@ -333,15 +333,15 @@ try {
     [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
 
     # Post-install verification
-    $verifyOut = & (Join-Path $binDir 'bash.exe') -c 'echo ok'
+    $verifyOut = & $destRawbash -c 'echo ok'
     if ($LASTEXITCODE -ne 0 -or ($verifyOut -join '').Trim() -ne 'ok') {
-        throw "Post-install self-check failed for bash.exe (exit=$LASTEXITCODE)"
+        throw "Post-install self-check failed for rawbash.exe (exit=$LASTEXITCODE)"
     }
     if ($installedTools) {
         $oldPath = $env:PATH
         try {
             $env:PATH = "$binDir;$oldPath;$toolsDir"
-            $toolsCheck = & (Join-Path $binDir 'bash.exe') -c 'ls --help >/dev/null && echo tools-ok'
+            $toolsCheck = & $destRawbash -c 'ls --help >/dev/null && echo tools-ok'
             if ($LASTEXITCODE -ne 0 -or ($toolsCheck -join '').Trim() -ne 'tools-ok') {
                 throw "Post-install self-check failed for bwtools (exit=$LASTEXITCODE)"
             }
@@ -351,16 +351,16 @@ try {
     }
 
     Write-Host ''
-    Write-Host 'bash-win installed successfully!' -ForegroundColor Green
-    Write-Host "  Shell : $(Join-Path $binDir 'bash.exe') (alias: bwbash.exe)"
+    Write-Host 'rawbash installed successfully!' -ForegroundColor Green
+    Write-Host "  Shell : $destRawbash (+ bash.exe)"
     if ($installedTools) {
-        Write-Host "  Tools : $toolsDir (28 POSIX utilities, appended to User PATH)"
+        Write-Host "  Tools : $toolsDir (28 POSIX-style utilities, appended to User PATH)"
     }
     if (-not $NoPath) {
-        Write-Host '  PATH  : Updated HKCU:\Environment\Path (open a new terminal to use `bwbash` / `bash` and `ls`)'
+        Write-Host '  PATH  : Updated HKCU:\Environment\Path (open a new terminal to use `rawbash` and `ls`)'
     }
     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\bash.exe')) {
-        Write-Host '  Note  : System32\bash.exe (WSL) takes precedence over User PATH for `bash`; run `bwbash` to always launch bash-win.'
+        Write-Host '  Note  : System32\bash.exe (WSL) takes precedence over User PATH for `bash`; run `rawbash` directly.'
     }
     foreach ($sf in $installedSkills) {
         Write-Host "  Skill : $sf"

@@ -5,7 +5,7 @@ if(MINGW)
     # 发行工具箱移除非运行必需的符号表，调试构建仍保留符号。
     target_link_options(bwtools PRIVATE -municode "$<$<CONFIG:Release>:-s>")
 endif()
-if(BASHWIN_BUILD_TESTS AND NOT WIN32)
+if(RAWBASH_BUILD_TESTS AND NOT WIN32)
     add_executable(test_bwtools "${PROJECT_SOURCE_DIR}/tests/unit/test_bwtools.c")
     target_link_libraries(test_bwtools PRIVATE bashwin_pal)
     add_dependencies(test_bwtools bwtools bash)

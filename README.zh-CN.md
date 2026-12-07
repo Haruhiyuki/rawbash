@@ -1,19 +1,19 @@
-# bash-win
+# rawbash
 
 [English](README.md) | 简体中文
 
-用纯 C11 从零实现的 Windows 原生 GNU Bash 5.2 兼容 Shell，附带一个完全解耦的可选 POSIX 基础命令包（`bwtools.exe`）。
+用纯 C11 从零实现的 Windows 原生 GNU Bash 5.2 兼容 Shell，附带一个完全解耦的可选基础命令包（`bwtools.exe`）。
 
 不依赖 WSL、Cygwin 或 MSYS2 运行时，不引入第三方 DLL。剥离符号后的 x86_64 可执行文件仅依赖 Windows 系统库（`KERNEL32.dll`、`ADVAPI32.dll` 与系统 UCRT）。
 
 | 产物 | 体积（x86_64, stripped） | 说明 |
 |---|---|---|
-| `bash.exe` | ~322 KB | GNU Bash 5.2 兼容 Shell，含 38 个内建命令与交互行编辑器 |
+| `bash.exe`（`rawbash.exe`） | ~322 KB | GNU Bash 5.2 兼容 Shell，含 38 个内建命令与交互行编辑器 |
 | `bwtools.exe` | ~217 KB | 可选单文件多调用工具包，基于原生 Win32 API 实现 28 个常用 POSIX 风格命令（零 POSIX 兼容层） |
 
 ## 设计出发点
 
-在 Windows 上执行 Bash 命令，通常要么引入整套 MSYS2/Cygwin 模拟层（伴随着隐式 `/c/...` 路径改写），要么启动 WSL 虚拟机。`bash-win` 面向脚本自动化、AI Agent 执行环境与日常终端排查，目标是在原生 Windows 进程与路径体系上直接提供标准 Bash 语义：
+在 Windows 上执行 Bash 命令，通常要么引入整套 MSYS2/Cygwin 模拟层（伴随着隐式 `/c/...` 路径改写），要么启动 WSL 虚拟机。`rawbash` 面向脚本自动化、AI Agent 执行环境与日常终端排查，目标是在原生 Windows 进程与路径体系上直接提供标准 Bash 语义：
 
 - **零启发式路径改写**：`/F`、`/c`、`/api/v1` 等参数原样透传给外部程序；仅当重定向目标展开为单一 `/dev/null` 时映射到 `NUL`。
 - **进程树原子回收**：子进程通过 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子纳入 Windows Job Object（启用 `KILL_ON_JOB_CLOSE`，禁用 Breakaway），取消或退出时不会残留僵尸子进程。
@@ -24,32 +24,32 @@
 
 ### 一条命令完成全部配置（推荐）
 
-自动完成 4 件事：① 将原生 `bash.exe` 与 `bwtools.exe` 安装到 `%LOCALAPPDATA%\bash-win\bin`；② 以 NTFS 硬链接展开 28 个 POSIX 工具到 `tools\`；③ 更新用户 `PATH`（`bin` 在前、`tools` 追加到末尾，不覆盖用户原有 `git`/`rg`/`python`/GNU 工具）；④ 将全局 Agent Skill（`SKILL.md`）安装到 `%USERPROFILE%\.agents\skills\bash-win\` 以及已检测到的 `.claude` / `.codex` / `.cursor` / `.gemini` 全局技能目录：
+自动完成 4 件事：① 将原生 `rawbash.exe`（含 `bash.exe` 硬链接）与 `bwtools.exe` 安装到 `%LOCALAPPDATA%\rawbash\bin`；② 以 NTFS 硬链接展开 28 个 POSIX 风格工具到 `tools\`；③ 更新用户 `PATH`（`bin` 在前、`tools` 追加到末尾，不覆盖用户原有 `git`/`rg`/`python`/GNU 工具）；④ 将全局 Agent Skill（`SKILL.md`）安装到 `%USERPROFILE%\.agents\skills\rawbash\` 以及已检测到的 `.claude` / `.codex` / `.cursor` / `.gemini` 全局技能目录：
 
 **通过 npm（Node.js >= 18，零 `postinstall` 下载脚本）：**
 
 ```powershell
-npx bash-win install
+npx rawbash install
 ```
 
 **通过 PowerShell（零依赖，自动校验 SHA-256）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 ```
 
-重开终端即可直接使用 `bwbash`（指向 `bash.exe` 的硬链接别名，避免与 WSL 的 `System32\bash.exe` 冲突）、`bash` 以及 `ls`、`grep`、`find`、`sed`、`diff`：
+重开终端即可直接使用 `rawbash`（绝不与 WSL 的 `System32\bash.exe` 冲突）以及 `ls`、`grep`、`find`、`sed`、`diff`：
 
 ```powershell
-bwbash
-bwbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
+rawbash
+rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
 ```
 
 随时体检或彻底卸载（自动清理安装目录、用户 `PATH` 条目与全局 Skill）：
 
 ```powershell
-npx bash-win doctor
-npx bash-win uninstall
+npx rawbash doctor
+npx rawbash uninstall
 # 或使用 PowerShell：
 .\scripts\install.ps1 -Uninstall
 ```
@@ -58,7 +58,7 @@ npx bash-win uninstall
 
 ```ts
 import { spawn } from 'node:child_process';
-import { bashPath, createShellEnv } from 'bash-win';
+import { bashPath, createShellEnv } from 'rawbash';
 
 // 按需展开 bwtools 硬链接并追加到子进程 PATH 末尾，不污染全局环境
 const env = createShellEnv();
@@ -75,7 +75,7 @@ spawn(bashPath!, ['-euo', 'pipefail', '-c', 'ls -la && git status'], { env, stdi
 .\bwtools.exe --install C:\tools\bwtools-bin
 ```
 
-如需高速代码检索，将官方单文件 `rg.exe`（ripgrep）放入 `PATH` 即可配合使用；如只需单独安装 Agent Skill，可执行 `npx skills add Haruhiyuki/bash-win`。
+如需高速代码检索，将官方单文件 `rg.exe`（ripgrep）放入 `PATH` 即可配合使用；如只需单独安装 Agent Skill，可执行 `npx skills add Haruhiyuki/rawbash`。
 
 ## 功能概览
 
@@ -89,7 +89,7 @@ spawn(bashPath!, ['-euo', 'pipefail', '-c', 'ls -la && git status'], { env, stdi
 
 ## 明确的非目标与 Windows 平台边界
 
-`bash-win` 选择直面真实的 Windows 内核语义，不做脆弱的 POSIX 假抽象：
+`rawbash` 选择直面真实的 Windows 内核语义，不做脆弱的 POSIX 假抽象：
 
 - **不做路径改写**：没有 `/c/Users/...` 虚拟根，也不做启发式参数转换。
 - **不支持 `Ctrl+Z` / `SIGTSTP` 挂起与 `fg`/`bg`**：Windows 内核没有与 POSIX 终端作业挂起等价的安全机制。
@@ -114,7 +114,7 @@ ctest --test-dir build-msvc --output-on-failure
 ### macOS / Linux 宿主测试（ASan/UBSan + GNU Bash 差分测试）
 
 ```bash
-cmake -S . -B build-host -G Ninja -DBASHWIN_ENABLE_ASAN=ON
+cmake -S . -B build-host -G Ninja -DRAWBASH_ENABLE_ASAN=ON
 cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 ```
@@ -149,12 +149,12 @@ src/
 tools/
   bwtools/     独立的 28 命令单文件 POSIX 工具包
 packages/
-  bash-win/    npm 一键安装 CLI（`npx bash-win install`）与 Node.js SDK
-  win32-x64/   Windows x86_64 原生二进制平台包（`@bash-win/win32-x64`）
+  rawbash/     npm 一键安装 CLI（`npx rawbash install`）与 Node.js SDK
+  win32-x64/   Windows x86_64 原生二进制平台包（`@rawbash/win32-x64`）
 scripts/
   install.ps1  零依赖 PowerShell 一键安装 / 卸载脚本
 skills/
-  bash-win/    面向 Windows Coding Agent 的全局 Skill（`SKILL.md`）
+  rawbash/     面向 Windows Coding Agent 的全局 Skill（`SKILL.md`）
 tests/
   probe/       原生子进程测试探针
   unit/        C 单元测试套件

@@ -3,11 +3,11 @@ import path from 'node:path';
 import { defaultPrefix, doctor, install, resolveBinaries, resolveSkillPath, uninstall } from '../index.js';
 
 function usage() {
-    console.log(`Usage: bash-win <command> [options]
+    console.log(`Usage: npx rawbash <command> [options]
 
 Commands:
-  install       Install native bash.exe, expand 28 bwtools utilities, configure
-                User PATH, and install the global Agent Skill (SKILL.md)
+  install       Install native rawbash.exe (+ bash.exe), expand 28 bwtools
+                utilities, configure User PATH, and install global Agent Skill
   uninstall     Remove installed binaries, User PATH entries, and global Skills
   doctor        Check installed binaries, bwtools applets, PATH, and Skills
   path          Print resolved prebuilt bash.exe path
@@ -51,7 +51,7 @@ function parseArgs(argv) {
             usage();
             process.exit(0);
         } else {
-            console.error(`bash-win: unknown option '${a}'`);
+            console.error(`rawbash: unknown option '${a}'`);
             process.exit(2);
         }
     }
@@ -69,23 +69,23 @@ try {
 
     if (command === 'install') {
         const manifest = install(opts);
-        console.log('bash-win installed successfully!');
-        console.log(`  Shell : ${path.join(manifest.binDir, 'bash.exe')} (alias: bwbash.exe)`);
+        console.log('rawbash installed successfully!');
+        console.log(`  Shell : ${path.join(manifest.binDir, 'rawbash.exe')} (+ bash.exe)`);
         if (manifest.toolsDir) {
-            console.log(`  Tools : ${manifest.toolsDir} (28 POSIX utilities, appended to User PATH)`);
+            console.log(`  Tools : ${manifest.toolsDir} (28 POSIX-style utilities, appended to User PATH)`);
         }
         if (manifest.pathEntries.length) {
-            console.log('  PATH  : Updated HKCU:\\Environment\\Path (open a new terminal to use `bwbash` / `bash` and `ls`)');
+            console.log('  PATH  : Updated HKCU:\\Environment\\Path (open a new terminal to use `rawbash` and `ls`)');
         }
         if (manifest.wslBashShadows) {
-            console.log('  Note  : System32\\bash.exe (WSL) takes precedence over User PATH for `bash`; run `bwbash` to always launch bash-win.');
+            console.log('  Note  : System32\\bash.exe (WSL) takes precedence over User PATH for `bash`; run `rawbash` directly.');
         }
         for (const sf of manifest.skillFiles) {
             console.log(`  Skill : ${sf}`);
         }
     } else if (command === 'uninstall') {
         const res = uninstall(opts);
-        console.log(`bash-win uninstalled from ${res.prefix}.`);
+        console.log(`rawbash uninstalled from ${res.prefix}.`);
         for (const sf of res.removedSkills) {
             console.log(`  Removed skill: ${sf}`);
         }
@@ -94,7 +94,7 @@ try {
         }
     } else if (command === 'doctor') {
         const res = doctor(opts);
-        console.log(`bash-win doctor (${res.prefix})`);
+        console.log(`rawbash doctor (${res.prefix})`);
         for (const c of res.checks) {
             console.log(`  [${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
         }
@@ -105,11 +105,11 @@ try {
     } else if (command === 'skill-path') {
         console.log(resolveSkillPath());
     } else {
-        console.error(`bash-win: unknown command '${command}'`);
+        console.error(`rawbash: unknown command '${command}'`);
         usage();
         process.exit(2);
     }
 } catch (err) {
-    console.error(`bash-win: ${err.message}`);
+    console.error(`rawbash: ${err.message}`);
     process.exit(1);
 }

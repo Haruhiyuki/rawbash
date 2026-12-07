@@ -69,34 +69,34 @@ Management flags on `bwtools.exe`:
 
 ## Installer CLI, PowerShell Script & Node.js SDK
 
-### npm CLI (`npx bash-win <command>`)
+### npm CLI (`npx rawbash <command>`)
 
 ```text
-npx bash-win install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
-npx bash-win uninstall [--prefix <dir>] [--no-path]
-npx bash-win doctor    [--prefix <dir>]
-npx bash-win path      [--from <dir>]
-npx bash-win skill-path
+npx rawbash install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
+npx rawbash uninstall [--prefix <dir>] [--no-path]
+npx rawbash doctor    [--prefix <dir>]
+npx rawbash path      [--from <dir>]
+npx rawbash skill-path
 ```
 
-- Default install root: `%LOCALAPPDATA%\bash-win` (`bin\bash.exe`, `bin\bwbash.exe`, `bin\bwtools.exe`, `tools\*.exe`, `install-manifest.json`).
-- Use `bwbash` whenever `C:\Windows\System32\bash.exe` (WSL) is present in Machine `PATH` and shadows `bash`.
+- Default install root: `%LOCALAPPDATA%\rawbash` (`bin\rawbash.exe`, `bin\bash.exe`, `bin\bwtools.exe`, `tools\*.exe`, `install-manifest.json`).
+- Invoke `rawbash` directly whenever `C:\Windows\System32\bash.exe` (WSL) is present in Machine `PATH` and shadows `bash`.
 
 ### PowerShell Installer (`scripts/install.ps1`)
 
 ```powershell
 # Remote one-command install (downloads latest GitHub Release & verifies SHA-256)
-irm https://raw.githubusercontent.com/Haruhiyuki/bash-win/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 
 # Local / custom options
 .\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir[]>] [-NoTools] [-NoPath] [-NoSkill] [-Uninstall]
 ```
 
-### Node.js / TypeScript SDK (`import ... from 'bash-win'`)
+### Node.js / TypeScript SDK (`import ... from 'rawbash'`)
 
 | Export | Description |
 |---|---|
-| `bashPath` / `bwtoolsPath` | Resolved native executable paths from `@bash-win/win32-x64` (or `BASH_WIN_BIN_DIR`) |
+| `bashPath` / `bwtoolsPath` | Resolved native executable paths from `@rawbash/win32-x64` (or `RAWBASH_BIN_DIR`) |
 | `skillPath` | Path to bundled `SKILL.md` |
 | `ensureToolsDir(dir?)` | Idempotently expands the 28 `bwtools` hard links into `dir` |
 | `createShellEnv(baseEnv?, opts?)` | Returns a child environment with `tools\` appended to the end of `PATH` |

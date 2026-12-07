@@ -12,7 +12,7 @@ export const BWTOOLS_APPLETS = [
 
 export function defaultPrefix() {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-    return path.join(localAppData, 'bash-win');
+    return path.join(localAppData, 'rawbash');
 }
 
 function normalizePathEntry(p) {
@@ -39,15 +39,15 @@ export function resolveSkillTargets(options = {}) {
     };
 
     // Universal cross-agent global skill directory
-    add(path.join(homeDir, '.agents', 'skills', 'bash-win'));
+    add(path.join(homeDir, '.agents', 'skills', 'rawbash'));
 
     // Auto-detect installed agent homes without creating unused top-level dotdirs
     const knownAgents = [
-        ['.claude', path.join('.claude', 'skills', 'bash-win')],
-        ['.codex', path.join('.codex', 'skills', 'bash-win')],
-        ['.cursor', path.join('.cursor', 'skills', 'bash-win')],
-        [path.join('.gemini', 'antigravity'), path.join('.gemini', 'antigravity', 'skills', 'bash-win')],
-        [path.join('.gemini', 'config'), path.join('.gemini', 'config', 'skills', 'bash-win')],
+        ['.claude', path.join('.claude', 'skills', 'rawbash')],
+        ['.codex', path.join('.codex', 'skills', 'rawbash')],
+        ['.cursor', path.join('.cursor', 'skills', 'rawbash')],
+        [path.join('.gemini', 'antigravity'), path.join('.gemini', 'antigravity', 'skills', 'rawbash')],
+        [path.join('.gemini', 'config'), path.join('.gemini', 'config', 'skills', 'rawbash')],
     ];
     for (const [parentRel, targetRel] of knownAgents) {
         if (fs.existsSync(path.join(homeDir, parentRel))) {
@@ -59,7 +59,7 @@ export function resolveSkillTargets(options = {}) {
         if (!extra || !extra.trim()) continue;
         const resolved = path.resolve(extra);
         const leaf = path.basename(resolved).toLowerCase();
-        add(leaf === 'bash-win' ? resolved : path.join(resolved, 'bash-win'));
+        add(leaf === 'rawbash' ? resolved : path.join(resolved, 'rawbash'));
     }
 
     return targets;
@@ -141,14 +141,14 @@ try {
     $key.Close()
 }
 try {
-    Add-Type -Namespace 'BashWinNpmNative' -Name 'User32' -MemberDefinition @'
+    Add-Type -Namespace 'RawBashNpmNative' -Name 'User32' -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
 public static extern System.IntPtr SendMessageTimeoutW(
     System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
     uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
 '@
     $r = [System.UIntPtr]::Zero
-    [void][BashWinNpmNative.User32]::SendMessageTimeoutW(
+    [void][RawBashNpmNative.User32]::SendMessageTimeoutW(
         [System.IntPtr]0xffff, 0x001A, [System.UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$r)
 } catch {}
 `;
@@ -200,7 +200,7 @@ export function createShellEnv(baseEnv = process.env, options = {}) {
 
 export function install(options = {}) {
     if (process.platform !== 'win32') {
-        throw new Error('bash-win install is only supported on Windows.');
+        throw new Error('rawbash install is only supported on Windows.');
     }
 
     const prefix = path.resolve(options.prefix || defaultPrefix());
@@ -217,15 +217,15 @@ export function install(options = {}) {
     }
 
     fs.mkdirSync(binDir, { recursive: true });
+    const destRawbash = path.join(binDir, 'rawbash.exe');
     const destBash = path.join(binDir, 'bash.exe');
-    const destBwbash = path.join(binDir, 'bwbash.exe');
     const destBwtools = path.join(binDir, 'bwtools.exe');
-    fs.copyFileSync(srcBash, destBash);
-    if (fs.existsSync(destBwbash)) fs.rmSync(destBwbash, { force: true });
+    fs.copyFileSync(srcBash, destRawbash);
+    if (fs.existsSync(destBash)) fs.rmSync(destBash, { force: true });
     try {
-        fs.linkSync(destBash, destBwbash);
+        fs.linkSync(destRawbash, destBash);
     } catch {
-        fs.copyFileSync(destBash, destBwbash);
+        fs.copyFileSync(destRawbash, destBash);
     }
     if (srcBwtools) {
         fs.copyFileSync(srcBwtools, destBwtools);
@@ -287,13 +287,13 @@ export function install(options = {}) {
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
     // Post-install self-check
-    const checkBash = spawnSync(destBash, ['-c', 'echo ok'], { encoding: 'utf8', windowsHide: true });
+    const checkBash = spawnSync(destRawbash, ['-c', 'echo ok'], { encoding: 'utf8', windowsHide: true });
     if (checkBash.status !== 0 || (checkBash.stdout || '').trim() !== 'ok') {
-        throw new Error(`Post-install bash.exe self-check failed (exit ${checkBash.status})`);
+        throw new Error(`Post-install rawbash.exe self-check failed (exit ${checkBash.status})`);
     }
     if (expandedTools) {
         const testEnv = createShellEnv(process.env, { toolsDir });
-        const checkTools = spawnSync(destBash, ['-c', 'ls --help >/dev/null && echo tools-ok'], {
+        const checkTools = spawnSync(destRawbash, ['-c', 'ls --help >/dev/null && echo tools-ok'], {
             encoding: 'utf8',
             env: testEnv,
             windowsHide: true,
@@ -308,7 +308,7 @@ export function install(options = {}) {
 
 export function uninstall(options = {}) {
     if (process.platform !== 'win32') {
-        throw new Error('bash-win uninstall is only supported on Windows.');
+        throw new Error('rawbash uninstall is only supported on Windows.');
     }
 
     const prefix = path.resolve(options.prefix || defaultPrefix());
@@ -373,20 +373,21 @@ export function doctor(options = {}) {
     const prefix = path.resolve(options.prefix || defaultPrefix());
     const binDir = path.join(prefix, 'bin');
     const toolsDir = path.join(prefix, 'tools');
+    const rawbashExe = path.join(binDir, 'rawbash.exe');
     const bashExe = path.join(binDir, 'bash.exe');
     const bwtoolsExe = path.join(binDir, 'bwtools.exe');
     const checks = [];
 
-    const bashExists = fs.existsSync(bashExe);
+    const bashExists = fs.existsSync(rawbashExe) && fs.existsSync(bashExe);
     let bashWorks = false;
     if (bashExists && process.platform === 'win32') {
-        const res = spawnSync(bashExe, ['-c', 'echo ok'], { encoding: 'utf8', windowsHide: true });
+        const res = spawnSync(rawbashExe, ['-c', 'echo ok'], { encoding: 'utf8', windowsHide: true });
         bashWorks = res.status === 0 && (res.stdout || '').trim() === 'ok';
     }
     checks.push({
-        name: 'bash.exe',
+        name: 'rawbash.exe',
         ok: bashExists && (process.platform !== 'win32' || bashWorks),
-        detail: bashExists ? bashExe : `missing at ${bashExe}`,
+        detail: bashExists ? `${rawbashExe} (+ bash.exe)` : `missing at ${rawbashExe}`,
     });
 
     const missingApplets = BWTOOLS_APPLETS.filter((a) => !fs.existsSync(path.join(toolsDir, `${a}.exe`)));

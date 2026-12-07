@@ -7,11 +7,11 @@ const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url);
 
 export const PLATFORM_PACKAGES = {
-    'win32-x64': '@bash-win/win32-x64',
+    'win32-x64': '@rawbash/win32-x64',
 };
 
 export function resolveBinaries(options = {}) {
-    const fromDir = options.fromDir || process.env.BASH_WIN_BIN_DIR || '';
+    const fromDir = options.fromDir || process.env.RAWBASH_BIN_DIR || '';
     if (fromDir) {
         const resolved = path.resolve(fromDir);
         const bashPath = path.join(resolved, 'bash.exe');
@@ -59,7 +59,7 @@ export function resolveBinaries(options = {}) {
     }
 
     if (process.platform !== 'win32') {
-        throw new Error(`bash-win prebuilt binaries are for Windows (current platform: ${key}).`);
+        throw new Error(`rawbash prebuilt binaries are for Windows (current platform: ${key}).`);
     }
     throw new Error(
         `Unable to locate prebuilt bash.exe for ${key}. ` +
@@ -69,13 +69,13 @@ export function resolveBinaries(options = {}) {
 
 export function resolveSkillPath() {
     const candidates = [
-        path.join(pkgRoot, 'skills', 'bash-win', 'SKILL.md'),
-        path.resolve(pkgRoot, '..', '..', 'skills', 'bash-win', 'SKILL.md'),
+        path.join(pkgRoot, 'skills', 'rawbash', 'SKILL.md'),
+        path.resolve(pkgRoot, '..', '..', 'skills', 'rawbash', 'SKILL.md'),
     ];
     for (const candidate of candidates) {
         if (fs.existsSync(candidate)) {
             return candidate;
         }
     }
-    throw new Error('Bundled skills/bash-win/SKILL.md not found.');
+    throw new Error('Bundled skills/rawbash/SKILL.md not found.');
 }

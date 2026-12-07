@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     write_file("input", binary, sizeof(binary)-1);
     write_file("中文 文件", binary, sizeof(binary)-1);
     EXPECT("basename\ncat\ncp\ncut\ndiff\ndirname\nenv\nfind\ngrep\nhead\nls\nmkdir\nmktemp\nmv\nrealpath\nrm\nrmdir\nsed\nseq\nsleep\nsort\ntail\ntee\ntouch\ntr\nuniq\nwc\nxargs\n", "--list");
-    EXPECT("bwtools 0.1.0 (bash-win)\n", "--version");
+    EXPECT("bwtools 0.1.0 (rawbash)\n", "--version");
     char regex_line[1500]; memset(regex_line,'a',sizeof(regex_line));
     write_file("regex-limit",regex_line,sizeof(regex_line));
     write_file("regex-hit","a\n",2);
