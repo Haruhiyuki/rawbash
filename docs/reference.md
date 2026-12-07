@@ -2,14 +2,14 @@
 
 ## Builtins
 
-`bash.exe` has 38 builtins. Run `help` or `help <name>` in the shell for usage.
+`bash.exe` has 44 builtins. Run `help` or `help <name>` in the shell for usage.
 
 | Category | Builtins |
 |---|---|
-| Navigation & Lookup | `cd` (`-L`, `-P`, `-`), `pwd` (`-L`, `-P`), `type` (`-a`, `-t`, `-p`, `-P`), `command` (`-p`, `-v`, `-V`), `builtin` |
-| I/O | `echo` (`-n`, `-e`, `-E`), `printf` (`-v`), `read` (`-r`, `-n`, `-d`, `-p`, `-a`, `-u`) |
+| Navigation & Lookup | `cd` (`-L`, `-P`, `-`), `pwd` (`-L`, `-P`), `pushd`, `popd`, `dirs`, `type` (`-a`, `-t`, `-p`, `-P`), `command` (`-p`, `-v`, `-V`), `builtin` |
+| I/O | `echo` (`-n`, `-e`, `-E`), `printf` (`-v`, `%q`), `read` (`-r`, `-n`, `-d`, `-p`, `-a`, `-u`, `-t`), `mapfile`, `readarray` |
 | Variables & Scope | `export` (`-n`, `-p`), `unset` (`-v`, `-f`), `declare` / `typeset` (`-a`, `-A`, `-i`, `-g`, `-p`, `-r`, `-x`), `local`, `readonly` (`-a`, `-A`, `-p`) |
-| Control Flow & Jobs | `exit`, `return`, `break`, `continue`, `jobs` (`-l`, `-p`), `wait`, `kill` (`-s`, `-n`, `-l`, `-0`, `-HUP`, `-INT`, `-KILL`, `-TERM`), `shift`, `source`, `.`, `eval`, `exec` |
+| Control Flow & Jobs | `exit`, `return`, `break`, `continue`, `getopts`, `jobs` (`-l`, `-p`), `wait`, `kill` (`-s`, `-n`, `-l`, `-0`, `-HUP`, `-INT`, `-KILL`, `-TERM`), `shift`, `source`, `.`, `eval`, `exec` |
 | Shell Options & Meta | `set` (`-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-o pipefail`, etc.), `shopt`, `alias` (`-p`), `unalias` (`-a`), `trap` (`-l`, `-p`), `history` (`-c`), `help` (`-s`) |
 | Conditionals & Logic | `test`, `[`, `true`, `false`, `:` |
 
@@ -28,14 +28,14 @@ Flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>`, `+o <op
 
 ## Utilities
 
-`bwtools.exe` provides 28 commands. Run `bwtools --list` to see them, or `<command> --help` for options.
+`bwtools.exe` provides 36 commands. Run `bwtools --list` to see them, or `<command> --help` for options.
 
 | Category | Utilities |
 |---|---|
-| Filesystem | `ls`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `mktemp`, `realpath`, `basename`, `dirname` |
-| Viewing & Streaming | `cat`, `head`, `tail`, `tee`, `wc`, `seq` |
-| Text Processing | `cut`, `sort`, `uniq`, `tr`, `sed`, `diff` |
-| Search & Execution | `grep`, `find`, `xargs`, `env`, `sleep` |
+| Filesystem | `ls`, `cp`, `mv`, `rm`, `ln`, `mkdir`, `rmdir`, `touch`, `mktemp`, `realpath`, `stat`, `basename`, `dirname` |
+| Viewing & Streaming | `cat`, `head`, `tail`, `tee`, `wc`, `seq`, `date`, `base64`, `sha256sum` |
+| Text Processing | `awk`, `cut`, `sort`, `uniq`, `tr`, `sed`, `diff` |
+| Search & Execution | `grep`, `find`, `xargs`, `env`, `sleep`, `timeout`, `which` |
 
 Other `bwtools` options:
 
@@ -69,6 +69,7 @@ Other `bwtools` options:
 npx @rawbash/cli install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
 npx @rawbash/cli uninstall [--prefix <dir>] [--no-path]
 npx @rawbash/cli doctor    [--prefix <dir>]
+npx @rawbash/cli mcp       [--cwd <dir>] [--from <dir>]
 npx @rawbash/cli path      [--from <dir>]
 npx @rawbash/cli skill-path
 ```

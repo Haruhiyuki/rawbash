@@ -84,7 +84,7 @@ if ($pwsh) {
         Name = 'PowerShell 7'
         Exe  = $pwsh
         Noop = @('-NoProfile', '-Command', '$true')
-        Pipe = @('-NoProfile', '-Command', '(0..199 | ForEach-Object { "line-$_" } | Measure-Object -Line).Lines')
+        Pipe = @('-NoProfile', '-Command', '(0..199 | ForEach-Object { ''line-'' + $_ } | Measure-Object -Line).Lines')
     })
 }
 if ($ps51) {
@@ -92,7 +92,7 @@ if ($ps51) {
         Name = 'Windows PowerShell 5.1'
         Exe  = $ps51
         Noop = @('-NoProfile', '-Command', '$true')
-        Pipe = @('-NoProfile', '-Command', '(0..199 | ForEach-Object { "line-$_" } | Measure-Object -Line).Lines')
+        Pipe = @('-NoProfile', '-Command', '(0..199 | ForEach-Object { ''line-'' + $_ } | Measure-Object -Line).Lines')
     })
 }
 

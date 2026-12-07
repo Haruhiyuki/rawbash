@@ -2,9 +2,9 @@
 
 [English](README.md) | 简体中文
 
-一个用 C11 从零写成的 Windows 版 Bash 5.2 兼容 Shell。它直接运行在 Win32 之上，不需要 WSL、Cygwin 或 MSYS2，整个程序只有一个约 320 KB 的可执行文件。
+一个用 C11 从零写成的 Windows 版 Bash 5.2 兼容 Shell。它直接运行在 Win32 之上，不需要 WSL、Cygwin 或 MSYS2，整个程序只有一个约 346 KB 的可执行文件。
 
-另附一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`sed`、`diff` 等 28 个常用 Unix 命令打包进一个约 220 KB 的程序里。
+另附一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`awk`、`sed`、`diff`、`sha256sum`、`timeout` 等 36 个常用 Unix 命令打包进一个约 289 KB 的程序里。
 
 ```powershell
 rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
@@ -50,6 +50,20 @@ npx @rawbash/cli uninstall   # 卸载，并清理 PATH
 
 安装程序会把一份简短的 `SKILL.md` 写到 `~/.agents/skills/rawbash/`，如果本机有 `.claude`、`.codex`、`.cursor` 或 `.gemini` 目录也会一并写入。它告诉 Agent 本机装了 rawbash，以及它和 Git Bash 的主要区别：路径是原生的，后台进程会随 Shell 一起结束。
 
+`@rawbash/cli` 还内置了一个零第三方依赖的 stdio MCP Server，只暴露一个干净的 `bash` 工具（完全绕开 PowerShell 5.1 的引号与编码问题，按需启动、不常驻后台）。安装后直接把 MCP 客户端指向 `rawbash-mcp` 即可：
+
+```json
+{
+  "mcpServers": {
+    "rawbash": {
+      "command": "rawbash-mcp"
+    }
+  }
+}
+```
+
+（未提前安装也可以直接用 `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp"]`。）
+
 如果要在自己的 Agent 框架里调用：
 
 ```ts
@@ -61,13 +75,23 @@ spawn(bashPath!, ['-c', 'ls -la && git status'], { env: createShellEnv(), stdio:
 
 `createShellEnv()` 只会把工具包加到子进程的 `PATH` 里，不改动系统环境。
 
+## Windows 11 实测基准
+
+在 Windows 11（`NT 10.0.26300`）上运行 [`benchmarks/bench.ps1`](benchmarks/bench.ps1)（每项 30 轮）：
+
+| Shell | 冷启动（`true`，中位数） | 200 行管道（`wc -l`，中位数） | 体积 |
+|---|---:|---:|---:|
+| **rawbash** | **6.87 ms** | **23.72 ms** | **346 KB**（+ 289 KB `bwtools`） |
+| Git Bash (MSYS2) | 41.55 ms（慢 6.0 倍） | 76.29 ms（慢 3.2 倍） | 约 300+ MB 安装 |
+| Windows PowerShell 5.1 | 173.05 ms（慢 25.2 倍） | 231.65 ms（慢 9.8 倍） | 系统自带 |
+
 ## 功能
 
-- **语言：** 管道及 `PIPESTATUS`、`pipefail`，复合命令，函数，索引数组与关联数组，参数展开，算术运算，花括号展开，通配（`globstar`、`nullglob`、`dotglob`、`nocaseglob`），`[[ ... =~ ... ]]`，here-doc，`trap`、`set`、`shopt`。
+- **语言：** 管道（`|` 与 `|&`）及 `PIPESTATUS`、`pipefail`，复合命令，函数，索引数组与关联数组，参数展开，算术运算，花括号展开，通配（`globstar`、`nullglob`、`dotglob`、`nocaseglob`），`[[ ... =~ ... ]]`，here-doc，`trap`、`set`、`shopt`。
 - **进程替换：** `<(cmd)` 和 `>(cmd)`，基于仅当前用户可访问的命名管道。
 - **作业控制：** `&`、`jobs`、`wait`、`kill`。
-- **交互体验：** Emacs 风格行编辑、`Ctrl+R` 搜索历史、Tab 补全（路径不区分大小写）、中文和 emoji 的光标定位，以及输错命令时的拼写提示。
-- **38 个内建命令**和 **28 个工具**，都支持 `--help`。
+- **交互体验：** Emacs 风格行编辑、跨会话历史持久化（`$HISTFILE`、`↑`/`↓`、`Ctrl+R`）、含空格路径自动补引号的 Tab 补全、Windows Terminal `OSC 9;9` 当前目录同步、中文和 emoji 光标定位，以及输错命令时的拼写提示。
+- **44 个内建命令**（含 `mapfile`/`readarray`、`getopts`、`pushd`/`popd`/`dirs`、`read -t`、`printf '%q'`）和 **36 个工具**（含 `awk`、`timeout`、`date`、`stat`、`base64`、`sha256sum`、`which`、`ln`），都支持 `--help`。
 
 完整的内建命令、工具和快捷键列表见 [docs/reference.md](docs/reference.md)。
 
@@ -107,7 +131,7 @@ cmake --build build-win64
 
 在 macOS 和 Linux 上，Shell 引擎和工具包运行在 POSIX 后端上，因此大部分代码都可以在这两个平台开发并用 sanitizer 测试。Windows 特有的行为由 `tests/win32` 和 CI 覆盖。
 
-如果 `PATH` 中有 GNU Bash 5，测试还会额外跑 82 个差分用例，逐一比对 rawbash 与真实 Bash 的输出。macOS 自带的是 Bash 3.2，需要先 `brew install bash`。
+如果 `PATH` 中有 GNU Bash 5，测试还会额外跑 88+ 个差分用例，逐一比对 rawbash 与真实 Bash 的输出。macOS 自带的是 Bash 3.2，需要先 `brew install bash`。
 
 内部实现见 [docs/design.md](docs/design.md)。
 
@@ -122,7 +146,7 @@ src/
   runtime/     执行、变量、文件描述符、管道、作业
   builtins/    Bash 内建命令
   lineedit/    行编辑、历史、补全
-tools/bwtools/ 28 个工具
+tools/bwtools/ 36 个工具
 packages/      npm 包（@rawbash/cli、@rawbash/win32-x64）
 scripts/       PowerShell 安装脚本
 skills/        Agent Skill

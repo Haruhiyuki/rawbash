@@ -389,12 +389,15 @@ export function startMcpServer(options = {}) {
         handleMessage(parsed);
     });
 
-    rl.on('close', () => {
+    const cleanupAll = () => {
         for (const ctrl of activeCalls.values()) {
             ctrl.cancel();
         }
         activeCalls.clear();
-    });
+    };
+    process.once('SIGTERM', cleanupAll);
+    process.once('SIGINT', cleanupAll);
+    process.stdout.once('error', cleanupAll);
 
     return rl;
 }

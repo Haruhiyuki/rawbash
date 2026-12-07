@@ -2,9 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Bash 5.2–compatible shell for Windows, written from scratch in C11. It runs directly on Win32 — no WSL, Cygwin, or MSYS2 — and ships as a single ~320 KB executable.
+A Bash 5.2–compatible shell for Windows, written from scratch in C11. It runs directly on Win32 — no WSL, Cygwin, or MSYS2 — and ships as a single ~346 KB executable.
 
-An optional companion, `bwtools.exe`, bundles 28 common Unix utilities (`ls`, `grep`, `find`, `sed`, `diff`, …) into one ~220 KB binary.
+An optional companion, `bwtools.exe`, bundles 36 common Unix utilities (`ls`, `grep`, `find`, `awk`, `sed`, `diff`, `sha256sum`, `timeout`, …) into one ~289 KB binary.
 
 ```powershell
 rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
@@ -50,6 +50,20 @@ If you'd rather not install anything, grab the zip from [Releases](https://githu
 
 The installer writes a short `SKILL.md` to `~/.agents/skills/rawbash/`, plus `.claude`, `.codex`, `.cursor`, or `.gemini` if you have them. It tells agents that rawbash is available and how it differs from Git Bash — mainly that paths are native and background processes end with the shell.
 
+`@rawbash/cli` also includes a zero-dependency stdio MCP server exposing a single `bash` tool (bypassing PowerShell 5.1 quoting and encoding completely, with no background daemon). After installing, point any MCP client to `rawbash-mcp`, or run on demand without installing:
+
+```json
+{
+  "mcpServers": {
+    "rawbash": {
+      "command": "rawbash-mcp"
+    }
+  }
+}
+```
+
+(Without prior install, use `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp"]`.)
+
 To embed rawbash in your own harness:
 
 ```ts
@@ -61,13 +75,23 @@ spawn(bashPath!, ['-c', 'ls -la && git status'], { env: createShellEnv(), stdio:
 
 `createShellEnv()` puts the utilities on the child process's `PATH` without touching the system environment.
 
+## Benchmarks (Windows 11)
+
+Measured on Windows 11 (`NT 10.0.26300`) with [`benchmarks/bench.ps1`](benchmarks/bench.ps1) (30 iterations each):
+
+| Shell | Startup (`true`, median) | 200-line pipeline (`wc -l`, median) | Binary size |
+|---|---:|---:|---:|
+| **rawbash** | **6.87 ms** | **23.72 ms** | **346 KB** (+ 289 KB `bwtools`) |
+| Git Bash (MSYS2) | 41.55 ms (6.0x slower) | 76.29 ms (3.2x slower) | ~300+ MB install |
+| Windows PowerShell 5.1 | 173.05 ms (25.2x slower) | 231.65 ms (9.8x slower) | OS built-in |
+
 ## What's supported
 
-- **Language:** pipelines with `PIPESTATUS` and `pipefail`, compound commands, functions, indexed and associative arrays, parameter expansion, arithmetic, brace expansion, globbing (`globstar`, `nullglob`, `dotglob`, `nocaseglob`), `[[ ... =~ ... ]]`, here-docs, `trap`, `set`, and `shopt`.
+- **Language:** pipelines (`|` and `|&`) with `PIPESTATUS` and `pipefail`, compound commands, functions, indexed and associative arrays, parameter expansion, arithmetic, brace expansion, globbing (`globstar`, `nullglob`, `dotglob`, `nocaseglob`), `[[ ... =~ ... ]]`, here-docs, `trap`, `set`, and `shopt`.
 - **Process substitution:** `<(cmd)` and `>(cmd)`, backed by per-user named pipes.
 - **Jobs:** `&`, `jobs`, `wait`, and `kill`.
-- **Interactive use:** Emacs-style line editing, `Ctrl+R` history search, Tab completion (case-insensitive for paths), correct cursor movement over CJK and emoji, and suggestions for mistyped commands.
-- **38 builtins** and **28 utilities**, each with `--help`.
+- **Interactive use:** Emacs-style line editing, persistent cross-session history (`$HISTFILE`, `↑`/`↓`, `Ctrl+R`), Tab completion with automatic path quoting for spaces, Windows Terminal `OSC 9;9` directory sync, CJK and emoji cursor movement, and suggestions for mistyped commands.
+- **44 builtins** (including `mapfile`/`readarray`, `getopts`, `pushd`/`popd`/`dirs`, `read -t`, `printf '%q'`) and **36 utilities** (including `awk`, `timeout`, `date`, `stat`, `base64`, `sha256sum`, `which`, `ln`), each with `--help`.
 
 The full list of builtins, utilities, and key bindings is in [docs/reference.md](docs/reference.md).
 
@@ -107,7 +131,7 @@ cmake --build build-win64
 
 On macOS and Linux the engine and utilities run against a POSIX backend, so most of the codebase can be developed and sanitizer-tested there. Windows-specific behavior is covered by `tests/win32` and CI.
 
-If GNU Bash 5 is on your `PATH`, the test suite also runs 82 differential tests that compare rawbash's output with real Bash. macOS ships Bash 3.2, so run `brew install bash` first.
+If GNU Bash 5 is on your `PATH`, the test suite also runs 88+ differential tests that compare rawbash's output with real Bash. macOS ships Bash 3.2, so run `brew install bash` first.
 
 For a tour of the internals, see [docs/design.md](docs/design.md).
 

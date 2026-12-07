@@ -756,7 +756,7 @@ static int setup(void)
 static void cleanup(void)
 {
     const wchar_t *names[] = {L"stdout.bin", L"stderr.bin", L"out", L"ok.cmd",
-                              L"cmd-ran", L"grandchild.pid"};
+                              L"cmd-ran", L"grandchild.pid", L".bash_history"};
     for (size_t i = 0; i < COUNT(names); ++i) {
         wchar_t path[MAX_PATH];
         if (path_for(path, names[i])) DeleteFileW(path);
