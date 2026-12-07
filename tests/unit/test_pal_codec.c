@@ -39,16 +39,19 @@ static void batch_tests(void)
     assert(bw_win_encode_cmd_batch("C:\\Windows\\System32\\cmd.exe", "C:\\a b.cmd", args, 5, &w, &n) == BW_CODEC_OK);
     eq_wide(w, n, "\"C:\\Windows\\System32\\cmd.exe\" /d /v:off /s /c \"\"C:\\a b.cmd\" \"\" \"hello world\" \"中文\" \"/F\" \"a\\b\"\"");
     free(w);
-    const char *relaxed[] = {"foo (bar)", "hello!", "a\tb", "C:\\Program Files (x86)\\"};
+    const char *relaxed[] = {"hello world", "a\tb", "C:\\tool\\"};
     assert(bw_win_encode_cmd_batch("cmd.exe", "C:\\Program Files (x86)\\tool\\npm.cmd",
                                    relaxed, sizeof(relaxed)/sizeof(relaxed[0]), &w, &n) == BW_CODEC_OK);
-    eq_wide(w, n, "\"cmd.exe\" /d /v:off /s /c \"\"C:\\Program Files (x86)\\tool\\npm.cmd\" \"foo (bar)\" \"hello!\" \"a\tb\" \"C:\\Program Files (x86)\\\"\"");
+    eq_wide(w, n, "\"cmd.exe\" /d /v:off /s /c \"\"C:\\Program Files (x86)\\tool\\npm.cmd\" \"hello world\" \"a\tb\" \"C:\\tool\\\"\"");
     free(w);
-    const char *bad[] = {"\r", "\n", "%", "^", "&", "|", "<", ">", "\"", "\x01", "\x7f", "\xff"};
+    const char *bad[] = {"\r", "\n", "%", "!", "^", "&", "|", "<", ">", "\"", "\x01", "\x7f", "\xff"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
         assert(bw_win_encode_cmd_batch("cmd.exe", "a.cmd", &bad[i], 1, &w, &n) == BW_CODEC_ERR_UNSAFE_BATCH_CHAR);
         assert(bw_win_encode_cmd_batch("cmd.exe", bad[i], NULL, 0, &w, &n) == BW_CODEC_ERR_UNSAFE_BATCH_CHAR);
     }
+    const char *paren_args[] = {"(", ")", "foo (bar)"};
+    for (size_t i = 0; i < sizeof(paren_args)/sizeof(paren_args[0]); ++i)
+        assert(bw_win_encode_cmd_batch("cmd.exe", "a.cmd", &paren_args[i], 1, &w, &n) == BW_CODEC_ERR_UNSAFE_BATCH_CHAR);
     char longarg[8192]; memset(longarg, 'a', sizeof(longarg)-1); longarg[sizeof(longarg)-1] = 0;
     const char *large[] = {longarg};
     assert(bw_win_encode_cmd_batch("cmd.exe", "a.cmd", large, 1, &w, &n) == BW_CODEC_ERR_TOO_LONG);
@@ -95,6 +98,8 @@ static void path_tests(void)
     assert(bw_win_resolve_path("C:\\a", "\\\\?\\", true, &s) == BW_CODEC_ERR_INVALID);
     assert(bw_win_resolve_path("C:\\a", "\\\\?\\UNC\\", true, &s) == BW_CODEC_ERR_INVALID);
 
+    assert(bw_win_resolve_path("C:\\a", "//srv/pipe/name", true, &s) == BW_CODEC_ERR_INVALID);
+    assert(bw_win_resolve_path("C:\\a", "//?/UNC/srv/PiPe/name", true, &s) == BW_CODEC_ERR_INVALID);
     char longpath[250]; memset(longpath, 'a', sizeof(longpath)-1); longpath[sizeof(longpath)-1] = 0;
     assert(bw_win_resolve_path("C:\\", longpath, true, &s) == BW_CODEC_OK);
     assert(!strncmp(s.data, "\\\\?\\C:\\", 7));

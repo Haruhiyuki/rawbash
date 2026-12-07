@@ -92,8 +92,9 @@ struct BwBackground {
     Stage stage;
     atomic_uint refs;
     unsigned job_id;
-    uint64_t serial, parent_serial;
-    atomic_uint_least32_t pid, active_pid;
+    uint64_t serial, parent_serial, owner_id;
+    atomic_uint_least32_t pid;
+    BwProc *active_proc; /* 由后台表锁保护，清除后才可销毁。 */
     atomic_int killed;
     char *desc;
     BwPersistentAst *ast;
@@ -154,7 +155,7 @@ void bw_reap_background(BwShell *sh)
         if (atomic_load_explicit(&b->stage.done, memory_order_acquire)) {
             /* 保留可查询的状态，不保留已结束线程或取消令牌的系统资源。 */
             release_background_resources(b);
-            if (++done_count > 64) {
+            if (b->owner_id == sh->job_owner_id && ++done_count > 64) {
                 *slot = b->next; b->next = completed; completed = b;
                 continue;
             }
@@ -170,19 +171,27 @@ void bw_reap_background(BwShell *sh)
 }
 void bw_bg_notify(BwShell *sh, uint32_t pid)
 {
-    if (pid && sh->bg_current) {
-        atomic_store(&sh->bg_current->pid, pid);
-        atomic_store(&sh->bg_current->active_pid, pid);
-    }
     if (!sh->bg_notify) return;
     (void)bw_fd_write(sh->bg_notify, &pid, sizeof(pid), NULL);
     bw_fd_release(sh->bg_notify); sh->bg_notify = NULL;
 }
-void bw_bg_proc_done(BwShell *sh, uint32_t pid)
+void bw_bg_proc_start(BwShell *sh, BwProc *proc)
+{
+    uint32_t pid = bw_pal_proc_pid(proc);
+    if (sh->bg_current) {
+        lock(sh->background);
+        atomic_store(&sh->bg_current->pid, pid);
+        sh->bg_current->active_proc = proc;
+        unlock(sh->background);
+    }
+    bw_bg_notify(sh, pid);
+}
+void bw_bg_proc_done(BwShell *sh, BwProc *proc)
 {
     if (sh->bg_current) {
-        uint_least32_t expected = pid;
-        (void)atomic_compare_exchange_strong(&sh->bg_current->active_pid, &expected, 0);
+        lock(sh->background);
+        if (sh->bg_current->active_proc == proc) sh->bg_current->active_proc = NULL;
+        unlock(sh->background);
     }
 }
 static bool redirects_input(const BwNode *node)
@@ -225,7 +234,7 @@ bool bw_start_background(BwShell *sh, const BwNode *node)
     if (!b) return false;
     atomic_init(&b->refs, 1);
     atomic_init(&b->pid, 0);
-    atomic_init(&b->active_pid, 0);
+    b->owner_id = sh->job_owner_id;
     atomic_init(&b->killed, 0);
     const char *desc = "background job";
     size_t desc_len = strlen(desc);
@@ -307,25 +316,26 @@ void bw_wait_background(BwShell *sh)
 static int background_status(BwBackground *b)
 {
     int sig = atomic_load(&b->killed);
-    return sig ? 128 + sig : b->stage.result.status;
+    /* 可捕获信号交由外部程序处理，保留其实际退出码。 */
+    return sig && b->stage.result.flow == BW_FLOW_CANCELLED ? 128 + sig : b->stage.result.status;
 }
 /* 后台 shell 只能等待自己的子任务，防止等待祖先或兄弟任务形成环。 */
 static bool visible_job(const BwShell *sh, const BwBackground *b)
 {
     return !sh->bg_current || b->parent_serial == sh->bg_current->serial;
 }
-static BwBackground **snapshot_jobs(BwShell *sh, size_t *count)
+static BwBackground **snapshot_jobs(BwShell *sh, size_t *count, bool own_only)
 {
     *count = 0;
     BwBackgroundTable *t = sh->background;
     lock(t);
     for (BwBackground *b = t->head; b; b = b->next)
-        if (visible_job(sh, b)) ++*count;
+        if (own_only ? b->owner_id == sh->job_owner_id : visible_job(sh, b)) ++*count;
     BwBackground **jobs = *count ? calloc(*count, sizeof(*jobs)) : NULL;
     if (jobs) {
         size_t i = *count;
         for (BwBackground *b = t->head; b; b = b->next)
-            if (visible_job(sh, b)) {
+            if (own_only ? b->owner_id == sh->job_owner_id : visible_job(sh, b)) {
                 atomic_fetch_add(&b->refs, 1);
                 jobs[--i] = b;
             }
@@ -337,7 +347,7 @@ void bw_shell_iter_jobs(BwShell *sh, BwJobIterFn cb, void *ud)
 {
     bw_reap_background(sh);
     size_t count;
-    BwBackground **jobs = snapshot_jobs(sh, &count);
+    BwBackground **jobs = snapshot_jobs(sh, &count, false);
     if (!jobs) return;
     bool more = true;
     for (size_t i = 0; i < count; ++i) {
@@ -360,14 +370,14 @@ static bool unsigned_spec(const char *s, uint32_t *out)
     }
     *out = n; return n != 0;
 }
-static BwBackground *find_job(BwShell *sh, const char *spec)
+static BwBackground *find_job(BwShell *sh, const char *spec, bool own_only)
 {
     bool job = *spec == '%';
     bool current = job && (!strcmp(spec, "%%") || !strcmp(spec, "%+"));
     uint32_t n = 0;
     if (!current && !unsigned_spec(spec + (job ? 1 : 0), &n)) return NULL;
     for (BwBackground *b = sh->background->head; b; b = b->next)
-        if (visible_job(sh, b) && (current || (job ? b->job_id == n : atomic_load(&b->pid) == n)))
+        if ((!own_only || b->owner_id == sh->job_owner_id) && (current || (job ? b->job_id == n : atomic_load(&b->pid) == n)))
             return b;
     return NULL;
 }
@@ -392,7 +402,7 @@ int bw_shell_wait(BwShell *sh, const char *const *specs, size_t count)
     int status = 0;
     if (!count) {
         size_t n;
-        BwBackground **jobs = snapshot_jobs(sh, &n);
+        BwBackground **jobs = snapshot_jobs(sh, &n, true);
         if (!jobs) return n ? 1 : 0;
         for (size_t i = 0; i < n; ++i) {
             (void)wait_one(sh, jobs[i]);
@@ -403,7 +413,7 @@ int bw_shell_wait(BwShell *sh, const char *const *specs, size_t count)
     }
     for (size_t i = 0; i < count; ++i) {
         lock(sh->background);
-        BwBackground *b = find_job(sh, specs[i]);
+        BwBackground *b = find_job(sh, specs[i], true);
         if (b) atomic_fetch_add(&b->refs, 1);
         unlock(sh->background);
         if (!b) { status = 127; continue; }
@@ -421,19 +431,17 @@ bool bw_shell_kill_job(BwShell *sh, const char *spec, BwSignal sig, int *out_err
         return false;
     }
     lock(sh->background);
-    BwBackground *b = find_job(sh, spec);
+    BwBackground *b = find_job(sh, spec, *spec == '%');
     if (b) {
         bool done = atomic_load_explicit(&b->stage.done, memory_order_acquire);
         bool ok = !done;
         int e = done ? ESRCH : 0;
         if (!done) {
-            uint32_t pid = atomic_load(&b->active_pid);
-            if (pid) ok = bw_pal_kill(pid, sig, &e);
-            if (sig != BW_SIG_NONE) {
+            BwProc *proc = b->active_proc;
+            if (proc) ok = bw_pal_proc_signal(proc, sig, &e);
+            if (ok && sig != BW_SIG_NONE) {
                 atomic_store(&b->killed, sig);
-                bw_cancel_trigger(b->cancel);
-                /* 原生进程可能刚刚退出，但 shell 任务仍可取消。 */
-                if (!pid || e == ESRCH) { ok = true; e = 0; }
+                if (!proc || sig == BW_SIG_KILL) bw_cancel_trigger(b->cancel);
             }
         }
         unlock(sh->background);

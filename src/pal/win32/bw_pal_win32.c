@@ -135,18 +135,41 @@ bool bw_pal_getcwd(BwStrBuf *out)
     bool ok = k && k < n && utf8(p, k, out);
     free(p); return ok;
 }
-/* 只接受本 PAL 生成的进程替换管道名；普通设备路径仍由文件系统 codec 拒绝。 */
+/* 仅允许严格格式的端点；shell 重定向还必须匹配本进程登记项。 */
+typedef struct ProcSubEndpoint {
+    char path[128];
+    struct ProcSubEndpoint *next;
+} ProcSubEndpoint;
+static SRWLOCK procsub_lock = SRWLOCK_INIT;
+static ProcSubEndpoint *procsub_endpoints;
+static bool procsub_registered_locked(const char *path)
+{
+    for (ProcSubEndpoint *p = procsub_endpoints; p; p = p->next)
+        if (!strcmp(path, p->path)) return true;
+    return false;
+}
+static bool procsub_registered(const char *path)
+{
+    AcquireSRWLockShared(&procsub_lock);
+    bool found = procsub_registered_locked(path);
+    ReleaseSRWLockShared(&procsub_lock);
+    return found;
+}
 static bool procsub_path(const char *path)
 {
     const char prefix[] = "\\\\.\\pipe\\bash-win-";
     if (strncmp(path, prefix, sizeof(prefix) - 1)) return false;
     const char *p = path + sizeof(prefix) - 1;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         if (*p < '0' || *p > '9') return false;
         while (*p >= '0' && *p <= '9') ++p;
-        if (i != 2 && *p++ != '-') return false;
+        if (*p++ != '-') return false;
     }
-    return !*p;
+    if (strlen(p) != 16) return false;
+    for (; *p; ++p)
+        if (!(*p >= '0' && *p <= '9') && !(*p >= 'a' && *p <= 'f') &&
+            !(*p >= 'A' && *p <= 'F')) return false;
+    return true;
 }
 static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool map_dev_null, int *out_err)
 {
@@ -169,10 +192,20 @@ static BwFd *open_impl(const char *cwd, const char *path, BwOpenMode mode, bool 
     }
     if (dev_null || named_pipe) creation = OPEN_EXISTING;
     if (named_pipe && mode == BW_OPEN_WRITE_APPEND) access = GENERIC_WRITE;
+    DWORD attrs = FILE_ATTRIBUTE_NORMAL |
+        (named_pipe ? SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION : 0);
+    if (named_pipe && map_dev_null) {
+        AcquireSRWLockShared(&procsub_lock);
+        if (!procsub_registered_locked(path)) {
+            ReleaseSRWLockShared(&procsub_lock);
+            free(p); err(out_err, EACCES); return NULL;
+        }
+    }
     HANDLE h = CreateFileW(p, access, named_pipe ? 0 : FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-        NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
+        NULL, creation, attrs, NULL);
     DWORD e = GetLastError();
-    if (!valid_handle(h) && mode == BW_OPEN_WRITE_EXCL && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) {
+    if (named_pipe && map_dev_null) ReleaseSRWLockShared(&procsub_lock);
+    if (!named_pipe && !valid_handle(h) && mode == BW_OPEN_WRITE_EXCL && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) {
         h = CreateFileW(p, access, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (valid_handle(h) && GetFileType(h) == FILE_TYPE_DISK) {
             CloseHandle(h); h = INVALID_HANDLE_VALUE;
@@ -532,6 +565,11 @@ static bool access_file(const wchar_t *p, DWORD access, DWORD flags)
 bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
 {
     memset(out, 0, sizeof(*out));
+    if (path && procsub_path(path)) {
+        if (!procsub_registered(path)) return false;
+        out->exists = out->readable = out->writable = true;
+        return true;
+    }
     wchar_t *p = wide_path(cwd, path, NULL); if (!p) return false;
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT);
     HANDLE h = CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, NULL, OPEN_EXISTING, flags, NULL);
@@ -1285,24 +1323,41 @@ ptrdiff_t bw_console_read_line_utf8(BwConsole *c, BwStrBuf *out)
     return result;
 }
 
+static bool valid_signal(BwSignal sig)
+{
+    return sig == BW_SIG_NONE || sig == BW_SIG_HUP || sig == BW_SIG_INT ||
+        sig == BW_SIG_KILL || sig == BW_SIG_TERM;
+}
+static bool signal_handle(HANDLE h, BwSignal sig, int *out_err)
+{
+    DWORD wait = WaitForSingleObject(h, 0);
+    if (wait == WAIT_OBJECT_0) { err(out_err, ESRCH); return false; }
+    if (wait != WAIT_TIMEOUT) { err(out_err, winerr(GetLastError())); return false; }
+    if (sig == BW_SIG_NONE || TerminateProcess(h, 128u + (UINT)sig)) {
+        err(out_err, 0); return true;
+    }
+    DWORD e = GetLastError();
+    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) err(out_err, ESRCH);
+    else err(out_err, e == ERROR_ACCESS_DENIED ? EPERM : winerr(e));
+    return false;
+}
+bool bw_pal_proc_signal(BwProc *p, BwSignal sig, int *out_err)
+{
+    if (!p || !valid_signal(sig)) { err(out_err, EINVAL); return false; }
+    return signal_handle(p->h, sig, out_err);
+}
 bool bw_pal_kill(uint32_t pid, BwSignal sig, int *out_err)
 {
-    if (!pid || (sig != BW_SIG_NONE && sig != BW_SIG_HUP && sig != BW_SIG_INT &&
-        sig != BW_SIG_KILL && sig != BW_SIG_TERM)) { err(out_err, EINVAL); return false; }
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION |
-        (sig == BW_SIG_NONE ? 0 : PROCESS_TERMINATE), FALSE, pid);
-    DWORD code, e = h ? ERROR_SUCCESS : GetLastError();
-    bool ok = false;
-    if (h) {
-        if (!GetExitCodeProcess(h, &code)) e = GetLastError();
-        else if (code != STILL_ACTIVE) e = ERROR_INVALID_PARAMETER;
-        else if (sig == BW_SIG_NONE) ok = true;
-        else if (TerminateProcess(h, 128u + (UINT)sig)) ok = true;
-        else e = GetLastError();
-        CloseHandle(h);
+    if (!pid || !valid_signal(sig)) { err(out_err, EINVAL); return false; }
+    HANDLE h = OpenProcess(SYNCHRONIZE | (sig == BW_SIG_NONE ? 0 : PROCESS_TERMINATE), FALSE, pid);
+    if (!h) {
+        DWORD e = GetLastError();
+        err(out_err, e == ERROR_INVALID_PARAMETER ? ESRCH :
+            e == ERROR_ACCESS_DENIED ? EPERM : winerr(e));
+        return false;
     }
-    err(out_err, ok ? 0 : e == ERROR_INVALID_PARAMETER ? ESRCH :
-        e == ERROR_ACCESS_DENIED ? EPERM : winerr(e));
+    bool ok = signal_handle(h, sig, out_err);
+    CloseHandle(h);
     return ok;
 }
 
@@ -1313,6 +1368,7 @@ struct BwProcSub {
     BwFd *pump;
     BwThread *thread;
     bool for_read, pending;
+    ProcSubEndpoint endpoint;
 };
 static bool procsub_stopped(BwProcSub *ps)
 {
@@ -1384,6 +1440,40 @@ static void procsub_worker(void *ud)
     bw_fd_release(ps->pump); ps->pump = NULL;
     if (reg) bw_cancel_unregister_thread(ps->cancel);
 }
+/* DACL 明确仅向当前进程 TokenUser 授权；任何构造错误均拒绝创建。 */
+BOOLEAN WINAPI SystemFunction036(PVOID, ULONG);
+static HANDLE create_user_pipe(const wchar_t *name, bool for_read)
+{
+    HANDLE token = NULL, pipe = INVALID_HANDLE_VALUE;
+    TOKEN_USER *user = NULL;
+    ACL *acl = NULL;
+    SECURITY_DESCRIPTOR sd;
+    DWORD size = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return pipe;
+    if (GetTokenInformation(token, TokenUser, NULL, 0, &size) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto done;
+    user = malloc(size);
+    if (!user) { SetLastError(ERROR_OUTOFMEMORY); goto done; }
+    if (!GetTokenInformation(token, TokenUser, user, size, &size)) goto done;
+    DWORD acl_size = (DWORD)(sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) +
+        GetLengthSid(user->User.Sid);
+    acl = malloc(acl_size);
+    if (!acl) { SetLastError(ERROR_OUTOFMEMORY); goto done; }
+    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !InitializeAcl(acl, acl_size, ACL_REVISION) ||
+        !AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_READ | GENERIC_WRITE, user->User.Sid) ||
+        !SetSecurityDescriptorDacl(&sd, TRUE, acl, FALSE)) goto done;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), &sd, FALSE};
+    pipe = CreateNamedPipeW(name, (for_read ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) |
+        FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 65536, 65536, 0, &sa);
+done:;
+    DWORD e = GetLastError();
+    free(acl); free(user); CloseHandle(token);
+    SetLastError(e);
+    return pipe;
+}
 BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
                                 BwFd **out_shell_fd, BwStrBuf *out_path, int *out_err)
 {
@@ -1396,13 +1486,13 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     BwFd *r = NULL, *w = NULL;
     int e = 0;
     wchar_t name[128];
-    swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\bash-win-%lu-%lu-%llu",
+    uint64_t nonce;
+    if (!SystemFunction036(&nonce, sizeof(nonce))) { e = EIO; goto fail; }
+    int name_len = swprintf(name, sizeof(name)/sizeof(*name), L"\\\\.\\pipe\\bash-win-%lu-%lu-%016llx",
         (unsigned long)GetCurrentProcessId(), (unsigned long)InterlockedIncrement(&serial),
-        (unsigned long long)GetTickCount64());
-    ps->pipe = CreateNamedPipeW(name, (for_read ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) |
-        FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 65536, 65536, 0, NULL);
+        (unsigned long long)nonce);
+    if (name_len <= 0 || (size_t)name_len >= sizeof(name)/sizeof(*name)) { e = EIO; goto fail; }
+    ps->pipe = create_user_pipe(name, for_read);
     if (!valid_handle(ps->pipe)) { e = winerr(GetLastError()); goto fail; }
     ps->abort_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     ps->finish_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -1418,6 +1508,11 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     }
     ps->thread = bw_thread_spawn(procsub_worker, ps);
     if (!ps->thread) { e = EAGAIN; goto fail; }
+    memcpy(ps->endpoint.path, out_path->data, out_path->len + 1);
+    AcquireSRWLockExclusive(&procsub_lock);
+    ps->endpoint.next = procsub_endpoints;
+    procsub_endpoints = &ps->endpoint;
+    ReleaseSRWLockExclusive(&procsub_lock);
     *out_shell_fd = for_read ? w : r;
     err(out_err, 0); return ps;
 fail:
@@ -1429,6 +1524,11 @@ fail:
 void bw_pal_procsub_finish(BwProcSub *ps, bool graceful_drain)
 {
     if (!ps) return;
+    AcquireSRWLockExclusive(&procsub_lock);
+    ProcSubEndpoint **slot = &procsub_endpoints;
+    while (*slot && *slot != &ps->endpoint) slot = &(*slot)->next;
+    if (*slot) *slot = ps->endpoint.next;
+    ReleaseSRWLockExclusive(&procsub_lock);
     if (ps->thread) {
         if (graceful_drain && !ps->for_read) {
             /* 仅唤醒首次连接等待；若已连接，读写泵继续排空。 */

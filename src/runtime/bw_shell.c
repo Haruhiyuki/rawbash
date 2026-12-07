@@ -103,9 +103,20 @@ static void host_env(const char *name, size_t n, const char *val, size_t len, vo
     BwShell *sh = ud;
     char *key = bw_dup(name, n), *value = bw_dup(val, len);
 #ifdef _WIN32
-    if (key && n == 4 && (key[0] == 'P' || key[0] == 'p') &&
-        (key[1] == 'A' || key[1] == 'a') && (key[2] == 'T' || key[2] == 't') &&
-        (key[3] == 'H' || key[3] == 'h')) memcpy(key, "PATH", 4);
+    static const char *const canonical[] = {"PATH", "HOME", "TMPDIR", "USERPROFILE", "TEMP", "TMP"};
+    if (key) {
+        for (size_t i = 0; i < sizeof(canonical)/sizeof(canonical[0]); ++i) {
+            const char *name = canonical[i];
+            if (strlen(name) != n) continue;
+            size_t j = 0;
+            for (; j < n; ++j) {
+                char c = key[j];
+                if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+                if (c != name[j]) break;
+            }
+            if (j == n) { memcpy(key, name, n); break; }
+        }
+    }
 #endif
     if (key && value) {
         bw_var_set(sh, key, value);
@@ -113,10 +124,13 @@ static void host_env(const char *name, size_t n, const char *val, size_t len, vo
     }
     free(key); free(value);
 }
+static atomic_uint_least64_t next_job_owner_id = 1;
+
 BwShell *bw_shell_create(void)
 {
     BwShell *sh = calloc(1, sizeof(*sh));
     if (!sh) return NULL;
+    sh->job_owner_id = atomic_fetch_add_explicit(&next_job_owner_id, 1, memory_order_relaxed);
     bw_strlist_init(&sh->args);
     sh->opts.braceexpand = true;
     sh->job_owner = job_owner_create(); sh->own_job = true;
@@ -178,6 +192,7 @@ BwShell *bw_shell_clone_subshell(const BwShell *p, bool bump)
 {
     BwShell *sh = calloc(1, sizeof(*sh));
     if (!sh) return NULL;
+    sh->job_owner_id = atomic_fetch_add_explicit(&next_job_owner_id, 1, memory_order_relaxed);
     sh->opts = p->opts; sh->lookup = p->lookup;
     sh->background = bw_background_retain(p->background);
     sh->bg_current = p->bg_current;

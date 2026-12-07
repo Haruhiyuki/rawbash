@@ -2,6 +2,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <errno.h>
+#endif
 #define CHECK(c) do {if(!(c)) {fprintf(stderr,"失败: %s:%d: %s\n",__FILE__,__LINE__,#c);exit(1);}} while(0)
 static void capture_fd(BwShell *sh,const char *script,const char *expected,int status,int fd,bool contains)
 {
@@ -66,7 +70,11 @@ int main(int argc,char **argv)
     capture(sh,"shopt -s igncr; printf '%s' \"$(printf 'a\\r\\nb\\rc\\r')\"","a\nb\rc",0);
     capture(sh,"printf 'a\\r\\n' | { IFS= read -r x; printf '%s' \"$x\"; }","a",0);
     capture(sh,"printf 'a\\r:' | { IFS= read -r -d : x; printf '%s' \"$x\"; }","a\r",0);
+    capture(sh,"printf '\\rx' | { read -r -n 1 c; printf '%s' \"$c\"; }","\r",0);
     capture(sh,"shopt -u igncr","",0);
+    capture(sh,"v=abcdef; b=3; printf '%s' \"${v:1<(b)}\"","bcdef",0);
+    capture(sh,"false & (wait %1); wait %1","",1);
+    capture(sh,"false & jobs -p; wait %1","",1);
     capture(sh,"false & wait %1","",1);
     capture(sh,"true & wait %%","",0);
     capture(sh,"false & true & wait","",0);
@@ -151,6 +159,8 @@ int main(int argc,char **argv)
     capture(sh,"eval 'echo eval'; set -- a b; shift; echo \"$1\"; shopt -s nullglob; shopt -q nullglob; builtin echo builtin","eval\nb\nbuiltin\n",0);
     capture(sh,"export BW_CLI_TEST=yes; readonly BW_CLI_READONLY=x; echo \"$BW_CLI_TEST\"; unset BW_CLI_TEST; alias xx='echo x'; unalias -a","yes\n",0);
     capture(sh,"read -r x <<EOF\nhello\nEOF\necho \"$x\"","hello\n",0);
+    capture(sh,"[[ -e <(printf x) ]]","",0);
+    capture(sh,"proc_meta() { [[ -e \"$1\" && -r \"$1\" && -w \"$1\" && ! -f \"$1\" ]] && read -r x < \"$1\" && echo \"$x\"; }; proc_meta <(echo meta)","meta\n",0);
     capture(sh,"read -r x < <(echo hello); echo \"$x\"","hello\n",0);
     capture(sh,"out=; while read -r line; do out+=\"$line,\"; done < <(printf 'a\\nb\\n'); echo \"$out\"","a,b,\n",0);
     capture(sh,"\"$BW_JOB_PROBE\" --echo-stdin < <(printf 'hello procsub\\n')","hello procsub\n",0);
@@ -173,7 +183,9 @@ int main(int argc,char **argv)
     }
     CHECK(proc_n==0 && proc_size==200000); bw_fd_release(proc_file);
     CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
-    capture(sh,"echo <(echo never_read) >/dev/null; echo >(\"$BW_JOB_PROBE\" --echo-stdin) >/dev/null; echo <(while true; do :; done) >/dev/null","",0);
+    capture(sh,"echo <(echo never_read) >/dev/null; echo >(\"$BW_JOB_PROBE\" --echo-stdin) >/dev/null","",0);
+    capture(sh,"echo <(printf x; printf done > procsub_out.tmp) >/dev/null; read -r x < procsub_out.tmp; printf '%s' \"$x\"","done",0);
+    CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
     capture(sh,"echo \"<(not_run)\" '<(not_run)'","<(not_run) <(not_run)\n",0);
     capture(sh,"echo >(\"$BW_JOB_PROBE\" --echo-stdin > procsub_out.tmp) >/dev/null; test -f procsub_out.tmp","",0);
     CHECK(bw_pal_unlink(bw_shell_cwd(sh),"procsub_out.tmp",false,NULL));
@@ -222,5 +234,38 @@ int main(int argc,char **argv)
     cli(sh,c_arith,3,NULL,"11\n",0);
     const char *persist[]={argv[1],"-c","exec 3>builtins_cli_fd.tmp; echo saved >&3; exec 3>&-; read -r x <builtins_cli_fd.tmp; echo \"$x\""};
     cli(sh,persist,3,NULL,"saved\n",0);remove("builtins_cli_fd.tmp");
-    bw_shell_destroy(sh);return 0;
+#ifdef _WIN32
+    const char *exit_args[]={argv[2],"--exit-code","259"};
+    BwSpawnOpts spawn={argv[2],exit_args,3,bw_shell_cwd(sh),NULL,0,NULL,NULL,NULL,NULL,false};
+    BwProc *proc=bw_pal_spawn(&spawn,NULL);CHECK(proc);
+    int exit_code=0,signal_err=0;
+    CHECK(bw_pal_wait(proc,NULL,&exit_code,NULL)&&exit_code==259);
+    CHECK(!bw_pal_proc_signal(proc,BW_SIG_NONE,&signal_err)&&signal_err==ESRCH);
+    CHECK(!bw_pal_kill(bw_pal_proc_pid(proc),BW_SIG_NONE,&signal_err)&&signal_err==ESRCH);
+    bw_pal_proc_destroy(proc);
+#endif
+    bw_shell_destroy(sh);
+#ifdef _WIN32
+    /* 仅修改本测试进程宿主环境，验证大小写不敏感的导入与回退。 */
+    SetEnvironmentVariableW(L"HOME",NULL);
+    SetEnvironmentVariableW(L"TMPDIR",NULL);
+    CHECK(SetEnvironmentVariableW(L"Home",L"explicit-home"));
+    CHECK(SetEnvironmentVariableW(L"TmpDir",L"explicit-tmp"));
+    sh=bw_shell_create();CHECK(sh);
+    CHECK(bw_var_get(sh,"HOME") && !strcmp(bw_var_get(sh,"HOME"),"explicit-home"));
+    CHECK(bw_var_get(sh,"TMPDIR") && !strcmp(bw_var_get(sh,"TMPDIR"),"explicit-tmp"));
+    bw_shell_destroy(sh);
+    CHECK(SetEnvironmentVariableW(L"Home",NULL));
+    CHECK(SetEnvironmentVariableW(L"TmpDir",NULL));
+    SetEnvironmentVariableW(L"USERPROFILE",NULL);
+    SetEnvironmentVariableW(L"TEMP",NULL);
+    CHECK(SetEnvironmentVariableW(L"UserProfile",L"fallback-home"));
+    CHECK(SetEnvironmentVariableW(L"Temp",L"fallback-tmp"));
+    sh=bw_shell_create();CHECK(sh);
+    CHECK(bw_var_get(sh,"HOME") && !strcmp(bw_var_get(sh,"HOME"),"fallback-home"));
+    CHECK(bw_var_get(sh,"TMPDIR") && !strcmp(bw_var_get(sh,"TMPDIR"),"fallback-tmp"));
+    bw_shell_destroy(sh);
+#endif
+    return 0;
+
 }

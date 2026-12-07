@@ -334,6 +334,12 @@ int main(int argc, char **argv)
     stopped = eval(sh, "true > >(block <&4)");
     assert(stopped.flow == BW_FLOW_CANCELLED && stopped.status == 130);
     bw_thread_join(cancel_thread);
+    /* 未读取的无限生产者也必须在父取消时安全回收。 */
+    cancel_thread = bw_thread_spawn(cancel_worker, &cancel);
+    assert(cancel_thread);
+    stopped = eval(sh, "true <(echo x >&3; while true; do :; done)");
+    assert(stopped.flow == BW_FLOW_CANCELLED && stopped.status == 130);
+    bw_thread_join(cancel_thread);
     bw_ctx_set_fd(sh, 4, NULL);
     bw_ctx_set_fd(sh, 0, original); bw_fd_release(original); bw_ctx_set_fd(sh, 3, NULL);
     bw_fd_release(block_write); bw_fd_release(notify_read);

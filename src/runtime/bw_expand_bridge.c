@@ -183,10 +183,12 @@ void bw_procsub_cleanup(BwShell *sh, BwActiveProcSub *mark)
     while (sh->procsubs != mark) {
         BwActiveProcSub *p = sh->procsubs;
         sh->procsubs = p->next;
-        if (p->for_read) {
-            bw_pal_procsub_close(p->pipe);
-            bw_cancel_trigger(p->cancel);
-        } else bw_pal_procsub_finish(p->pipe, true);
+        bool cancelled = bw_cancel_is_set(sh->cancel);
+        if (cancelled) bw_cancel_trigger(p->cancel);
+        if (p->for_read) bw_pal_procsub_close(p->pipe);
+        else bw_pal_procsub_finish(p->pipe, !cancelled);
+        /* 正常关闭通道交付 EPIPE/EOF，等待子命令完成输出文件与退出清理；
+         * 仅父 shell 取消时才取消独立的子令牌。 */
         bw_thread_join(p->worker);
         atomic_store(&p->finished, true);
         bw_thread_join(p->watcher);

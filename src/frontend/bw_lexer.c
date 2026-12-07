@@ -319,7 +319,7 @@ static void nest_char(Nest *n,char c,WordMode mode) {
 }
 /* 与命令替换复用递归解析器，完整覆盖嵌套语法和 here-document。 */
 static bool procsub_start(const BwLex *l, WordMode mode) {
-    return (mode==WORD_NORMAL || mode==WORD_DELIM || mode==WORD_SUBSCRIPT || mode==WORD_OFFSET || mode==WORD_REGEX) &&
+    return (mode==WORD_NORMAL || mode==WORD_DELIM || mode==WORD_SUBSCRIPT || mode==WORD_REGEX) &&
         in(peek(l,0),"<>") && peek(l,1)=='(';
 }
 static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {

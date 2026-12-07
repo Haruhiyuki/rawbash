@@ -76,15 +76,20 @@ BwCodecStatus bw_win_encode_argv_ucrt(const char *const *argv, size_t argc, uint
     return rc;
 }
 
-static bool safe_batch(const char *s)
+static bool safe_batch_path(const char *s)
 {
     if (!s || !valid_utf8(s, strlen(s))) return false;
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
-        /* 每个参数均加双引号，且 /v:off 禁用延迟展开。 */
-        if ((c < 32 && c != '\t') || c == 127 || strchr("\"%^&|<>", c)) return false;
+        /* 路径允许合法的括号，但仍拒绝批处理敏感字符。 */
+        if ((c < 32 && c != '\t') || c == 127 || strchr("\"%!^&|<>", c)) return false;
     }
     return true;
+}
+
+static bool safe_batch_arg(const char *s)
+{
+    return safe_batch_path(s) && !strpbrk(s, "()");
 }
 
 static bool batch_quoted(BwStrBuf *b, const char *s)
@@ -97,14 +102,14 @@ BwCodecStatus bw_win_encode_cmd_batch(const char *cmd, const char *batch, const 
     if (!out || !len) return BW_CODEC_ERR_INVALID;
     *out = NULL; *len = 0;
     if (!cmd || !*cmd || !batch || !*batch || (argc && !args)) return BW_CODEC_ERR_INVALID;
-    if (!safe_batch(cmd) || !safe_batch(batch)) return BW_CODEC_ERR_UNSAFE_BATCH_CHAR;
+    if (!safe_batch_path(cmd) || !safe_batch_path(batch)) return BW_CODEC_ERR_UNSAFE_BATCH_CHAR;
     BwStrBuf b;
     bw_sb_init(&b);
     BwCodecStatus rc = BW_CODEC_OK;
     if (!batch_quoted(&b, cmd) || !bw_sb_append_cstr(&b, " /d /v:off /s /c \"") ||
         !batch_quoted(&b, batch)) rc = BW_CODEC_ERR_OOM;
     for (size_t i = 0; rc == BW_CODEC_OK && i < argc; i++) {
-        if (!safe_batch(args[i])) rc = BW_CODEC_ERR_UNSAFE_BATCH_CHAR;
+        if (!safe_batch_arg(args[i])) rc = BW_CODEC_ERR_UNSAFE_BATCH_CHAR;
         else if (!bw_sb_push_char(&b, ' ') || !batch_quoted(&b, args[i])) rc = BW_CODEC_ERR_OOM;
     }
     if (rc == BW_CODEC_OK && !bw_sb_push_char(&b, '"')) rc = BW_CODEC_ERR_OOM;
@@ -271,6 +276,18 @@ BwCodecStatus bw_win_resolve_path(const char *cwd, const char *path, bool prefix
     }
     size_t root = root_len(full.data);
     if (!root) { rc = BW_CODEC_ERR_INVALID; goto done; }
+    if (full.data[0] == '\\' && full.data[1] == '\\') {
+        const char *share = strchr(full.data + 2, '\\') + 1;
+        size_t n = strcspn(share, "\\");
+        while (n && (share[n-1] == '.' || share[n-1] == ' ')) --n;
+        /* UNC 的 PIPE 共享不是文件系统，禁止绕过端点登记与 SQOS 检查。 */
+        if (n == 4 && upper((uint16_t)(unsigned char)share[0]) == 'P' &&
+            upper((uint16_t)(unsigned char)share[1]) == 'I' &&
+            upper((uint16_t)(unsigned char)share[2]) == 'P' &&
+            upper((uint16_t)(unsigned char)share[3]) == 'E') {
+            rc = BW_CODEC_ERR_INVALID; goto done;
+        }
+    }
     if (!bw_sb_append(&norm, full.data, root)) goto done;
     for (size_t i = root; i < full.len;) {
         while (i < full.len && slash(full.data[i])) i++;

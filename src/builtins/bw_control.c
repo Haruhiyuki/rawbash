@@ -81,6 +81,7 @@ static bool print_job(const BwJobInfo *info, void *ud)
 {
     JobOutput *o = ud;
     ptrdiff_t n;
+    if (o->pid_only && !info->pid) return true;
     if (o->pid_only) n = bw_ctx_printf_fd(o->sh, 1, "%lu\n", (unsigned long)info->pid);
     else if (o->long_form) n = bw_ctx_printf_fd(o->sh, 1, "[%u] %lu %s %s\n", info->id,
         (unsigned long)info->pid, info->done ? "Done" : "Running", info->desc);

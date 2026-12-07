@@ -37,6 +37,7 @@ struct BwShell {
     BwJob *job;
     BwCancelToken *cancel;
     BwJobOwner *job_owner;
+    uint64_t job_owner_id;
     BwCancelOwner *cancel_owner;
     BwActiveProcSub *procsubs;
     BwHistory *history;
@@ -89,7 +90,8 @@ void bw_wait_background(BwShell *);
 BwCancelOwner *bw_cancel_owner_retain(BwCancelOwner *);
 void bw_cancel_owner_release(BwCancelOwner *);
 void bw_bg_notify(BwShell *, uint32_t);
-void bw_bg_proc_done(BwShell *, uint32_t);
+void bw_bg_proc_start(BwShell *, BwProc *);
+void bw_bg_proc_done(BwShell *, BwProc *);
 bool bw_apply_redirs(BwShell *, const BwNode *, BwFd **, bool *);
 BwBackgroundTable *bw_background_create(void);
 BwBackgroundTable *bw_background_retain(BwBackgroundTable *);

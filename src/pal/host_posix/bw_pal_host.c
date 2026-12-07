@@ -36,7 +36,7 @@ struct BwFd {
 };
 struct BwCancelToken { int rd, wr; atomic_bool set; };
 struct BwJob { int unused; };
-struct BwProc { pid_t pid; bool waited; int code; };
+struct BwProc { pid_t pid; bool waited; int code; pthread_mutex_t lock; };
 struct BwThread { pthread_t thread; BwThreadFn fn; void *arg; };
 struct BwConsole { BwCancelToken *token; struct termios saved; bool valid, editing, cr; int pending; };
 static pthread_key_t cancel_key;
@@ -316,6 +316,12 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
     int e = pthread_sigmask(SIG_BLOCK, &set, &old);
     if (e) { err(out_err, e); return -1; }
     bool had = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+#ifdef F_SETNOSIGPIPE
+    /* Darwin 的 SIGPIPE 可能延迟送达。仅在 PAL 自身写入期间禁止，
+     * 不改变普通外部程序继承的管道默认信号语义。 */
+    bool restore_nosigpipe = f->fifo && fcntl(f->fd, F_GETNOSIGPIPE) == 0 &&
+        fcntl(f->fd, F_SETNOSIGPIPE, 1) == 0;
+#endif
     size_t pos = 0; ptrdiff_t result = (ptrdiff_t)n;
     while (pos < n) {
         int rc = ready(f, POLLOUT);
@@ -330,6 +336,9 @@ ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
     if (e == EPIPE && !had && sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE)) {
         int signal_number; (void)sigwait(&set, &signal_number);
     }
+#ifdef F_SETNOSIGPIPE
+    if (restore_nosigpipe) (void)fcntl(f->fd, F_SETNOSIGPIPE, 0);
+#endif
     pthread_sigmask(SIG_SETMASK, &old, NULL); err(out_err, e); return result;
 }
 bool bw_fd_is_tty(const BwFd *f) { return f && isatty(f->fd); }
@@ -408,6 +417,11 @@ child_fail:
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         goto fail;
     }
+    if ((e = pthread_mutex_init(&proc->lock, NULL)) != 0) {
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        goto fail;
+    }
     proc->pid = pid;
     free(args); free_env(env, o->env_count); bw_sb_destroy(&exe); err(out_err, 0); return proc;
 fail:
@@ -417,26 +431,53 @@ fail:
 bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
 {
     if (!p) { err(out_err, EINVAL); return false; }
-    while (!p->waited) {
-        int s;
+    for (;;) {
+        pthread_mutex_lock(&p->lock);
+        if (p->waited) {
+            if (code) *code = p->code;
+            pthread_mutex_unlock(&p->lock);
+            err(out_err, 0); return true;
+        }
         bool cancel = bw_cancel_is_set(t);
         if (cancel) kill(-p->pid, SIGKILL);
-        pid_t r = waitpid(p->pid, &s, t && !cancel ? WNOHANG : 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) { err(out_err, errno); return false; }
-        if (r == 0) {
-            struct pollfd fd = {t->rd, POLLIN, 0};
-            (void)poll(&fd, 1, 10); continue;
+        int status;
+        /* 回收与信号检查必须在同一锁内；不得持锁阻塞等待退出。 */
+        pid_t r = waitpid(p->pid, &status, WNOHANG);
+        int e = errno;
+        if (r > 0) {
+            p->waited = true;
+            p->code = WIFEXITED(status) ? WEXITSTATUS(status) : 128+WTERMSIG(status);
+            if (code) *code = p->code;
+        } else if (r < 0 && e == ECHILD) {
+            p->waited = true;
+            p->code = 127;
         }
-        p->waited = true; p->code = WIFEXITED(s) ? WEXITSTATUS(s) : 128+WTERMSIG(s);
-        if (cancel) { err(out_err, ECANCELED); return false; }
+        pthread_mutex_unlock(&p->lock);
+        if (r > 0) { err(out_err, cancel ? ECANCELED : 0); return !cancel; }
+        if (r < 0 && e != EINTR) { err(out_err, e); return false; }
+        if (r == 0) {
+            struct pollfd fd = {t && !cancel ? t->rd : -1, POLLIN, 0};
+            (void)poll(&fd, 1, 10);
+        }
     }
-    if (code) *code = p->code;
-    err(out_err, 0); return true;
+}
+bool bw_pal_proc_signal(BwProc *p, BwSignal sig, int *out_err)
+{
+    if (!p) { err(out_err, EINVAL); return false; }
+    pthread_mutex_lock(&p->lock);
+    bool ok = false;
+    if (p->waited) err(out_err, ESRCH);
+    else ok = bw_pal_kill((uint32_t)p->pid, sig, out_err);
+    pthread_mutex_unlock(&p->lock);
+    return ok;
 }
 void bw_pal_proc_destroy(BwProc *p)
 {
-    if (p) { if (!p->waited) { kill(-p->pid, SIGKILL); (void)bw_pal_wait(p, NULL, NULL, NULL); } free(p); }
+    if (p) {
+        if (!p->waited) { kill(-p->pid, SIGKILL); (void)bw_pal_wait(p, NULL, NULL, NULL); }
+        pthread_mutex_destroy(&p->lock);
+        free(p);
+    }
 }
 uint32_t bw_pal_proc_pid(const BwProc *p) { return p ? (uint32_t)p->pid : 0; }
 uint32_t bw_pal_current_pid(void) { return (uint32_t)getpid(); }
@@ -1052,37 +1093,43 @@ bool bw_pal_kill(uint32_t pid, BwSignal sig, int *out_err)
 struct BwProcSub {
     char dir[64], path[80];
     bool for_read;
-    atomic_bool connected, finished;
+    atomic_bool finish_requested;
+    int fifo;
     BwCancelToken *cancel;
     BwFd *pump;
     BwThread *thread;
     int abort_fd[2];
 };
-static bool procsub_ready(BwProcSub *ps, int timeout)
+static bool procsub_wait(BwProcSub *ps, int timeout, bool check_cancel)
 {
     struct pollfd p[2] = {{ps->abort_fd[0], POLLIN, 0},
-        {ps->cancel ? ps->cancel->rd : -1, POLLIN, 0}};
+        {check_cancel && ps->cancel ? ps->cancel->rd : -1, POLLIN, 0}};
     for (;;) {
-        if (bw_cancel_is_set(ps->cancel)) return false;
+        if (check_cancel && bw_cancel_is_set(ps->cancel)) return false;
         int n = poll(p, 2, timeout);
         if (n < 0 && errno == EINTR) continue;
         return n >= 0 && !p[0].revents && !p[1].revents;
     }
 }
+static bool procsub_ready(BwProcSub *ps, int timeout)
+{
+    return procsub_wait(ps, timeout, true);
+}
 static void procsub_worker(void *ud)
 {
     BwProcSub *ps = ud;
-    int fifo = -1;
-    /* 阻塞 open 保留 FIFO 首次连接的 EOF 语义；close 通过反向打开唤醒。 */
-    /* 即使已取消也完成首次握手，避免外端正处于阻塞 open。 */
-    do { fifo = open(ps->path, (ps->for_read ? O_WRONLY : O_RDONLY)|O_CLOEXEC); }
-    while (fifo < 0 && errno == EINTR);
-    if (fifo >= 0) {
-        atomic_store(&ps->connected, true);
-        int fifo_flags = fcntl(fifo, F_GETFL);
-        if (fifo_flags < 0 || fcntl(fifo, F_SETFL, fifo_flags|O_NONBLOCK)) {
-            close(fifo); goto done;
+    int fifo = ps->fifo;
+    if (ps->for_read) {
+        /* 取消与客户阻塞 open 可能同时发生：首次握手仅由 finish 中止，
+         * 一旦握手成功立即响应取消，避免客户永远等不到写端。 */
+        while (procsub_wait(ps, 0, false)) {
+            fifo = open(ps->path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fifo >= 0) break;
+            if (errno != ENXIO && errno != EINTR) break;
+            if (!procsub_wait(ps, 1, false)) break;
         }
+    }
+    if (fifo >= 0) {
 #ifdef F_SETNOSIGPIPE
         (void)fcntl(fifo, F_SETNOSIGPIPE, 1);
         (void)fcntl(ps->pump->fd, F_SETNOSIGPIPE, 1);
@@ -1096,7 +1143,7 @@ static void procsub_worker(void *ud)
         if (flags >= 0 && !fcntl(ps->pump->fd, F_SETFL, flags|O_NONBLOCK) &&
             !pthread_sigmask(SIG_BLOCK, &mask, NULL)) {
             bool had = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
-            bool got_epipe = false;
+            bool got_epipe = false, saw_writer = false;
             char buf[8192];
             /* Darwin 对 FIFO/匿名管道的 poll 就绪通知存在 EOF 竞态。
              * 数据端始终非阻塞，先尝试 I/O，再在 EAGAIN 时等待控制管道。 */
@@ -1104,10 +1151,17 @@ static void procsub_worker(void *ud)
                 ssize_t n = read(in, buf, sizeof(buf));
                 if (n < 0 && errno == EINTR) continue;
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    if (!ps->for_read) saw_writer = true;
+                    if (!procsub_ready(ps, 1)) break;
+                    continue;
+                }
+                if (n == 0 && !ps->for_read && !saw_writer &&
+                    !atomic_load(&ps->finish_requested)) {
                     if (!procsub_ready(ps, 1)) break;
                     continue;
                 }
                 if (n <= 0) break;
+                saw_writer = true;
                 size_t pos = 0;
                 while (pos < (size_t)n && procsub_ready(ps, 0)) {
                     ssize_t k = write(out, buf + pos, (size_t)n - pos);
@@ -1127,9 +1181,7 @@ static void procsub_worker(void *ud)
         }
         close(fifo);
     }
-done:
     bw_fd_release(ps->pump); ps->pump = NULL;
-    atomic_store(&ps->finished, true);
 }
 BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
                                 BwFd **out_shell_fd, BwStrBuf *out_path, int *out_err)
@@ -1140,13 +1192,18 @@ BwProcSub *bw_pal_procsub_create(bool for_read, BwCancelToken *cancel,
     if (!ps) { err(out_err, ENOMEM); return NULL; }
     ps->abort_fd[0] = ps->abort_fd[1] = -1;
     ps->for_read = for_read; ps->cancel = cancel;
-    atomic_init(&ps->connected, false);
-    atomic_init(&ps->finished, false);
+    atomic_init(&ps->finish_requested, false);
+    ps->fifo = -1;
     int e = 0;
     strcpy(ps->dir, "/tmp/bash-win-procsub-XXXXXX");
     if (!mkdtemp(ps->dir)) { e = errno; ps->dir[0] = 0; goto fail; }
     snprintf(ps->path, sizeof(ps->path), "%s/fifo", ps->dir);
     if (mkfifo(ps->path, 0600)) { e = errno; goto fail; }
+    /* 发布路径前建立读端，保证立即写入并关闭的客户的数据仍可排空。 */
+    if (!for_read) {
+        ps->fifo = open(ps->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (ps->fifo < 0) { e = errno; goto fail; }
+    }
     pthread_mutex_lock(&spawn_lock);
     bool ok = raw_pipe(ps->abort_fd);
     pthread_mutex_unlock(&spawn_lock);
@@ -1169,23 +1226,14 @@ void bw_pal_procsub_finish(BwProcSub *ps, bool graceful_drain)
 {
     if (!ps) return;
     if (ps->thread) {
+        atomic_store(&ps->finish_requested, true);
         if (!graceful_drain || ps->for_read) {
             char c = 1;
             ssize_t n;
             do { n = write(ps->abort_fd[1], &c, 1); } while (n < 0 && errno == EINTR);
         }
-        /* 写入方向正常收尾时不发送 abort：若真实客户端刚退出但泵
-         * 尚未发布 connected，临时写端只延迟 EOF，不会丢弃缓冲数据。 */
-        /* open 与取消并发时，反向端单次打开可能早于泵进入内核；重复至确认。 */
-        int other = -1;
-        while (!atomic_load(&ps->connected) && !atomic_load(&ps->finished)) {
-            if (other < 0) other = open(ps->path,
-                (ps->for_read ? O_RDONLY : O_WRONLY)|O_NONBLOCK|O_CLOEXEC);
-            (void)bw_pal_sleep_ms(1, NULL);
-        }
-        if (other >= 0) close(other);
         bw_thread_join(ps->thread);
-    }
+    } else if (ps->fifo >= 0) close(ps->fifo);
     if (ps->abort_fd[0] >= 0) close(ps->abort_fd[0]);
     if (ps->abort_fd[1] >= 0) close(ps->abort_fd[1]);
     if (*ps->path) unlink(ps->path);

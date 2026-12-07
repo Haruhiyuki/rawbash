@@ -104,8 +104,10 @@ int main(int argc, char **argv)
     p = spawn(probe, cwd.data, sleep, 3, null, null, job);
     uint32_t pid = bw_pal_proc_pid(p);
     assert(bw_pal_kill(pid, BW_SIG_NONE, &e));
-    assert(bw_pal_kill(pid, BW_SIG_TERM, &e));
+    assert(bw_pal_proc_signal(p, BW_SIG_NONE, &e));
+    assert(bw_pal_proc_signal(p, BW_SIG_TERM, &e));
     assert(bw_pal_wait(p, NULL, &code, &e) && code == 143);
+    assert(!bw_pal_proc_signal(p, BW_SIG_NONE, &e) && e == ESRCH);
     bw_pal_proc_destroy(p);
     assert(!bw_pal_kill(pid, BW_SIG_NONE, &e) && e == ESRCH);
 
@@ -182,6 +184,13 @@ int main(int argc, char **argv)
         bw_pal_procsub_close(ps);
         bw_fd_release(shell_fd);
         assert(access(endpoint.data, F_OK) != 0 && errno == ENOENT);
+    }
+    for (int direction = 0; direction < 2; ++direction) {
+        ps = bw_pal_procsub_create(direction == 0, NULL, &shell_fd, &endpoint, &e);
+        assert(ps && shell_fd);
+        assert(unlink(endpoint.data) == 0);
+        bw_pal_procsub_finish(ps, direction != 0);
+        bw_fd_release(shell_fd);
     }
     t = bw_cancel_create(); assert(t);
     ps = bw_pal_procsub_create(true, t, &shell_fd, &endpoint, &e);

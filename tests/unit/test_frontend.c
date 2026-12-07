@@ -227,6 +227,9 @@ static void procsub_test(BwArena *a) {
     n=item(parse(a,"cat << <(echo hi)\nbody\n<(echo hi)\n"),0);
     CHECK(n->redir_count==1 && eq(part(n->redirs[0].target,0,BW_PART_LITERAL)->text,"<(echo hi)"));
     CHECK(eq(part(n->redirs[0].heredoc_body,0,BW_PART_LITERAL)->text,"body\n"));
+    n=item(parse(a,"echo \"${v:1<(b)}\""),0);
+    BwParam *slice=&part(part(arg(n,1),0,BW_PART_DQUOTE)->quoted,0,BW_PART_PARAM)->param;
+    CHECK(slice->op==BW_PARAM_SLICE && eq(part(slice->offset,0,BW_PART_LITERAL)->text,"1<(b)"));
     const char *incomplete[]={"echo <(unclosed","echo >((echo hi)","echo <(echo \"$(echo hi)\""};
     for(size_t i=0;i<sizeof(incomplete)/sizeof(incomplete[0]);++i)
         CHECK(bw_parse_script(a,incomplete[i],strlen(incomplete[i]),NULL).status==BW_PARSE_INCOMPLETE);

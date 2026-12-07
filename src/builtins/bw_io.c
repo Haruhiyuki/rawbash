@@ -226,12 +226,12 @@ BI(read)
     }
     BwFd *in=bw_ctx_get_fd(sh,fd);if(!in) return result(1);
     if(prompt&&bw_fd_is_tty(in)) bw_ctx_printf_fd(sh,2,"%s",prompt);
-    BwStrBuf line={0},mask={0};bool success=false,escaped=false,ok=true;intmax_t chars=0;unsigned continuation=0;
+    BwStrBuf line={0},mask={0};bool success=false,escaped=false,ok=true,got_delim=false;intmax_t chars=0;unsigned continuation=0;
     while(limit<0||chars<limit||continuation) {
         char c;ptrdiff_t got=bw_fd_read(in,&c,1,NULL);
         if(got<=0) break;
         if(!raw&&!escaped&&c=='\\') {escaped=true;continue;}
-        if(!escaped&&c==delim) {success=true;break;}
+        if(!escaped&&c==delim) {success=true;got_delim=true;break;}
         if(escaped&&c=='\n') {escaped=false;continue;}
         if(c) {
             ok=bw_sb_push_char(&line,c)&&bw_sb_push_char(&mask,escaped?'1':'0');
@@ -246,7 +246,7 @@ BI(read)
         escaped=false;
     }
     if(limit>=0&&chars>=limit) success=true;
-    if(bw_shell_opts(sh)->igncr&&delim=='\n'&&line.len&&line.data[line.len-1]=='\r') {
+    if(ok&&got_delim&&bw_shell_opts(sh)->igncr&&delim=='\n'&&line.len&&mask.len==line.len&&line.data[line.len-1]=='\r') {
         line.data[--line.len]=0;mask.data[--mask.len]=0;
     }
     if(ok&&!array&&i==argc) ok=bw_var_set(sh,"REPLY",str(&line));
