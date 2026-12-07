@@ -4,6 +4,7 @@
 #include <assert.h>
 #include "pal/bw_pal.h"
 #include <stdarg.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +91,126 @@ static void remove_dir(const char *name)
     assert(rmdir(p.data) == 0); bw_sb_destroy(&p);
 }
 
+/* 八个新增工具经正常多调用入口执行，覆盖二进制和进程退出契约。 */
+static void test_extra_commands(const char *binary, size_t binary_len)
+{
+    EXPECT("YQ0KABoKbGFzdA==\n", "base64");
+    EXPECT("YQ0K\nABoK\nbGFz\ndA==\n", "base64", "-w", "4");
+    EXPECT("YQ0KABoKbGFzdA==", "base64", "--wrap=0");
+    write_file("encoded", "YQ0K \r\nABoKbGFzdA==\n", sizeof("YQ0K \r\nABoKbGFzdA==\n")-1);
+    assert(CALL("base64", "-d", "encoded") == 0);
+    output_is(binary, binary_len);
+    write_file("encoded", "a===", 4);
+    assert(CALL("base64", "--decode", "encoded") != 0 && err.len);
+    write_file("encoded", "YQ==x", 5);
+    assert(CALL("base64", "-d", "encoded") != 0 && err.len);
+    write_file("encoded", "YQ", 2);
+    assert(CALL("base64", "-d", "encoded") != 0 && err.len);
+    unsigned char block[65536];
+    for (size_t i=0;i<sizeof(block);++i) block[i]=(unsigned char)i;
+    write_file("bytes",block,sizeof(block));
+    assert(CALL("base64","-w","1","bytes")==0 && !err.len);
+    write_file("encoded",out.data,out.len);
+    assert(CALL("base64","-d","encoded")==0);
+    output_is(block,sizeof(block));
+    remove_file("bytes");
+    remove_file("encoded");
+
+    write_file("hashdata", "abc", 3);
+    EXPECT("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  hashdata\n",
+           "sha256sum", "hashdata");
+    assert(CALL("sha256sum") == 0);
+    output_is("4009326a08802e88f84e5ba9df2d92bad9a9e09568dabd2e5d7a289aa2d2c240  -\n", 68);
+    const char *manifest =
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *hashdata\n"
+        "4009326a08802e88f84e5ba9df2d92bad9a9e09568dabd2e5d7a289aa2d2c240  input\n";
+    write_file("manifest", manifest, strlen(manifest));
+    EXPECT("hashdata: OK\ninput: OK\n", "sha256sum", "-c", "manifest");
+    write_file("hashdata", "", 0);
+    EXPECT("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  hashdata\n",
+           "sha256sum", "hashdata");
+    assert(CALL("sha256sum", "--check", "manifest") != 0);
+    assert(strstr(out.data, "hashdata: FAILED\n") && strstr(out.data, "input: OK\n"));
+    remove_file("manifest");
+
+    EXPECT("", "ln", "input", "hard");
+    EXPECT("", "ln", "-s", "input", "symbolic");
+    EXPECT("hard|10|regular file\n", "stat", "-c", "%n|%s|%F", "hard");
+    EXPECT("symbolic link\n", "stat", "--format=%F", "symbolic");
+    EXPECT("10 regular file\n", "stat", "-L", "-c", "%s %F", "symbolic");
+    assert(CALL("stat", "-c", "%Y %A %f %t", "hard") == 0 && out.len && !err.len);
+    assert(CALL("ln", "hashdata", "hard") != 0 && err.len);
+    assert(CALL("ln", "-f", "input", "input") != 0 && err.len);
+    assert(CALL("ln", "-f", "missing", "hard") != 0 && err.len);
+    EXPECT("10\n", "stat", "-c", "%s", "hard");
+    EXPECT("", "ln", "-f", "hashdata", "hard");
+    EXPECT("0\n", "stat", "-c", "%s", "hard");
+    assert(CALL("stat", "missing") != 0 && err.len);
+    EXPECT("", "mkdir", "links");
+    EXPECT("", "ln", "input", "hashdata", "links");
+    EXPECT("10\n0\n", "stat", "-c", "%s", "links/input", "links/hashdata");
+    remove_file("links/input"); remove_file("links/hashdata"); remove_dir("links");
+    remove_file("hard"); remove_file("symbolic"); remove_file("hashdata");
+
+    EXPECT("UTC +0000 %\n", "date", "-u", "+%Z %z %%");
+    assert(CALL("date", "-u", "-I") == 0 && !err.len && out.len == 11);
+    assert(out.data[4]=='-' && out.data[7]=='-' && out.data[10]=='\n');
+    assert(CALL("date", "--utc", "-Iseconds") == 0 && !err.len);
+    assert(strstr(out.data, "T") && strstr(out.data, "+00"));
+    assert(CALL("date", "-u", "+%s %N %q") == 0 && !err.len);
+    char *end = NULL;
+    assert(strtoimax(out.data, &end, 10) > 1577836800 && *end == ' ');
+    assert(strlen(end+1) == 13 && end[10]==' ' && !strcmp(end+11, "%q\n"));
+
+    EXPECT("ok\n", "timeout", "1s", "/bin/echo", "ok");
+    assert(CALL("timeout", "0.03", "/bin/sleep", "5") == 124 && !err.len);
+    assert(CALL("timeout", "-s", "KILL", "-k", "0.1s", "0.03", "/bin/sleep", "5") == 124 && !err.len);
+    assert(CALL("timeout", "1s", "/bin/sh", "-c", "exit 7") == 7);
+    assert(CALL("timeout", "0.05", "/bin/sh", "-c", "(sleep 0.25; touch timeout-child) & wait") == 124);
+    assert(bw_pal_sleep_ms(350,NULL) && !exists("timeout-child"));
+    assert(CALL("timeout", "0", "/bin/sh", "-c", "exit 11") == 11);
+    assert(CALL("timeout", "1s", "rawbash-no-such-command") == 127 && err.len);
+    assert(CALL("timeout", "invalid", "/bin/sleep", "5") != 0 && err.len);
+
+    EXPECT("/bin/sh\n", "which", "/bin/sh");
+    assert(CALL("which", "-a", "sh") == 0 && strstr(out.data, "/bin/sh\n") && !err.len);
+    assert(CALL("which", "sh", "rawbash-no-such-command") == 1 && strstr(out.data, "/bin/sh\n"));
+
+    const char *records = "a:2\nb:3\na:4\n";
+    write_file("awk-data", records, strlen(records));
+    EXPECT("start\n1 a 2\n3 a 4\n12 6 3 3\n",
+           "awk", "-F", ":", "-v", "m=2",
+           "BEGIN { print \"start\" } { a[$1]+=$2*m; if(NR==2) next; print NR,$1,$2 } END {print a[\"a\"],a[\"b\"],NR,FNR}",
+           "awk-data");
+    EXPECT("a:2\nb:3\n", "awk", "/^a:2$/, /^b:/", "awk-data");
+    EXPECT("1:b:3\n", "awk", "-F", ":", "$2==3 { print NF-1 \":\" $1 \":\" $2 }", "awk-data");
+    EXPECT("0\n2\nBC abc 3 2 3\n2 XXb\n0\n1\n0\n",
+           "awk", "BEGIN {for(i=0;i<5;i++){if(i==1)continue; if(i==3)break; print i} "
+           "print toupper(substr(\"abc\",2,2)),tolower(\"ABC\"),length(\"foo\"),index(\"abc\",\"b\"),int(3.8); "
+           "x=\"aab\"; print gsub(/a/,\"X\",x),x; print (2 in a); a[2]=1; print (2 in a); delete a[2]; print (2 in a)}");
+    EXPECT("3:a:c\n6\n", "awk",
+           "BEGIN {n=split(\"a,b,c\",a,\",\"); printf \"%d:%s:%s\\n\", n,a[1],a[3]; "
+           "for(k in a) sum+=k; print sum}");
+    EXPECT("2 XbX\n1 !XbX\n", "awk",
+           "BEGIN{x=\"ab\"; print gsub(/a*/,\"X\",x),x; print sub(/^/,\"!\",x),x}");
+    EXPECT("a|b\n", "awk", "-F", "[,:]+", "BEGIN{OFS=\"|\"; $0=\"a,::b\"; print $1,$2}");
+    EXPECT("a\tb\n", "awk", "-v", "OFS=\\t", "BEGIN{print \"a\",\"b\"}");
+    EXPECT("3 6 5\n", "awk",
+           "BEGIN {i=0; while(i<3) i++; x=i; x*=2; x-=1; print i,sprintf(\"%d\",i*2),x}");
+    EXPECT("", "awk", "-F", ":", "$2<4 {print $1 > \"awk-out\"}", "awk-data");
+    read_file("awk-out", &out); output_is("a\nb\n", 4);
+    /* 重定向只写文件，stdout 为空。 */
+    remove_file("awk-out");
+    const char *prog = "BEGIN{OFS=\"|\"} {print FILENAME,FNR,$1} END{exit 3}";
+    write_file("awk-program", prog, strlen(prog));
+    assert(CALL("awk", "-F", ":", "-f", "awk-program", "awk-data") == 3 && !err.len);
+    output_is("awk-data|1|a\nawk-data|2|b\nawk-data|3|a\n", sizeof("awk-data|1|a\nawk-data|2|b\nawk-data|3|a\n")-1);
+    assert(CALL("awk", "BEGIN { while(1) {} }") != 0 && err.len);
+    assert(CALL("awk", "BEGIN { print 1/0 }") != 0 && err.len);
+    assert(CALL("awk", "BEGIN { print ( }") != 0 && err.len);
+    remove_file("awk-program"); remove_file("awk-data");
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 3);
@@ -98,8 +219,9 @@ int main(int argc, char **argv)
     const char binary[] = "a\r\n\0\x1a\nlast";
     write_file("input", binary, sizeof(binary)-1);
     write_file("中文 文件", binary, sizeof(binary)-1);
-    EXPECT("basename\ncat\ncp\ncut\ndiff\ndirname\nenv\nfind\ngrep\nhead\nls\nmkdir\nmktemp\nmv\nrealpath\nrm\nrmdir\nsed\nseq\nsleep\nsort\ntail\ntee\ntouch\ntr\nuniq\nwc\nxargs\n", "--list");
-    EXPECT("bwtools 0.1.0 (rawbash)\n", "--version");
+    test_extra_commands(binary, sizeof(binary)-1);
+    EXPECT("awk\nbase64\nbasename\ncat\ncp\ncut\ndate\ndiff\ndirname\nenv\nfind\ngrep\nhead\nln\nls\nmkdir\nmktemp\nmv\nrealpath\nrm\nrmdir\nsed\nseq\nsha256sum\nsleep\nsort\nstat\ntail\ntee\ntimeout\ntouch\ntr\nuniq\nwc\nwhich\nxargs\n", "--list");
+    EXPECT("bwtools " RAWBASH_VERSION " (rawbash)\n", "--version");
     char regex_line[1500]; memset(regex_line,'a',sizeof(regex_line));
     write_file("regex-limit",regex_line,sizeof(regex_line));
     write_file("regex-hit","a\n",2);
@@ -150,7 +272,7 @@ int main(int argc, char **argv)
     assert(unlink(link.data) == 0); bw_sb_destroy(&link);
     assert(CALL("ls", "-lh", "树 空格/a") == 0 && !err.len);
     assert(strstr(out.data, " 0 ") && strstr(out.data, "树 空格/a\n"));
-    const char *commands[] = {"basename", "cat", "cp", "cut", "diff", "dirname", "env", "find", "grep", "head", "ls", "mkdir", "mktemp", "mv", "realpath", "rm", "rmdir", "sed", "seq", "sleep", "sort", "tail", "tee", "touch", "tr", "uniq", "wc", "xargs"};
+    const char *commands[] = {"awk", "base64", "basename", "cat", "cp", "cut", "date", "diff", "dirname", "env", "find", "grep", "head", "ln", "ls", "mkdir", "mktemp", "mv", "realpath", "rm", "rmdir", "sed", "seq", "sha256sum", "sleep", "sort", "stat", "tail", "tee", "timeout", "touch", "tr", "uniq", "wc", "which", "xargs"};
     for (size_t i = 0; i < N(commands); ++i) {
         assert(CALL(commands[i], "-X") != 0 && err.len && !out.len);
         assert(strstr(err.data, "Try '") && strstr(err.data, " --help' for more information."));
@@ -203,6 +325,7 @@ int main(int argc, char **argv)
     shell(path.data, "PATH=''; command -v cat || echo isolated; unset PATH; command -v cat || echo isolated", "isolated\nisolated\n");
     shell(path.data, "command -p -v cat", access("/usr/bin/cat", X_OK) == 0 ? "/usr/bin/cat\n" : "/bin/cat\n");
     shell(path.data, "command -p cat text", "ok\n");
+    shell(path.data, "printf 'a 2\\nb 3\\n' | awk '{s+=$2} END{print s}'", "5\n");
     shell(path.data, "cat text >> text 2>/dev/null; echo $?", "1\n");
     read_file("text", &out); assert(out.len == 3 && !memcmp(out.data, "ok\n", 3));
     EXPECT("\\\\server\\share\\\n\\\\?\\C:\\\n", "dirname", "\\\\server\\share\\a", "\\\\?\\C:\\file");

@@ -1,6 +1,9 @@
-add_executable(bwtools main.c stream.c paths.c list.c fs_ops.c text_ops.c proc_ops.c grep_find.c sed_diff.c)
+add_executable(bwtools main.c stream.c paths.c list.c fs_ops.c text_ops.c proc_ops.c grep_find.c sed_diff.c extra_ops.c digest_ops.c awk_op.c)
 # 仅链接 pattern/pal（不引入 frontend/runtime）；pattern 已公开传递 pal 与 base。
 target_link_libraries(bwtools PRIVATE bashwin_pattern bashwin_pal)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(bwtools PRIVATE m)
+endif()
 if(MINGW)
     # 发行工具箱移除非运行必需的符号表，调试构建仍保留符号。
     target_link_options(bwtools PRIVATE -municode "$<$<CONFIG:Release>:-s>")

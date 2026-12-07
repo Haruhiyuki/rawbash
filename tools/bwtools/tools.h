@@ -51,4 +51,12 @@ int tool_xargs(Tool *t, int argc, char **argv);
 bool bwtools_xargs_token_budget(size_t count, size_t capacity, size_t bytes, size_t len);
 int tool_sed(Tool *t, int argc, char **argv);
 int tool_diff(Tool *t, int argc, char **argv);
+int tool_awk(Tool *t, int argc, char **argv);
+int tool_base64(Tool *t, int argc, char **argv);
+int tool_date(Tool *t, int argc, char **argv);
+int tool_ln(Tool *t, int argc, char **argv);
+int tool_sha256sum(Tool *t, int argc, char **argv);
+int tool_stat(Tool *t, int argc, char **argv);
+int tool_timeout(Tool *t, int argc, char **argv);
+int tool_which(Tool *t, int argc, char **argv);
 #endif

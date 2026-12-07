@@ -549,9 +549,9 @@ done:
 static void test_bwtools(void)
 {
     expect("bwtools 注册表", L"\"$BW_TEST_TOOLS\" --list", 0,
-           "basename\ncat\ncp\ncut\ndiff\ndirname\nenv\nfind\ngrep\nhead\nls\nmkdir\n"
-           "mktemp\nmv\nrealpath\nrm\nrmdir\nsed\nseq\nsleep\nsort\ntail\ntee\ntouch\n"
-           "tr\nuniq\nwc\nxargs\n", "");
+           "awk\nbase64\nbasename\ncat\ncp\ncut\ndate\ndiff\ndirname\nenv\nfind\ngrep\nhead\n"
+           "ln\nls\nmkdir\nmktemp\nmv\nrealpath\nrm\nrmdir\nsed\nseq\nsha256sum\nsleep\nsort\n"
+           "stat\ntail\ntee\ntimeout\ntouch\ntr\nuniq\nwc\nwhich\nxargs\n", "");
     expect("bwtools 递归目录与 Windows 路径",
            L"\"$BW_TEST_TOOLS\" mkdir -p '工具 空格/sub'; "
            L"\"$BW_TEST_TOOLS\" basename 'C:\\foo\\bar.txt' .txt; "
@@ -584,7 +584,7 @@ static void test_bwtools(void)
                L"test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 41; \"$p\" -- '中文 文件' >/dev/null || exit 42; "
                L"p=$(type -P cat); test \"$p\" = \"$BW_TEST_BIN\\cat.exe\" || exit 43; "
                L"\"$p\" -- '中文 文件' >/dev/null || exit 44; "
-               L"for cmd in basename cat cp cut diff dirname env find grep head ls mkdir mktemp mv realpath rm rmdir sed seq sleep sort tail tee touch tr uniq wc xargs; do command -v \"$cmd\" >/dev/null || exit 45; done; "
+               L"for cmd in awk base64 basename cat cp cut date diff dirname env find grep head ln ls mkdir mktemp mv realpath rm rmdir sed seq sha256sum sleep sort stat tail tee timeout touch tr uniq wc which xargs; do command -v \"$cmd\" >/dev/null || exit 45; done; "
                L"PATH=''; command -v cat || echo isolated; "
                L"unset PATH; command -v cat || echo isolated; command -p -v cat || echo default-isolated",
                0, "isolated\nisolated\ndefault-isolated\n", "");
@@ -606,11 +606,12 @@ static void test_bwtools(void)
          GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
     report("bwtools 未知选项无副作用", ok);
     const wchar_t *entries[] = {
-        L"basename.exe", L"cat.exe", L"cp.exe", L"cut.exe", L"diff.exe", L"dirname.exe",
-        L"env.exe", L"find.exe", L"grep.exe", L"head.exe", L"ls.exe", L"mkdir.exe",
-        L"mktemp.exe", L"mv.exe", L"realpath.exe", L"rm.exe", L"rmdir.exe", L"sed.exe",
-        L"seq.exe", L"sleep.exe", L"sort.exe", L"tail.exe", L"tee.exe", L"touch.exe",
-        L"tr.exe", L"uniq.exe", L"wc.exe", L"xargs.exe"
+        L"awk.exe", L"base64.exe", L"basename.exe", L"cat.exe", L"cp.exe", L"cut.exe",
+        L"date.exe", L"diff.exe", L"dirname.exe", L"env.exe", L"find.exe", L"grep.exe",
+        L"head.exe", L"ln.exe", L"ls.exe", L"mkdir.exe", L"mktemp.exe", L"mv.exe",
+        L"realpath.exe", L"rm.exe", L"rmdir.exe", L"sed.exe", L"seq.exe", L"sha256sum.exe",
+        L"sleep.exe", L"sort.exe", L"stat.exe", L"tail.exe", L"tee.exe", L"timeout.exe",
+        L"touch.exe", L"tr.exe", L"uniq.exe", L"wc.exe", L"which.exe", L"xargs.exe"
     };
     for (size_t i = 0; i < COUNT(entries); ++i) {
         wchar_t name[MAX_PATH];

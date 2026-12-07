@@ -417,3 +417,176 @@ done:
     free(e.items); free(deletes);
     return status;
 }
+
+int tool_which(Tool *t, int argc, char **argv)
+{
+    bool all = false, options = true;
+    int n = 0, status = 0;
+    for (int i = 0; i < argc; ++i) {
+        const char *a = argv[i];
+        if (options && !strcmp(a, "--help")) return tool_help(t,
+            "Usage: which [-a] COMMAND...\n  --help  display this help and exit\n");
+        if (options && !strcmp(a,"--")) options = false;
+        else if (options && !strcmp(a,"-a")) all = true;
+        else if (options && a[0]=='-' && a[1]) return invalid(t,a);
+        else argv[n++] = argv[i];
+    }
+    if (!n) return invalid(t,NULL);
+    Environment e = {0};
+    bw_pal_iter_host_env(env_set,&e);
+    if (e.failed) { diagnostic(t,NULL,"memory exhausted",ENOMEM); status=1; goto done; }
+    for (int i=0;i<n;++i) {
+        const char *path=env_get(&e,"PATH");
+        const char *ext=env_get(&e,"PATHEXT");
+        bool found=false;
+        BwStrBuf exe={0}, interp={0}, arg={0}, part={0};
+#ifdef _WIN32
+        const char delimiter=';';
+        bool direct=strpbrk(argv[i],"/\\:")!=NULL;
+#else
+        const char delimiter=':';
+        bool direct=strchr(argv[i],'/')!=NULL;
+#endif
+        do {
+            const char *end=path && all && !direct ? strchr(path,delimiter) : NULL;
+            const char *search=path;
+            if (end) {
+                bw_sb_clear(&part);
+                if (!bw_sb_append(&part,path,(size_t)(end-path)) || !bw_sb_reserve(&part,0)) {
+                    diagnostic(t,NULL,"memory exhausted",ENOMEM); status=1; break;
+                }
+                search=part.data;
+            }
+            if (bw_pal_find_exe(t->cwd,argv[i],search,ext,&exe,&interp,&arg,NULL)) {
+                say(t,exe.data); say(t,"\n"); found=true;
+            }
+            if (!end) break;
+            path=end+1;
+        } while (!t->output_failed);
+        if (!found) status=1;
+        bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg); bw_sb_destroy(&part);
+    }
+done:
+    while (e.count) env_delete(&e,e.count-1);
+    free(e.items);
+    return status || t->failed;
+}
+
+typedef struct {
+    BwCancelToken *stop, *cancel;
+    uint64_t ms;
+} TimeoutTimer;
+
+static void timeout_timer(void *arg)
+{
+    TimeoutTimer *timer=arg;
+    if (bw_pal_sleep_ms(timer->ms,timer->stop)) bw_cancel_trigger(timer->cancel);
+}
+
+static bool timeout_duration(const char *s, uint64_t *ms)
+{
+    double value=0, scale=1000;
+    const char *end=NULL;
+    if (!decimal_value(s,&value,&end,NULL) || value<0) return false;
+    if (*end) {
+        if (end[1]) return false;
+        switch (*end) {
+            case 's': break;
+            case 'm': scale*=60; break;
+            case 'h': scale*=3600; break;
+            case 'd': scale*=86400; break;
+            default: return false;
+        }
+    }
+    value=ceil(value*scale);
+    if (!isfinite(value) || value>=18446744073709551616.0) return false;
+    *ms=(uint64_t)value;
+    return true;
+}
+
+static int timeout_spawn(Tool *t, const Environment *e, size_t argc, const char *const *argv,
+                         uint64_t ms, unsigned depth)
+{
+    BwStrBuf exe={0}, interp={0}, arg={0};
+    int error=0, status=126;
+    BwExeKind kind=bw_pal_find_exe(t->cwd,argv[0],env_get(e,"PATH"),env_get(e,"PATHEXT"),
+                                  &exe,&interp,&arg,&error);
+    if (depth>8 || kind==BW_EXE_NONE) {
+        status=error==ENOENT && !depth ? 127 : 126;
+        diagnostic(t,argv[0],status==127 ? "command not found" : "cannot execute",error);
+    } else if (kind==BW_EXE_SHEBANG) {
+        const char **args=calloc(argc+3,sizeof(*args));
+        if (args) {
+            size_t n=0;
+            args[n++]=interp.data;
+            if (arg.len) args[n++]=arg.data;
+            args[n++]=exe.data;
+            for (size_t i=1;i<argc;++i) args[n++]=argv[i];
+            status=timeout_spawn(t,e,n,args,ms,depth+1);
+            free(args);
+        } else diagnostic(t,NULL,"memory exhausted",ENOMEM);
+    } else {
+        BwJob *job=bw_job_create();
+        TimeoutTimer timer={bw_cancel_create(),bw_cancel_create(),ms};
+        BwSpawnOpts opts={exe.data,argv,argc,t->cwd,e->items,e->count,t->in,t->out,t->err,job,kind==BW_EXE_BATCH};
+        if (!job || !timer.stop || !timer.cancel) diagnostic(t,NULL,"cannot create timeout job",ENOMEM);
+        else {
+            BwProc *proc=bw_pal_spawn(&opts,&error);
+            if (!proc) diagnostic(t,argv[0],"cannot execute",error);
+            else {
+                BwThread *thread=ms ? bw_thread_spawn(timeout_timer,&timer) : NULL;
+                if (ms && !thread) {
+                    diagnostic(t,NULL,"cannot create timer",ENOMEM);
+                    bw_cancel_trigger(timer.cancel);
+                    (void)bw_pal_wait(proc,timer.cancel,NULL,NULL);
+                } else {
+                    bool ok=bw_pal_wait(proc,timer.cancel,&status,&error);
+                    bw_cancel_trigger(timer.stop);
+                    bw_thread_join(thread);
+                    if (!ok && bw_cancel_is_set(timer.cancel)) status=124;
+                    else if (!ok) { diagnostic(t,argv[0],"wait failed",error); status=126; }
+                }
+                bw_pal_proc_destroy(proc);
+            }
+        }
+        bw_job_destroy(job);
+        bw_cancel_destroy(timer.stop); bw_cancel_destroy(timer.cancel);
+    }
+    bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg);
+    return status;
+}
+
+int tool_timeout(Tool *t, int argc, char **argv)
+{
+    int i=0;
+    uint64_t ms=0;
+    for (;i<argc;++i) {
+        const char *a=argv[i];
+        if (!strcmp(a,"--help")) return tool_help(t,
+            "Usage: timeout [-s SIG] [-k DUR] DURATION COMMAND [ARG...]\n"
+            "  Duration suffix: s, m, h, d. Expiry cancels the whole job (status 124).\n"
+            "  -s and -k are accepted for compatibility; expiry immediately cancels the tree.\n"
+            "  --help  display this help and exit\n");
+        if (!strcmp(a,"--")) { ++i; break; }
+        if (a[0]!='-') break;
+        if (!strncmp(a,"-s",2) || !strncmp(a,"-k",2)) {
+            const char *v=a[2]?a+2:(++i<argc?argv[i]:"");
+            if (a[1]=='k') { if (!timeout_duration(v,&ms)) return invalid(t,a); }
+            else {
+                if (!strncmp(v,"SIG",3)) v+=3;
+                if (strcmp(v,"TERM") && strcmp(v,"KILL") && strcmp(v,"INT") && strcmp(v,"HUP") &&
+                    strcmp(v,"15") && strcmp(v,"9") && strcmp(v,"2") && strcmp(v,"1")) return invalid(t,a);
+            }
+        } else return invalid(t,a);
+    }
+    if (i+1>=argc || !timeout_duration(argv[i],&ms)) return invalid(t,i<argc?argv[i]:NULL);
+    ++i;
+    Environment e={0};
+    bw_pal_iter_host_env(env_set,&e);
+    int status=126;
+    if (e.failed) diagnostic(t,NULL,"memory exhausted",ENOMEM);
+    else status=timeout_spawn(t,&e,(size_t)(argc-i),(const char *const *)(argv+i),ms,0);
+    while (e.count) env_delete(&e,e.count-1);
+    free(e.items);
+    return status;
+}

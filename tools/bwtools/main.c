@@ -71,16 +71,18 @@ ptrdiff_t read_input(Tool *t, BwFd *fd, const char *path, void *buf, size_t len)
 
 typedef int (*AppletFn)(Tool *, int, char **);
 static const struct { const char *name; AppletFn fn; } applets[] = {
-    {"basename", tool_basename}, {"cat", tool_cat}, {"cp", tool_cp},
-    {"cut", tool_cut}, {"diff", tool_diff}, {"dirname", tool_dirname},
+    {"awk", tool_awk}, {"base64", tool_base64}, {"basename", tool_basename},
+    {"cat", tool_cat}, {"cp", tool_cp}, {"cut", tool_cut},
+    {"date", tool_date}, {"diff", tool_diff}, {"dirname", tool_dirname},
     {"env", tool_env}, {"find", tool_find}, {"grep", tool_grep},
-    {"head", tool_head}, {"ls", tool_ls}, {"mkdir", tool_mkdir},
-    {"mktemp", tool_mktemp}, {"mv", tool_mv}, {"realpath", tool_realpath},
-    {"rm", tool_rm}, {"rmdir", tool_rmdir}, {"sed", tool_sed},
-    {"seq", tool_seq}, {"sleep", tool_sleep}, {"sort", tool_sort},
-    {"tail", tool_tail}, {"tee", tool_tee}, {"touch", tool_touch},
-    {"tr", tool_tr}, {"uniq", tool_uniq}, {"wc", tool_wc},
-    {"xargs", tool_xargs}
+    {"head", tool_head}, {"ln", tool_ln}, {"ls", tool_ls},
+    {"mkdir", tool_mkdir}, {"mktemp", tool_mktemp}, {"mv", tool_mv},
+    {"realpath", tool_realpath}, {"rm", tool_rm}, {"rmdir", tool_rmdir},
+    {"sed", tool_sed}, {"seq", tool_seq}, {"sha256sum", tool_sha256sum},
+    {"sleep", tool_sleep}, {"sort", tool_sort}, {"stat", tool_stat},
+    {"tail", tool_tail}, {"tee", tool_tee}, {"timeout", tool_timeout},
+    {"touch", tool_touch}, {"tr", tool_tr}, {"uniq", tool_uniq},
+    {"wc", tool_wc}, {"which", tool_which}, {"xargs", tool_xargs}
 };
 #define COUNT (sizeof(applets) / sizeof(applets[0]))
 
@@ -183,12 +185,12 @@ static int dispatch(int argc, char **argv)
                     "  --install DIR   create command entry points\n"
                     "Commands:\n");
             for (size_t j = 0; j < COUNT; ++j) {
-                say(&t, applets[j].name); say(&t, (j+1)%7 ? " " : "\n");
+                say(&t, applets[j].name); say(&t, (j+1)%7 && j+1<COUNT ? " " : "\n");
             }
         } else if (argc == 2 && !strcmp(argv[1], "--list")) {
             for (size_t j = 0; j < COUNT; ++j) { say(&t, applets[j].name); say(&t, "\n"); }
         } else if (argc == 2 && !strcmp(argv[1], "--version")) {
-            say(&t, "bwtools 0.1.0 (rawbash)\n");
+            say(&t, "bwtools " RAWBASH_VERSION " (rawbash)\n");
         } else if (argc == 3 && !strcmp(argv[1], "--install") && argv[2][0]) {
             install(&t, argv[2]);
         } else if (argc > 1) {
