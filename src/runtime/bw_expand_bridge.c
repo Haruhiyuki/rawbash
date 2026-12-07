@@ -53,6 +53,15 @@ static bool get_keys(const char *name, size_t len, BwStrList *out, bool *set, vo
     *set = bw_find_var(sh, key) != NULL;
     bool ok = bw_var_array_keys(sh, key, out); free(key); return ok;
 }
+static bool is_assoc(const char *name, size_t len, void *ud)
+{
+    BwShell *sh = ud;
+    char *key = bw_dup(name, len);
+    if (!key) return false;
+    bool res = (bw_var_get_attr(sh, key) & BW_VAR_ASSOC_ARRAY) != 0;
+    free(key);
+    return res;
+}
 static bool special(const char *name, BwStrBuf *out, void *ud)
 {
     BwShell *sh = ud;
@@ -205,7 +214,7 @@ static bool home(const char *user, BwStrBuf *out, void *ud)
 BwExpandHooks bw_hooks(BwShell *sh)
 {
     BwExpandHooks h = {0};
-    h.get_var = get_var; h.set_var = set_var; h.get_array_all = get_array; h.get_array_keys = get_keys; h.get_special = special;
+    h.get_var = get_var; h.set_var = set_var; h.get_array_all = get_array; h.get_array_keys = get_keys; h.is_assoc_array = is_assoc; h.get_special = special;
     h.run_cmdsub = cmdsub; h.run_procsub = procsub; h.get_cwd = cwd; h.get_home = home; h.userdata = sh;
     h.nounset = sh->opts.nounset; h.noglob = sh->opts.noglob; h.nullglob = sh->opts.nullglob;
     h.dotglob = sh->opts.dotglob; h.globstar = sh->opts.globstar;

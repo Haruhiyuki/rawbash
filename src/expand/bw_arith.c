@@ -121,11 +121,31 @@ static Value primary(Parser *p, bool run) {
             while (p->p<p->n && (isalnum((unsigned char)p->s[p->p])||p->s[p->p]=='_')) ++p->p;
             v.name=p->s+start; v.n=p->p-start; v.loaded=false;
             if (take(p,"[")) {
-                Value idx=expr(p,1,run); int64_t i=load(p,&idx,run); drop(&idx);
-                if (!take(p,"]")) fail(p,BW_ARITH_ERR_SYNTAX);
-                char b[32]; int n=snprintf(b,sizeof b,"%lld",(long long)i);
-                if (n>0) { v.sub=malloc((size_t)n+1); if (v.sub) memcpy(v.sub,b,(size_t)n+1); }
-                if (!v.sub) fail(p,BW_ARITH_ERR_DEPTH);
+                if (p->h && p->h->is_assoc && p->h->is_assoc(v.name, v.n, p->h->userdata)) {
+                    size_t kstart = p->p, depth = 1;
+                    while (p->p < p->n && depth) {
+                        char ch = p->s[p->p++];
+                        if (ch == '[') ++depth;
+                        else if (ch == ']') --depth;
+                    }
+                    if (depth) { fail(p, BW_ARITH_ERR_SYNTAX); }
+                    else {
+                        size_t klen = p->p - 1 - kstart;
+                        if (klen >= 2 && ((p->s[kstart] == '\'' && p->s[kstart + klen - 1] == '\'') ||
+                                          (p->s[kstart] == '"' && p->s[kstart + klen - 1] == '"'))) {
+                            ++kstart; klen -= 2;
+                        }
+                        v.sub = malloc(klen + 1);
+                        if (v.sub) { memcpy(v.sub, p->s + kstart, klen); v.sub[klen] = '\0'; }
+                        else fail(p, BW_ARITH_ERR_DEPTH);
+                    }
+                } else {
+                    Value idx=expr(p,1,run); int64_t i=load(p,&idx,run); drop(&idx);
+                    if (!take(p,"]")) fail(p,BW_ARITH_ERR_SYNTAX);
+                    char b[32]; int n=snprintf(b,sizeof b,"%lld",(long long)i);
+                    if (n>0) { v.sub=malloc((size_t)n+1); if (v.sub) memcpy(v.sub,b,(size_t)n+1); }
+                    if (!v.sub) fail(p,BW_ARITH_ERR_DEPTH);
+                }
             }
             if(braced&&!take(p,"}")) fail(p,BW_ARITH_ERR_SYNTAX);
         } else fail(p,BW_ARITH_ERR_SYNTAX);

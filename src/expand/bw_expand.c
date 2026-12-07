@@ -96,10 +96,14 @@ static bool ar_set(const char *s,size_t n,const char *sub,int64_t value,void *ud
     Expand *e=ud; char buf[32]; int k=snprintf(buf,sizeof buf,"%lld",(long long)value);
     return k>=0&&e->h->set_var&&e->h->set_var(s,n,sub,buf,(size_t)k,e->h->userdata);
 }
+static bool ar_is_assoc(const char *s,size_t n,void *ud) {
+    Expand *e=ud;
+    return e->h->is_assoc_array&&e->h->is_assoc_array(s,n,e->h->userdata);
+}
 static void scalar(Expand *,const BwWord *,BwStrBuf *,bool,bool);
 static int64_t arithmetic(Expand *e,const char *s,size_t n) {
     int64_t v=0; char msg[128];
-    BwArithHooks h={ar_get,ar_set,e,e->h->nounset};
+    BwArithHooks h={ar_get,ar_set,ar_is_assoc,e,e->h->nounset};
     BwArena arena; bw_arena_init(&arena, 4096);
     BwParseResult result = {0};
     BwLex lex = {.arena=&arena, .result=&result, .opts={.max_depth=64}};

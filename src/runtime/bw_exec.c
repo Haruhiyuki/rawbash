@@ -233,15 +233,34 @@ static bool array_assignment(BwShell *sh, const BwAssign *a, BwVar *target)
     if (!a->append) {
         if (!bw_array_clear_var(target, (attr & BW_VAR_ASSOC_ARRAY) ? BW_VAR_ASSOC_ARRAY : BW_VAR_INDEXED_ARRAY)) return false;
     }
+    BwExpandHooks hooks = bw_hooks(sh);
     for (size_t i = 0; i < a->array_count; ++i) {
-        BwStrBuf v = {0}; bool ok = bw_word(sh, a->array_elems[i], &v);
-        const char *s = bw_text(&v);
-        const char *end = *s == '[' ? strstr(s, "]=") : NULL;
-        if (ok && end) {
-            char *key = bw_dup(s + 1, (size_t)(end - s - 1));
-            ok = key && bw_array_set_var(sh, target, key, end + 2); free(key);
-        } else if (ok) ok = bw_array_append_var(sh, target, s);
-        bw_sb_destroy(&v); if (!ok) return false;
+        BwWord *elem = a->array_elems[i];
+        bool keyed = elem && elem->part_count && elem->parts[0].kind == BW_PART_LITERAL &&
+            elem->parts[0].text.len && elem->parts[0].text.data[0] == '[';
+        if (keyed) {
+            BwStrBuf v = {0}; bool ok = bw_word(sh, elem, &v);
+            const char *s = bw_text(&v);
+            const char *end = *s == '[' ? strstr(s, "]=") : NULL;
+            if (ok && end) {
+                char *key = bw_dup(s + 1, (size_t)(end - s - 1));
+                ok = key && bw_array_set_var(sh, target, key, end + 2); free(key);
+            } else if (ok) ok = bw_array_append_var(sh, target, s);
+            bw_sb_destroy(&v); if (!ok) return false;
+        } else {
+            BwStrList fields = {0}; char msg[256];
+            BwExpandStatus st = bw_expand_words(&elem, 1, &hooks, &fields, msg, sizeof(msg));
+            if (st != BW_EXP_OK) {
+                if (st == BW_EXP_ERR_UNBOUND) sh->expansion_fatal = true;
+                bw_ctx_printf_fd(sh, 2, "%s\n", msg);
+                bw_strlist_destroy(&fields); return false;
+            }
+            bool ok = true;
+            for (size_t j = 0; ok && j < fields.count; ++j)
+                ok = bw_array_append_var(sh, target, fields.items[j]);
+            bw_strlist_destroy(&fields);
+            if (!ok) return false;
+        }
     }
     return true;
 }

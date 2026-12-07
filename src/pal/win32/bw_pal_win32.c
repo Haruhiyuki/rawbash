@@ -700,13 +700,10 @@ bool bw_pal_rmdir(const char *cwd, const char *path, int *out_err)
 /* 持有不共享删除及写入的目录句柄，直至所有子项处理完毕。 */
 static bool remove_locked(const char *, const char *, const char *, bool, unsigned, BwRemovedCallback, void *, int *);
 
-/* 从实际锁定的目录对象枚举，不用 FindFirstFile 按名称重新打开。 */
+/* 直接在已锁定的目录句柄上枚举子项，避免 ReOpenFile 触发共享冲突。 */
 static int remove_locked_children(HANDLE locked, const char *cwd, const char *display, bool force,
                                   unsigned depth, BwRemovedCallback cb, void *ud)
 {
-    HANDLE list = ReOpenFile(locked, FILE_LIST_DIRECTORY,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
-    if (!valid_handle(list)) return winerr(GetLastError());
     DWORD need = GetFinalPathNameByHandleW(locked, NULL, 0, FILE_NAME_NORMALIZED);
     wchar_t *wide_parent = need ? malloc((size_t)need*sizeof(*wide_parent)) : NULL;
     BwStrBuf parent = {0};
@@ -723,7 +720,7 @@ static int remove_locked_children(HANDLE locked, const char *cwd, const char *di
     unsigned char *buffer = e ? NULL : malloc(capacity);
     if (!e && !buffer) e = ENOMEM;
     while (!e) {
-        if (!GetFileInformationByHandleEx(list, FileIdBothDirectoryInfo, buffer, capacity)) {
+        if (!GetFileInformationByHandleEx(locked, FileIdBothDirectoryInfo, buffer, capacity)) {
             DWORD last = GetLastError();
             if (last != ERROR_NO_MORE_FILES) e = winerr(last);
             break;
@@ -751,7 +748,6 @@ static int remove_locked_children(HANDLE locked, const char *cwd, const char *di
     }
     free(buffer);
     bw_sb_destroy(&parent);
-    CloseHandle(list);
     return e;
 }
 static bool remove_locked(const char *cwd, const char *path, const char *display, bool force, unsigned depth,
@@ -760,8 +756,13 @@ static bool remove_locked(const char *cwd, const char *path, const char *display
     if (depth >= 64 || !path || !*path) { err(out_err, EINVAL); return false; }
     wchar_t *p = wide_path(cwd, path, out_err);
     if (!p) return false;
-    HANDLE h = CreateFileW(p, DELETE|FILE_READ_ATTRIBUTES|(force ? FILE_WRITE_ATTRIBUTES : 0),
+    DWORD base_access = DELETE|FILE_READ_ATTRIBUTES|(force ? FILE_WRITE_ATTRIBUTES : 0);
+    HANDLE h = CreateFileW(p, FILE_LIST_DIRECTORY|base_access,
         FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (!valid_handle(h) && GetLastError() == ERROR_ACCESS_DENIED) {
+        h = CreateFileW(p, base_access,
+            FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    }
     free(p);
     if (!valid_handle(h)) {
         int e = winerr(GetLastError());

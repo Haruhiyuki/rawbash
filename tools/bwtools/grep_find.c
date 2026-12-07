@@ -296,6 +296,16 @@ static bool directory(Tool *t, const char *path, Directory *d)
     return true;
 }
 
+/* find/grep 输出优先保留 POSIX '/'，仅在输入路径显式含 '\' 且不含 '/' 时沿用 '\'，避免管道给 xargs 被当成转义符吞掉。 */
+static bool join_walk_path(BwStrBuf *out, const char *dir, const char *name)
+{
+    bw_sb_clear(out);
+    char slash = (strchr(dir, '\\') && !strchr(dir, '/')) ? '\\' : '/';
+    bool has_sep = *dir && separator(dir[strlen(dir) - 1]);
+    return bw_sb_append_cstr(out, dir) &&
+        (!*dir || has_sep || bw_sb_push_char(out, slash)) &&
+        bw_sb_append_cstr(out, name);
+}
 static void grep_walk(Tool *t, Grep *g, const char *path, bool prefix, unsigned depth)
 {
 
@@ -314,7 +324,7 @@ static void grep_walk(Tool *t, Grep *g, const char *path, bool prefix, unsigned 
     Directory d={0};
     if (directory(t,path,&d)) for (size_t i=0;i<d.names.count && !t->output_failed;++i) {
         BwStrBuf child={0};
-        if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
+        if (!join_walk_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
         else grep_walk(t,g,child.data,g->prefix>=0,depth+1);
         bw_sb_destroy(&child);
 
@@ -803,7 +813,7 @@ static void walk_find(Tool *t,FindParser *p,FindNode *n,const char *path,size_t 
     Directory d={0};
     if (directory(t,path,&d)) for (size_t i=0;i<d.names.count && !t->output_failed;++i) {
         BwStrBuf child={0};
-        if (!join_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
+        if (!join_walk_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
         else walk_find(t,p,n,child.data,depth+1);
         bw_sb_destroy(&child);
     }

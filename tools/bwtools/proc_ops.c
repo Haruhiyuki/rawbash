@@ -15,7 +15,7 @@ static int invalid(Tool *t, const char *arg)
 static bool digit(char c) { return c >= '0' && c <= '9'; }
 
 /* 仅十进制有限数，允许科学记数法；返回未消费的后缀。 */
-static bool decimal_value(const char *s, long double *value, const char **suffix, int *precision)
+static bool decimal_value(const char *s, double *value, const char **suffix, int *precision)
 {
     const char *p = s;
     if (*p == '+' || *p == '-') ++p;
@@ -38,7 +38,7 @@ static bool decimal_value(const char *s, long double *value, const char **suffix
     }
     char *end;
     errno = 0;
-    long double x = strtold(s, &end);
+    double x = strtod(s, &end);
     if (end != p || errno == ERANGE || !isfinite(x)) return false;
     *value = x; *suffix = p;
     if (precision) *precision = prec > 0 ? prec : 0;
@@ -95,7 +95,7 @@ int tool_seq(Tool *t, int argc, char **argv)
         } else argv[count++] = a;
     }
     if (!count || count > 3 || (fmt && (equal || !format_valid(fmt)))) return invalid(t, fmt);
-    long double first = 1, step = 1, last, values[3];
+    double first = 1, step = 1, last, values[3];
     int precision[3] = {0};
     for (int i = 0; i < count; ++i) {
         const char *end;
@@ -109,12 +109,13 @@ int tool_seq(Tool *t, int argc, char **argv)
     int prec = count >= 2 ? precision[0] : 0;
     if (count == 3 && precision[1] > prec) prec = precision[1];
     if (!fmt && prec > 10000) return invalid(t, NULL);
-    if (equal && (prec || truncl(last) != last)) return invalid(t, NULL);
+    if (equal && (prec || trunc(last) != last)) return invalid(t, NULL);
     if ((step > 0 && first > last) || (step < 0 && first < last)) return 0;
     int width = 0;
     if (equal) {
         BwStrBuf a = {0}, b = {0};
-        bool ok = bw_sb_appendf(&a, "%.0Lf", first) && bw_sb_appendf(&b, "%.0Lf", last);
+        /* Windows UCRT 与 MinGW 80 位 long double ABI 不一致，统一使用标准 IEEE double。 */
+        bool ok = bw_sb_appendf(&a, "%.0f", first) && bw_sb_appendf(&b, "%.0f", last);
         if (ok) width = (int)(a.len > b.len ? a.len : b.len);
         /* 整数文本显式指定的前导零也属于等宽输出宽度。 */
         const char *bounds[] = {count >= 2 ? argv[0] : "1", argv[count - 1]};
@@ -132,23 +133,23 @@ int tool_seq(Tool *t, int argc, char **argv)
         if (!ok) { diagnostic(t, NULL, "formatting failed", ENOMEM); return 1; }
     }
     bool printed = false;
-    long double prev = first;
+    double prev = first;
     for (uint64_t i = 0; !t->output_failed; ++i) {
-        long double x = fmal((long double)i, step, first);
+        double x = fma((double)i, step, first);
         /* 仅容许浮点表示误差，不将明显超出范围的值输出。 */
-        long double scale = fabsl(first) + fabsl(last) + fabsl(x);
-        long double tolerance = scale * (8 * LDBL_EPSILON);
-        if (tolerance > fabsl(step) * 0.25L) tolerance = fabsl(step) * 0.25L;
+        double scale = fabs(first) + fabs(last) + fabs(x);
+        double tolerance = scale * (8 * DBL_EPSILON);
+        if (tolerance > fabs(step) * 0.25) tolerance = fabs(step) * 0.25;
         if (!isfinite(x) || (step > 0 ? x - last > tolerance : last - x > tolerance)) break;
         if (i && (step > 0 ? x <= prev : x >= prev)) {
             diagnostic(t, NULL, "increment too small", 0); break;
         }
-        if (i && fabsl(x - last) <= tolerance) x = last;
-        else if (x == 0 || (i && fabsl(x) <= tolerance)) x = 0; /* 消除计算舍入产生的负零。 */
+        if (i && fabs(x - last) <= tolerance) x = last;
+        else if (x == 0 || (i && fabs(x) <= tolerance)) x = 0; /* 消除计算舍入产生的负零。 */
         BwStrBuf line = {0};
-        bool ok = fmt ? bw_sb_appendf(&line, fmt, (double)x) :
-            equal ? bw_sb_appendf(&line, "%0*.0Lf", width, x) :
-            bw_sb_appendf(&line, "%.*Lf", prec, x);
+        bool ok = fmt ? bw_sb_appendf(&line, fmt, x) :
+            equal ? bw_sb_appendf(&line, "%0*.0f", width, x) :
+            bw_sb_appendf(&line, "%.*f", prec, x);
         if (!ok) {
             diagnostic(t, NULL, "formatting failed", ENOMEM); bw_sb_destroy(&line); break;
         }
@@ -169,12 +170,12 @@ int tool_sleep(Tool *t, int argc, char **argv)
     int i = 0;
     if (argc && !strcmp(argv[0], "--")) ++i;
     if (i == argc) return invalid(t, NULL);
-    long double total = 0;
+    double total = 0;
     for (; i < argc; ++i) {
         const char *end;
-        long double value;
+        double value;
         if (!decimal_value(argv[i], &value, &end, NULL) || value < 0) return invalid(t, argv[i]);
-        long double multiplier = 1000;
+        double multiplier = 1000;
         if (*end) {
             if (end[1]) return invalid(t, argv[i]);
             switch (*end) {
@@ -186,10 +187,10 @@ int tool_sleep(Tool *t, int argc, char **argv)
             }
         }
         total += value * multiplier;
-        if (!isfinite(total) || total >= 18446744073709551616.0L) return invalid(t, argv[i]);
+        if (!isfinite(total) || total >= 18446744073709551616.0) return invalid(t, argv[i]);
     }
-    total = ceill(total);
-    if (total >= 18446744073709551616.0L) return invalid(t, NULL);
+    total = ceil(total);
+    if (total >= 18446744073709551616.0) return invalid(t, NULL);
     if (!bw_pal_sleep_ms((uint64_t)total, NULL)) {
         diagnostic(t, NULL, "wait failed", 0); return 1;
     }

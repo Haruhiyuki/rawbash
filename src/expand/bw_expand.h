@@ -15,6 +15,7 @@ typedef struct {
     bool (*get_array_all)(const char *name, size_t name_len, BwStrList *out_list,
                           bool *out_is_set, void *ud);
     bool (*get_array_keys)(const char *name, size_t name_len, BwStrList *out_list, bool *out_is_set, void *ud);
+    bool (*is_assoc_array)(const char *name, size_t name_len, void *ud);
     bool (*get_var_length)(const char *name, size_t name_len, const char *subscript,
                            size_t *out_len, void *ud);
     bool (*get_special)(const char *name, BwStrBuf *out, void *ud);
