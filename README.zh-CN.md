@@ -2,166 +2,133 @@
 
 [English](README.md) | 简体中文
 
-用纯 C11 从零实现的 Windows 原生 GNU Bash 5.2 兼容 Shell，附带一个完全解耦的可选基础命令包（`bwtools.exe`）。
+一个用 C11 从零写成的 Windows 版 Bash 5.2 兼容 Shell。它直接运行在 Win32 之上，不需要 WSL、Cygwin 或 MSYS2，整个程序只有一个约 320 KB 的可执行文件。
 
-不依赖 WSL、Cygwin 或 MSYS2 运行时，不引入第三方 DLL。剥离符号后的 x86_64 可执行文件仅依赖 Windows 系统库（`KERNEL32.dll`、`ADVAPI32.dll` 与系统 UCRT）。
+另附一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`sed`、`diff` 等 28 个常用 Unix 命令打包进一个约 220 KB 的程序里。
 
-| 产物 | 体积（x86_64, stripped） | 说明 |
-|---|---|---|
-| `bash.exe`（`rawbash.exe`） | ~322 KB | GNU Bash 5.2 兼容 Shell，含 38 个内建命令与交互行编辑器 |
-| `bwtools.exe` | ~217 KB | 可选单文件多调用工具包，基于原生 Win32 API 实现 28 个常用 POSIX 风格命令（零 POSIX 兼容层） |
+```powershell
+rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
+```
 
-## 设计出发点
+## 为什么做 rawbash
 
-在 Windows 上执行 Bash 命令，通常要么引入整套 MSYS2/Cygwin 模拟层（伴随着隐式 `/c/...` 路径改写），要么启动 WSL 虚拟机。`rawbash` 面向脚本自动化、AI Agent 执行环境与日常终端排查，目标是在原生 Windows 进程与路径体系上直接提供标准 Bash 语义：
+在 Windows 上用 Bash，通常要么装一套 POSIX 模拟环境（Git Bash、MSYS2、Cygwin），要么跑一个 Linux 虚拟机（WSL）。rawbash 换了个思路：语法是 Bash，操作的却是普通的 Windows 进程、路径和文件。
 
-- **零启发式路径改写**：`/F`、`/c`、`/api/v1` 等参数原样透传给外部程序；仅当重定向目标展开为单一 `/dev/null` 时映射到 `NUL`。
-- **进程树原子回收**：子进程通过 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子纳入 Windows Job Object（启用 `KILL_ON_JOB_CLOSE`，禁用 Breakaway），取消或退出时不会残留僵尸子进程。
-- **原生 UTF-8 与二进制流**：内部全程 UTF-8，文件与管道直接调用 Win32 宽字符与原生句柄读写，绕过 ANSI 代码页与 CRT 文本模式篡改。
-- **Shell 与工具包严格解耦**：`bash.exe` 不内置外部工具，启动时也不会静默改写 `PATH`；`bwtools.exe` 按需独立安装。
+- **路径原样传递。** `/F`、`/c`、`/api/v1` 会按你写的样子交给程序，没有 `/c/Users/...` 这类虚拟挂载；`>/dev/null` 照样能用。
+- **不留孤儿进程。** Shell 启动的所有进程都放在同一个 Job Object 里，退出 Shell 或取消命令时，整棵进程树会一起结束。
+- **UTF-8 与二进制安全。** 管道和重定向直接使用原生句柄，输出不会被代码页或 CRT 文本模式改动。
+- **小巧、独立。** 两个程序都只依赖系统 DLL（`KERNEL32`、`ADVAPI32` 和 UCRT）。
 
-## 快速开始
+它最初是为 AI 编程助手和自动化脚本设计的，日常当交互式 Shell 用也同样顺手。
 
-### 一条命令完成全部配置（推荐）
-
-自动完成 4 件事：① 将原生 `rawbash.exe`（含 `bash.exe` 硬链接）与 `bwtools.exe` 安装到 `%LOCALAPPDATA%\rawbash\bin`；② 以 NTFS 硬链接展开 28 个 POSIX 风格工具到 `tools\`；③ 更新用户 `PATH`（`bin` 在前、`tools` 追加到末尾，不覆盖用户原有 `git`/`rg`/`python`/GNU 工具）；④ 将全局 Agent Skill（`SKILL.md`）安装到 `%USERPROFILE%\.agents\skills\rawbash\` 以及已检测到的 `.claude` / `.codex` / `.cursor` / `.gemini` 全局技能目录：
-
-**通过 npm（Node.js >= 18，零 `postinstall` 下载脚本）：**
+## 安装
 
 ```powershell
 npx @rawbash/cli install
 ```
 
-**通过 PowerShell（零依赖，自动校验 SHA-256）：**
+没有 Node.js 的话：
 
 ```powershell
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 ```
 
-重开终端即可直接使用 `rawbash`（绝不与 WSL 的 `System32\bash.exe` 冲突）以及 `ls`、`grep`、`find`、`sed`、`diff`：
+安装程序会把所有文件放到 `%LOCALAPPDATA%\rawbash`，加入用户 `PATH`，并配置好 Agent Skill（见下文）。重新打开终端，输入 `rawbash` 即可。
+
+工具包会追加在 `PATH` 末尾，所以你已经装好的 `git`、`rg`、GNU coreutils 等仍然优先。
 
 ```powershell
-rawbash
-rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n "main"'
+npx @rawbash/cli doctor      # 检查安装状态
+npx @rawbash/cli uninstall   # 卸载，并清理 PATH
 ```
 
-随时体检或彻底卸载（自动清理安装目录、用户 `PATH` 条目与全局 Skill）：
+不想安装的话，也可以从 [Releases](https://github.com/Haruhiyuki/rawbash/releases) 下载压缩包，解压后直接运行 `bash.exe`。
 
-```powershell
-npx @rawbash/cli doctor
-npx @rawbash/cli uninstall
-# 或使用 PowerShell：
-.\scripts\install.ps1 -Uninstall
-```
+> **为什么命令叫 `rawbash` 而不是 `bash`？** Windows 自带一个 `System32\bash.exe`（WSL 启动器），它在 `PATH` 里排得更靠前。安装程序也会在 `rawbash.exe` 旁边放一个 `bash.exe`，方便那些按这个名字调用的脚本。
 
-### 在 Node.js / TypeScript Agent 宿主中编程接入
+### 给 AI 编程助手用
+
+安装程序会把一份简短的 `SKILL.md` 写到 `~/.agents/skills/rawbash/`，如果本机有 `.claude`、`.codex`、`.cursor` 或 `.gemini` 目录也会一并写入。它告诉 Agent 本机装了 rawbash，以及它和 Git Bash 的主要区别：路径是原生的，后台进程会随 Shell 一起结束。
+
+如果要在自己的 Agent 框架里调用：
 
 ```ts
 import { spawn } from 'node:child_process';
 import { bashPath, createShellEnv } from '@rawbash/cli';
 
-// 按需展开 bwtools 硬链接并追加到子进程 PATH 末尾，不污染全局环境
-const env = createShellEnv();
-spawn(bashPath!, ['-euo', 'pipefail', '-c', 'ls -la && git status'], { env, stdio: 'inherit' });
+spawn(bashPath!, ['-c', 'ls -la && git status'], { env: createShellEnv(), stdio: 'inherit' });
 ```
 
-### 免安装便携用法
+`createShellEnv()` 只会把工具包加到子进程的 `PATH` 里，不改动系统环境。
 
-也可直接从任意目录单独运行 `bash.exe` 或 `bwtools.exe`：
+## 功能
+
+- **语言：** 管道及 `PIPESTATUS`、`pipefail`，复合命令，函数，索引数组与关联数组，参数展开，算术运算，花括号展开，通配（`globstar`、`nullglob`、`dotglob`、`nocaseglob`），`[[ ... =~ ... ]]`，here-doc，`trap`、`set`、`shopt`。
+- **进程替换：** `<(cmd)` 和 `>(cmd)`，基于仅当前用户可访问的命名管道。
+- **作业控制：** `&`、`jobs`、`wait`、`kill`。
+- **交互体验：** Emacs 风格行编辑、`Ctrl+R` 搜索历史、Tab 补全（路径不区分大小写）、中文和 emoji 的光标定位，以及输错命令时的拼写提示。
+- **38 个内建命令**和 **28 个工具**，都支持 `--help`。
+
+完整的内建命令、工具和快捷键列表见 [docs/reference.md](docs/reference.md)。
+
+## 和 Linux 上的 Bash 有什么不同
+
+当 Windows 和 POSIX 的行为不一致时，rawbash 遵循 Windows：
+
+- 没有 `Ctrl+Z`、`fg`、`bg`，因为 Windows 没有终端作业挂起这一机制。
+- 后台进程会在 Shell 退出时结束。
+- 3 号及以上的文件描述符在 Shell 内部可用（如 `exec 3>file`），但不会传给外部程序。
+- 传给 `.bat`、`.cmd` 的参数不能包含 `%`、`^`、`&`、`|` 等会被 `cmd.exe` 二次解释的字符。
+- `<(cmd)` 只在使用它的那条命令执行期间有效。
+- Windows 工具的输出通常以 `\r\n` 结尾。用 `$(...)` 或 `read` 读取时，可以执行 `shopt -s igncr` 去掉 `\r`。
+
+## 构建
+
+需要 CMake 3.20+、Ninja 和 C11 编译器（MSVC、MinGW-w64 或 Clang）。
 
 ```powershell
-.\bash.exe -euo pipefail -c 'echo "$((1 + 2))"'
-.\bwtools.exe ls -la
-.\bwtools.exe --install C:\tools\bwtools-bin
+# Windows
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
-
-如需高速代码检索，将官方单文件 `rg.exe`（ripgrep）放入 `PATH` 即可配合使用；如只需单独安装 Agent Skill，可执行 `npx skills add Haruhiyuki/rawbash`。
-
-## 功能概览
-
-- **Bash 5.2 核心语言**：词法/语法分析、管道（`PIPESTATUS`、`pipefail`）、复合语句（`if`/`for`/`((...))`/`while`/`until`/`case`/函数/子 shell/花括号组）、索引与关联数组、从左到右交错展开（`$var`、`${...}`、`$(...)`、`$((...))`）、花括号展开、路径通配（`nullglob`/`dotglob`/`globstar`/`nocaseglob`）、`[[ ... =~ ... ]]`、重定向、heredoc/herestring、`trap`、`set`、`shopt`（含 `cdspell` 与默认关闭的 `igncr`）。
-- **进程替换**：支持 `<(cmd)` 与 `>(cmd)`，Windows 下由仅当前用户 SID 可访问的 Named Pipe 实现（POSIX 宿主测试使用私有 FIFO）。
-- **作业与信号控制**：后台运行（`&`）、`jobs`、`wait`、`kill`（支持 `kill -0` 存活探测）。
-- **交互体验**：原生按键行编辑（Win32 `ReadConsoleInputW` + VT100）、Emacs/Readline 快捷键、CJK/Emoji `wcwidth` 光标计算、`Ctrl+R` 反向搜索历史、命令/变量/路径 Tab 补全（Windows 路径与 `PATH` 命令忽略大小写匹配）、`help` 内建命令，以及仅在交互模式下触发的命令拼写提示。
-- **`bwtools.exe` 28 个命令**：`basename`、`cat`、`cp`、`cut`、`diff`、`dirname`、`env`、`find`、`grep`、`head`、`ls`、`mkdir`、`mktemp`、`mv`、`realpath`、`rm`、`rmdir`、`sed`、`seq`、`sleep`、`sort`、`tail`、`tee`、`touch`、`tr`、`uniq`、`wc`、`xargs`，全部支持 `--help` 与标准退出码。
-
-完整命令清单与快捷键见 [docs/reference.md](docs/reference.md)，底层架构与 Win32 实现细节见 [docs/design.md](docs/design.md)。
-
-## 明确的非目标与 Windows 平台边界
-
-`rawbash` 选择直面真实的 Windows 内核语义，不做脆弱的 POSIX 假抽象：
-
-- **不做路径改写**：没有 `/c/Users/...` 虚拟根，也不做启发式参数转换。
-- **不支持 `Ctrl+Z` / `SIGTSTP` 挂起与 `fg`/`bg`**：Windows 内核没有与 POSIX 终端作业挂起等价的安全机制。
-- **不保留脱离 Shell 的孤儿后台进程**：因启用 Job Object `KILL_ON_JOB_CLOSE`，`bash.exe` 退出时其拉起的子进程树会一并终止。
-- **不向外部进程注入高位 FD 3+**：Shell 内部高位 FD（如 `exec 3>file`、`cmd >&3`）正常工作，但不伪造外部 UCRT 程序的 C fd 3。
-- **`.bat`/`.cmd` 保守参数校验**：批处理路径允许包含括号（如 `Program Files (x86)`），但参数若含 `cmd.exe` 元字符（`" % ! ^ & | < > ( )`）或控制字符（水平制表符 `\t` 除外）会在启动前直接报错，防止批处理二次解析注入。
-- **进程替换生命周期限定在所属命令内**：不支持通过 `exec 3< <(cmd)` 将进程替换通道持久化跨命令使用。
-- **不打包第三方工具**：`git`、`rg`、`jq`、`python`、`node` 由用户 `PATH` 提供；Windows 10 1809+ 的 `System32` 自带 `curl.exe` 与 `tar.exe`，安装 Windows OpenSSH Client 可选功能（`System32\OpenSSH`）后 `ssh.exe` 可直接通过 `PATH` 调用。
-
-## 构建与测试
-
-依赖 CMake >= 3.20、Ninja 及 C11 编译器（MSVC、MinGW-w64 GCC 或 Clang），所有编译警告均视为错误。
-
-### Windows 原生构建（MSVC）
-
-```powershell
-cmake -S . -B build-msvc -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-msvc
-ctest --test-dir build-msvc --output-on-failure
-```
-
-### macOS / Linux 宿主测试（ASan/UBSan + GNU Bash 差分测试）
 
 ```bash
-cmake -S . -B build-host -G Ninja -DRAWBASH_ENABLE_ASAN=ON
-cmake --build build-host
-ctest --test-dir build-host --output-on-failure
-```
+# macOS / Linux，开启 AddressSanitizer 和 UBSan
+cmake -S . -B build -G Ninja -DRAWBASH_ENABLE_ASAN=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
 
-包含 19 组 C 单元/CLI 测试套件；当环境中存在 GNU Bash 5+ 时（已针对 GNU Bash 5.2 验证；macOS 需通过 Homebrew 安装 `bash`，系统自带 `/bin/bash` 为 3.2），还会自动注册 `difftest_gnu_bash`（82 项差分用例，`tests/difftest/run_difftest.sh`）。可通过 `ctest --test-dir build-host -N` 确认差分套件已注册。
-
-### macOS / Linux 交叉编译 Windows x86_64（MinGW-w64）
-
-```bash
-cmake -S . -B build-win64 -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake \
-  -DCMAKE_BUILD_TYPE=Release
+# 交叉编译 Windows 版本
+cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-w64-x86_64.cmake
 cmake --build build-win64
 ```
 
-产物位于 `build-win64/src/bash.exe` 与 `build-win64/tools/bwtools/bwtools.exe`。
+在 macOS 和 Linux 上，Shell 引擎和工具包运行在 POSIX 后端上，因此大部分代码都可以在这两个平台开发并用 sanitizer 测试。Windows 特有的行为由 `tests/win32` 和 CI 覆盖。
 
-> 测试范围说明：macOS/Linux 下的 ASan/UBSan 测试通过 `src/pal/host_posix/` 验证共享引擎与 `bwtools` 逻辑；Windows 内核相关路径（Named Pipe、Job Object、ConPTY、`CreateProcessW`）由 `tests/win32/test_win32_e2e.c` 及 GitHub Actions `windows-latest` CI（MSVC + MinGW UCRT64，含 PE 导入表白名单校验）实机验证。
+如果 `PATH` 中有 GNU Bash 5，测试还会额外跑 82 个差分用例，逐一比对 rawbash 与真实 Bash 的输出。macOS 自带的是 Bash 3.2，需要先 `brew install bash`。
+
+内部实现见 [docs/design.md](docs/design.md)。
 
 ## 目录结构
 
 ```text
 src/
-  base/        Arena、StrBuf、引用计数 Map、UTF-8/UTF-16、wcwidth
-  pal/         平台抽象层：命令行/环境/路径编解码、win32/、host_posix/
-  frontend/    上下文感知词法器、递归下降解析器、持久化 AST
-  expand/      交错展开器、64 位算术、Glob、有界 ERE 正则
-  runtime/     ShellContext、变量与数组、虚拟 FD 表、管道、作业、trap
-  builtins/    38 个 Bash 内建命令
-  lineedit/    原始按键行编辑、历史、Ctrl+R 搜索、Tab 补全
-  main.c       命令行入口与交互循环
-tools/
-  bwtools/     独立的 28 命令单文件 POSIX 工具包
-packages/
-  rawbash/     npm 一键安装 CLI（`npx @rawbash/cli install`）与 Node.js SDK
-  win32-x64/   Windows x86_64 原生二进制平台包（`@rawbash/win32-x64`）
-scripts/
-  install.ps1  零依赖 PowerShell 一键安装 / 卸载脚本
-skills/
-  rawbash/     面向 Windows Coding Agent 的全局 Skill（`SKILL.md`）
-tests/
-  probe/       原生子进程测试探针
-  unit/        C 单元测试套件
-  difftest/    82 项 GNU Bash 差分测试
-  win32/       Windows 专用 ConPTY、Job Object 与进程端到端测试
+  base/        字符串、内存池、哈希表、UTF-8/UTF-16
+  pal/         平台层：win32/ 与 host_posix/
+  frontend/    词法与语法分析
+  expand/      单词展开、算术、通配、正则
+  runtime/     执行、变量、文件描述符、管道、作业
+  builtins/    Bash 内建命令
+  lineedit/    行编辑、历史、补全
+tools/bwtools/ 28 个工具
+packages/      npm 包（@rawbash/cli、@rawbash/win32-x64）
+scripts/       PowerShell 安装脚本
+skills/        Agent Skill
+tests/         单元测试、差分测试与 Windows 端到端测试
 ```
 
-## 开源协议
+## 许可证
 
 [MIT](LICENSE)

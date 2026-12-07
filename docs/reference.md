@@ -1,8 +1,8 @@
-# Command & Keybinding Reference
+# Reference
 
-## Bash Builtins (`bash.exe` — 38 builtins)
+## Builtins
 
-Run `help` or `help <name>` inside `bash` for built-in usage text.
+`bash.exe` has 38 builtins. Run `help` or `help <name>` in the shell for usage.
 
 | Category | Builtins |
 |---|---|
@@ -13,24 +13,22 @@ Run `help` or `help <name>` inside `bash` for built-in usage text.
 | Shell Options & Meta | `set` (`-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-o pipefail`, etc.), `shopt`, `alias` (`-p`), `unalias` (`-a`), `trap` (`-l`, `-p`), `history` (`-c`), `help` (`-s`) |
 | Conditionals & Logic | `test`, `[`, `true`, `false`, `:` |
 
-### Supported `shopt` Options
+### `shopt` options
 
-`nullglob`, `dotglob`, `globstar`, `nocaseglob`, `nocasematch`, `braceexpand`, `lastpipe`, `cdspell` (interactive only), `igncr` (default off; strips `\r` before `\n` in `$(...)` and newline-delimited `read`).
+`nullglob`, `dotglob`, `globstar`, `nocaseglob`, `nocasematch`, `braceexpand`, `lastpipe`, `cdspell` (interactive only), and `igncr` (off by default; strips `\r` before `\n` in `$(...)` and `read`).
 
-### Command-Line Options (`bash.exe`)
+### Command-line options
 
 ```text
 bash [option ...] [script-file [arg ...]]
 bash [option ...] -c command_string [command_name [arg ...]]
 ```
 
-Supported flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>`, `+o <opt>`, `--login`, `--norc`, `--noprofile`, `--version`, `--help`, `--`.
+Flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>`, `+o <opt>`, `--login`, `--norc`, `--noprofile`, `--version`, `--help`, `--`.
 
----
+## Utilities
 
-## Standalone Toolkit (`bwtools.exe` — 28 utilities)
-
-Standard POSIX command-line interfaces implemented directly on native Win32 APIs (no POSIX compatibility layer). Run `bwtools --list` or `<command> --help` for full flags.
+`bwtools.exe` provides 28 commands. Run `bwtools --list` to see them, or `<command> --help` for options.
 
 | Category | Utilities |
 |---|---|
@@ -39,15 +37,13 @@ Standard POSIX command-line interfaces implemented directly on native Win32 APIs
 | Text Processing | `cut`, `sort`, `uniq`, `tr`, `sed`, `diff` |
 | Search & Execution | `grep`, `find`, `xargs`, `env`, `sleep` |
 
-Management flags on `bwtools.exe`:
+Other `bwtools` options:
 
-- `bwtools --list` — print all 28 command names
-- `bwtools --install <dir>` — create `<cmd>.exe` entries (hard links on same volume, copy fallback)
-- `bwtools --version` / `bwtools --help`
+- `bwtools --list` prints all command names.
+- `bwtools --install <dir>` creates a `<command>.exe` for each one, using hard links where possible.
+- `bwtools --version`, `bwtools --help`.
 
----
-
-## Interactive Line-Editor Shortcuts
+## Key bindings
 
 | Keys | Action |
 |---|---|
@@ -65,11 +61,9 @@ Management flags on `bwtools.exe`:
 | `Ctrl+L` | Clear screen and redraw prompt |
 | `Ctrl+C` | Abort current line (`$? = 130`) |
 
----
+## Installer
 
-## Installer CLI, PowerShell Script & Node.js SDK
-
-### npm CLI (`npx @rawbash/cli <command>`)
+### npm
 
 ```text
 npx @rawbash/cli install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
@@ -79,25 +73,28 @@ npx @rawbash/cli path      [--from <dir>]
 npx @rawbash/cli skill-path
 ```
 
-- Default install root: `%LOCALAPPDATA%\rawbash` (`bin\rawbash.exe`, `bin\bash.exe`, `bin\bwtools.exe`, `tools\*.exe`, `install-manifest.json`).
-- Invoke `rawbash` directly whenever `C:\Windows\System32\bash.exe` (WSL) is present in Machine `PATH` and shadows `bash`.
+The default location is `%LOCALAPPDATA%\rawbash`.
 
-### PowerShell Installer (`scripts/install.ps1`)
+### PowerShell
 
 ```powershell
-# Remote one-command install (downloads latest GitHub Release & verifies SHA-256)
+# Install the latest release
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 
-# Local / custom options
-.\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir[]>] [-NoTools] [-NoPath] [-NoSkill] [-Uninstall]
+# From a checkout, with options
+.\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir>] [-NoTools] [-NoPath] [-NoSkill] [-Uninstall]
 ```
 
-### Node.js / TypeScript SDK (`import ... from '@rawbash/cli'`)
+### Node.js API
+
+```ts
+import { bashPath, createShellEnv } from '@rawbash/cli';
+```
 
 | Export | Description |
 |---|---|
-| `bashPath` / `bwtoolsPath` | Resolved native executable paths from `@rawbash/win32-x64` (or `RAWBASH_BIN_DIR`) |
-| `skillPath` | Path to bundled `SKILL.md` |
-| `ensureToolsDir(dir?)` | Idempotently expands the 28 `bwtools` hard links into `dir` |
-| `createShellEnv(baseEnv?, opts?)` | Returns a child environment with `tools\` appended to the end of `PATH` |
-| `install()` / `uninstall()` / `doctor()` | Programmatic equivalents of the CLI commands |
+| `bashPath`, `bwtoolsPath` | Paths to the bundled executables. Override with `RAWBASH_BIN_DIR`. |
+| `skillPath` | Path to the bundled `SKILL.md`. |
+| `ensureToolsDir(dir?)` | Sets up the 28 utilities in `dir` if they aren't there yet. |
+| `createShellEnv(env?, opts?)` | Returns a copy of `env` with the utilities appended to `PATH`. |
+| `install()`, `uninstall()`, `doctor()` | Same as the CLI commands. |

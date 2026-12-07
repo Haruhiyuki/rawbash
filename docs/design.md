@@ -1,85 +1,93 @@
-# Architecture & Technical Design
+# How rawbash works
 
-This document records the core invariants, Win32 implementation choices, and explicit platform boundaries of `rawbash`.
+This document walks through the main pieces of rawbash and the Windows-specific decisions behind them. It's aimed at contributors and anyone curious about running Bash semantics on Win32 without a POSIX layer.
 
-## 1. Compatibility Baseline & Constraints
+## Goals
 
-- **Language target**: GNU Bash 5.2 semantics (differential suite runs under `LC_ALL=C.UTF-8`).
-- **OS target**: Windows 10 (1809+) `x86_64` / `arm64`.
-- **Runtime dependencies**: Windows system DLLs only (`KERNEL32.dll`, `ADVAPI32.dll`, and Windows UCRT). No `_Thread_local` (avoids pulling `libwinpthread-1.dll` under MinGW), no `TerminateThread`, and no third-party libraries.
-- **Strict decoupling**: `bash.exe` never embeds external utilities, never falls back to `bwtools.exe`, and never mutates `PATH` on startup.
+- Match GNU Bash 5.2 behavior. The differential test suite compares output against real Bash under `LC_ALL=C.UTF-8`.
+- Run on Windows 10 1809 and later.
+- Depend only on system DLLs: `KERNEL32`, `ADVAPI32`, and the UCRT. In practice this also means no `_Thread_local` (MinGW would pull in `libwinpthread`) and no third-party libraries.
+- Keep the shell and the utilities separate. `bash.exe` doesn't embed any external commands and never modifies `PATH` on its own.
 
-## 2. Core Win32 Subsystems
+## Starting processes
 
-### Process Spawning & Command-Line Encoding (`src/pal/bw_pal_codec.c`, `src/pal/win32/`)
+Windows passes a program one command-line string instead of an argument array, and each program parses that string itself. rawbash encodes arguments as the exact inverse of the MSVC/UCRT parser — quoting empty arguments, escaping embedded quotes, and doubling backslashes where needed — so the child sees the same `argv` that Bash would have passed on Linux. Executables are resolved to an absolute path up front, and the 32,767-character limit is checked before launch.
 
-- **Native executables (`.exe` / `.com`)**: resolved to an absolute path passed via `lpApplicationName`. UTF-16 command lines are encoded with the exact inverse of MSVC/UCRT argv parsing (empty arguments as `""`, embedded quotes, `2n` backslash doubling before quotes and at closing quotes, Unicode). Enforces the 32,767 UTF-16 code-unit limit before spawning.
-- **Batch wrappers (`.bat` / `.cmd`)**: executed via `%SystemRoot%\System32\cmd.exe /d /v:off /s /c`. Path validation permits parentheses so standard paths such as `C:\Program Files (x86)\...` work; caller arguments reject control characters (except horizontal tab `\t`, which is quoted) and `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) and enforce the 8,191-character limit before spawning.
-- **Shebang scripts (`#!`)**: parsed in the PAL and dispatched to the resolved interpreter without relying on file associations.
+Batch files are the awkward case, because `cmd.exe` re-parses its command line and expands `%VAR%`, `^`, `&`, and friends. rawbash runs them through `cmd.exe /d /v:off /s /c` and refuses arguments containing those characters, since there's no reliable way to escape them. Paths with parentheses, like `C:\Program Files (x86)\...`, are fine.
 
-### Job Object Process-Tree Ownership
+Scripts starting with `#!` are dispatched to the named interpreter directly, without relying on file associations.
 
-- Each root shell owns a non-inheritable Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and **without** `JOB_OBJECT_LIMIT_BREAKAWAY_OK`.
-- Child processes are attached atomically at `CreateProcessW` time via `PROC_THREAD_ATTRIBUTE_JOB_LIST` (no `CREATE_SUSPENDED` window).
-- When `bash.exe` exits or is terminated, closing the last Job handle terminates all surviving descendants.
+## Process trees
 
-### Virtual FD Table & Handle Inheritance
+Each top-level shell creates a Job Object with `KILL_ON_JOB_CLOSE` and breakaway disabled. Children are added at creation time through `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so there's no window where a process exists outside the job. When the shell exits — normally or not — the job handle closes and every descendant goes with it.
 
-- Regular Win32 handles are created non-inheritable.
-- Every `ShellContext` maintains a refcounted virtual FD table (`fds[0..63]`). All builtins read and write exclusively through `ctx->fds`, never global `stdio` or `SetStdHandle`.
-- When spawning an external process, only the target `stdin`/`stdout`/`stderr` handles are duplicated as temporary inheritable handles, deduplicated into `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, passed with `STARTF_USESTDHANDLES | EXTENDED_STARTUPINFO_PRESENT`, and closed immediately after `CreateProcessW` returns.
-- Shell-internal high FDs (`exec 3>file`, `cmd >&3`, `>out 2>&1` vs `2>&1 >out`) are supported. External UCRT C-runtime FD 3+ injection is not emulated.
+## File descriptors and handle inheritance
 
-### Subshells, Pipelines, Jobs & Cancellation (Without `fork()`)
+Handles are created non-inheritable by default. Each shell context keeps its own reference-counted table of up to 64 file descriptors, and builtins write through that table rather than global `stdout`, which is what lets subshells run on threads.
 
-- Subshells clone `ShellContext` state (deep-copying shell variables and arrays via `bw_vars_clone`, while retaining refcounted virtual FD handles, ASTs, and Job/process references) and run in worker threads.
-- Pipelines launch all stages concurrently, release coordinator copies of intermediate pipe ends before waiting, and record `PIPESTATUS` and `pipefail`.
-- Cancellation never calls `TerminateThread`: blocking I/O registers a `BwCancelToken` and wakes via `CancelSynchronousIo` or waitable events.
-- Background jobs (`&`) track per-shell ownership (`owner_id`) and hold direct `BwProc` references so `kill %job` signals the exact handle without PID-reuse races. `kill -0` uses `WaitForSingleObject(h, 0)` on `SYNCHRONIZE` handles rather than `GetExitCodeProcess == STILL_ACTIVE` (which collides with exit code 259).
+When launching an external program, rawbash duplicates only the three standard handles as inheritable, lists them explicitly in `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and closes the duplicates as soon as `CreateProcessW` returns. Nothing else leaks into the child. Higher descriptors (`exec 3>file`, `cmd >&3`) work within the shell but aren't passed to external programs.
 
-### Process Substitution (`<(cmd)` / `>(cmd)`)
+## Subshells, pipelines, and cancellation
 
-- **Windows**: creates a single-instance Named Pipe (`\\.\pipe\rawbash-<r|w>-<pid>-<seq>-<64bit-random>`) with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit DACL granting access only to the current process's `TokenUser` SID. Client opens enforce `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. `bw_pal_stat` uses `NMPWAIT_NOWAIT` for non-blocking cross-process liveness checks and reports accurate read/write direction.
-- **Internal pumping**: the subshell always writes/reads a synchronous anonymous pipe while an overlapped pump thread bridges to the Named Pipe, preventing child processes from inheriting overlapped handles and allowing immediate abort when an endpoint is never opened (e.g., `echo <(echo hi)`).
-- **Lifecycle**: endpoints are scoped to their enclosing command. Normal `>(cmd)` completion drains buffered bytes before signalling EOF. Persisting a process substitution across commands via `exec 3< <(cmd)` is rejected.
+Without `fork()`, a subshell is a copy of the shell's state running on a worker thread. Variables and arrays are deep-copied; file descriptors, parsed ASTs, and job references are shared by reference count.
 
-### Console Mode & Interactive Line Editing
+Pipeline stages start concurrently, and the coordinator drops its copies of intermediate pipe ends before waiting so that EOF propagates correctly. `PIPESTATUS` and `pipefail` behave as in Bash.
 
-- The interactive loop switches console mode once per prompt/foreground transition (`bw_console_enter_edit` / `bw_console_enter_foreground`), never per child process.
-- Edit mode reads `ReadConsoleInputW` events (handling UTF-16 surrogate pairs, Alt+Numpad releases, and ConPTY CRLF/modifier sequences) and enables VT100 output with `DISABLE_NEWLINE_AUTO_RETURN`, tracking dirty handles individually for restoration on exit.
-- Dynamic `PS1` fields (`\w`, `\W`, `\u`, `\h`) sanitize control characters so directory names or usernames cannot inject terminal CSI sequences.
+Threads are never killed with `TerminateThread`. Blocking reads and writes register with a cancellation token and are woken through `CancelSynchronousIo` or an event when the user hits `Ctrl+C`.
 
-### Expansion, Paths, Environment & Byte Streams
+Background jobs hold a direct handle to their process, so `kill %1` can't hit an unrelated process that reused the PID. `kill -0` checks liveness with `WaitForSingleObject(h, 0)` rather than `GetExitCodeProcess`, which can't tell a running process from one that exited with code 259.
 
-- **Expansion order**: Brace → Tilde → Left-to-right interleaved Parameter / `$((...))` / `$(...)` / `<(...)` / `>(...)` → IFS word splitting → Glob → Quote removal.
-- **Path handling**: `ctx->cwd` is tracked per shell context without calling process-global `SetCurrentDirectoryW`. Long paths automatically normalize to `\\?\` / `\\?\UNC\` on Windows. Zero heuristic path rewriting is performed.
-- **Environment**: shell variables are case-sensitive internally; Windows `Path` imports as `PATH`, `HOME` and `TMPDIR` fall back case-insensitively from `USERPROFILE` and `TEMP`/`TMP` (exported), and exported UTF-16 environment blocks deduplicate case-insensitively while preserving `=C:` drive entries.
-- **Binary streams**: file and pipe I/O use raw binary handles. `\r` is preserved unless the user explicitly enables `shopt -s igncr` (which strips `\r` before `\n` in `$(...)` and newline-delimited `read`).
+## Process substitution
 
-## 3. Standalone Utility Bundle (`tools/bwtools/`)
+On Windows, `<(cmd)` becomes a single-instance named pipe such as `\\.\pipe\rawbash-r-<pid>-<seq>-<random>`. The pipe is created with `FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS`, and its DACL grants access only to the current user. The `r`/`w` in the name records direction, so `test -r` and `test -w` give the right answer.
 
-- Implements familiar POSIX command-line interfaces (`ls`, `grep`, `find`, `sed`, `diff`, `rm`, etc.) directly on native Win32 APIs (`src/pal/win32/`) — no POSIX compatibility layer or emulation DLL.
-- Shares only `bashwin_base`, `bashwin_pal`, and `bashwin_pattern` (no shell frontend/runtime linkage).
-- Uses `bw_fd_open_raw` so ordinary file arguments are never silently mapped (`/dev/null` stays literal).
-- `--install <dir>` creates real `.exe` entry points via same-volume hard links (copy fallback), refuses to overwrite existing files, and rolls back on partial failure.
-- Unknown flags and unsupported expressions fail fast with non-zero exit codes rather than silently doing partial work.
+The subshell itself writes to an ordinary anonymous pipe, and a pump thread copies data into the named pipe using overlapped I/O. That keeps overlapped handles away from child processes and lets the pump give up immediately if nobody ever opens the pipe — as in `echo <(true)`.
 
-## 4. Distribution, One-Command Installer & Agent Skill (`packages/`, `scripts/`, `skills/`)
+A substitution lives as long as the command that uses it. `>(cmd)` drains any buffered output before signalling EOF.
 
-To keep `bash.exe` completely free of embedded tools and implicit `PATH` mutation while still offering an out-of-the-box setup, installation is handled at the distribution layer:
+## Console and line editing
 
-- **Two parity installers**:
-  - `npx @rawbash/cli install` (`packages/rawbash` + static `@rawbash/win32-x64` optional dependency — zero `postinstall` network scripts);
-  - `scripts/install.ps1` (zero-dependency PowerShell installer downloading GitHub Release `.zip` with SHA-256 verification).
-- **Installed layout (`%LOCALAPPDATA%\rawbash\`)**:
-  - `bin\rawbash.exe`, `bin\bwtools.exe`, plus a same-volume hard-link `bin\bash.exe` (0 extra disk space). Because Windows searches Machine `PATH` before User `PATH`, `C:\Windows\System32\bash.exe` (WSL stub) shadows User `PATH` for `bash`; invoking `rawbash` always reaches the native shell without colliding with WSL or Git Bash.
-  - `tools\` populated by `bwtools.exe --install` (28 hard-linked `.exe` utilities).
-  - `install-manifest.json` recording installed paths and skill files so `uninstall` cleanly removes everything without residue.
-- **Lossless User `PATH` update**: reads and writes `HKCU:\Environment\Path` with `DoNotExpandEnvironmentNames` to preserve `REG_EXPAND_SZ` and `%...%` variables, prepends `bin\` and appends `tools\` (keeping existing user tools higher priority), and broadcasts `WM_SETTINGCHANGE`.
-- **Global Agent Skill (`skills/rawbash/SKILL.md`)**: installed to `%USERPROFILE%\.agents\skills\rawbash\SKILL.md` plus auto-detected existing agent home directories (`.claude`, `.codex`, `.cursor`, `.gemini\antigravity`, `.gemini\config`) without creating unused directories.
-- **Node.js / TypeScript SDK (`packages/rawbash`)**: exposes `bashPath`, `bwtoolsPath`, `skillPath`, `ensureToolsDir()`, and `createShellEnv()` so Agent harnesses can spawn native `bash.exe` with `bwtools` appended only to the child process `PATH`.
+The interactive loop switches the console between editing mode and normal mode once per prompt, not once per child process. In editing mode it reads raw key events with `ReadConsoleInputW` (handling surrogate pairs, Alt+Numpad input, and ConPTY quirks) and enables VT output. Because `stdout` and `stderr` often share one console buffer, both modes are captured before either is changed, and restored in reverse order.
 
-## 5. Verification Matrix
+Prompt escapes like `\w` and `\u` strip control characters, so a directory name can't inject terminal escape sequences.
 
-- **macOS / Linux (`RAWBASH_ENABLE_ASAN=ON`)**: 19 C unit/CLI test targets covering base structures, Win32 codec algorithms, POSIX PAL, lexer/parser, expander, line editor, runtime, CLI builtins, and all 28 `bwtools` commands; plus `difftest_gnu_bash` (82 differential cases, registered when GNU Bash 5+ is present on `PATH`, verified against GNU Bash 5.2). Run `ctest --test-dir build-host -N` to confirm `difftest_gnu_bash` is registered.
-- **Windows (`windows-latest` CI — MSVC + MinGW UCRT64)**: native unit suites, `tests/win32/test_win32_e2e.c` (ConPTY, Job Object tree kill, probe E2E), and automated PE import-table whitelist enforcement (`kernel32.dll`, `advapi32.dll`, `msvcrt.dll`, `ucrtbase.dll`, `api-ms-win-crt-*.dll`).
+## Expansion, paths, and environment
+
+Expansion follows Bash's order: braces, tilde, then parameters, arithmetic, and command and process substitution left to right, followed by word splitting, globbing, and quote removal.
+
+The current directory is tracked per shell context rather than through `SetCurrentDirectoryW`, which is process-wide and unsafe with threaded subshells. Long paths are converted to the `\\?\` form automatically. Arguments are otherwise never rewritten; the only special case is a redirection target that expands to exactly `/dev/null`, which maps to `NUL`.
+
+Variable names are case-sensitive inside the shell, as in Bash. On startup, Windows' `Path` is imported as `PATH`, and `HOME` and `TMPDIR` are filled in from `USERPROFILE` and `TEMP` if unset. When building a child's environment block, rawbash removes case-insensitive duplicates and keeps the hidden `=C:` drive entries.
+
+All I/O is binary. `\r` is preserved unless you enable `shopt -s igncr`.
+
+## The utilities
+
+`bwtools.exe` implements 28 commands with familiar Unix interfaces on top of the same platform layer the shell uses. It doesn't link against the shell's parser or runtime.
+
+`bwtools --install <dir>` creates one `.exe` per command, using hard links when possible. It won't overwrite existing files and rolls back if anything fails partway. Unknown options are errors rather than being silently ignored.
+
+## Distribution
+
+Installation lives outside the shell, so `bash.exe` stays free of side effects.
+
+There are two installers that do the same thing:
+
+- `npx @rawbash/cli install`. The binaries ship inside the `@rawbash/win32-x64` package, so nothing is downloaded at install time.
+- `scripts/install.ps1`, which fetches the release zip from GitHub and verifies its SHA-256.
+
+Both place files under `%LOCALAPPDATA%\rawbash`:
+
+- `bin\rawbash.exe` and `bin\bwtools.exe`, plus `bin\bash.exe` as a hard link to `rawbash.exe`. The `rawbash` name exists because `System32\bash.exe` (the WSL launcher) is on the system `PATH`, which Windows searches before the user `PATH`.
+- `tools\` with the 28 utilities.
+- `install-manifest.json`, which records what was installed so `uninstall` can remove it cleanly.
+
+The user `PATH` is edited in the registry directly, preserving `REG_EXPAND_SZ` and any `%VAR%` references. `bin` is prepended and `tools` is appended, so existing tools keep priority.
+
+The agent skill is written to `~/.agents/skills/rawbash/` and to any existing `.claude`, `.codex`, `.cursor`, or `.gemini` directories. Directories for agents you don't use aren't created.
+
+## Testing
+
+On macOS and Linux, the engine and utilities build against `src/pal/host_posix/` and run under AddressSanitizer and UBSan. That covers the base library, parser, expander, line editor, runtime, builtins, and all 28 utilities. When GNU Bash 5 is on `PATH`, 82 differential tests also run.
+
+On Windows, CI builds with both MSVC and MinGW, runs the same unit tests, and runs `tests/win32/test_win32_e2e.c` for ConPTY, Job Object, named pipe, and NTFS behavior. It also checks that the release binaries import only `KERNEL32`, `ADVAPI32`, and the UCRT.
