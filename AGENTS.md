@@ -17,7 +17,8 @@
 - `src/expand/`：左到右交错展开（参数/算术/命令替换同阶段求值）、`$((...))`、Glob、子集 ERE
 - `src/runtime/`：`ShellContext`、变量/作用域/数组、虚拟 FD 表、`ExecFlow`、混合管道、`trap`
 - `src/builtins/`：GNU Bash 内建命令（一律读写 `ctx->fds`，禁用全局 `printf`/`stdout`）
-- `src/lineedit/`：极简宽字符控制台行输入与基础历史
+- `src/lineedit/`：原生按键控制台行输入、Emacs 快捷键、历史搜索与 Tab 补全
+- `tools/bwtools/`：独立可解耦的 28 命令单文件 POSIX 工具包（仅依赖 `base`/`pal`/`pattern`）
 - `tests/`：`probe/`（原生测试探针）、`unit/`（C 单元测试）、`difftest/`（GNU Bash 5.2 差分测试）、`win32/`（真机专项测试）
 
 ## 3. 常用构建与验证命令
@@ -43,4 +44,4 @@
 - 编译器警告视为错误：C11 标准，开启 `-Wall -Wextra -Wpedantic`（MSVC `/W4`），零编译警告；
 - 所有 C 文件采用 LF 行尾、UTF-8 无 BOM、4 空格缩进；
 - 禁止在 Codex 子任务内执行 `git commit` / `git push`；临时编译产物放 `/tmp/bash-win-*` 或项目外并在验证后清理；
-- 详见 `docs/spec-v1.md` 中冻结的 6 项 P0 语义契约与已声明平台差异。
+- 详见 `docs/design.md` 中的核心语义契约与已声明平台差异，以及 `docs/reference.md` 中的命令与快捷键清单。
