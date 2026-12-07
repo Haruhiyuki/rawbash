@@ -400,6 +400,70 @@ ptrdiff_t bw_fd_read(BwFd *f, void *buf, size_t n, int *out_err)
     }
     err(out_err, 0); return (ptrdiff_t)got;
 }
+ptrdiff_t bw_fd_read_timeout(BwFd *f, void *buf, size_t n, uint64_t timeout_ms, int *out_err)
+{
+    if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
+    BwCancelToken *cancel = thread_cancel();
+    if (bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); return -2; }
+    DWORD type = GetFileType(f->h);
+    if (type == FILE_TYPE_DISK || type == FILE_TYPE_UNKNOWN || (type == FILE_TYPE_CHAR && !bw_fd_is_tty(f))) {
+        if (!n) { err(out_err, 0); return 1; }
+        return bw_fd_read(f, buf, n, out_err);
+    }
+    ULONGLONG start = GetTickCount64();
+    if (type == FILE_TYPE_PIPE) {
+        for (;;) {
+            if (bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); return -2; }
+            DWORD avail = 0;
+            if (!PeekNamedPipe(f->h, NULL, 0, NULL, &avail, NULL)) {
+                DWORD e = GetLastError();
+                if (e == ERROR_BROKEN_PIPE || e == ERROR_PIPE_NOT_CONNECTED) {
+                    err(out_err, 0); return !n ? 1 : 0;
+                }
+                err(out_err, winerr(e)); return -1;
+            }
+            if (avail > 0) {
+                if (!n) { err(out_err, 0); return 1; }
+                return bw_fd_read(f, buf, n, out_err);
+            }
+            ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= timeout_ms) { err(out_err, ETIMEDOUT); return -3; }
+            ULONGLONG rem = timeout_ms - elapsed;
+            DWORD slice = rem > 10 ? 10 : (DWORD)rem;
+            if (cancel) {
+                if (WaitForSingleObject(cancel->event, slice) == WAIT_OBJECT_0) {
+                    err(out_err, ECANCELED); return -2;
+                }
+            } else Sleep(slice);
+        }
+    }
+    /* Console TTY */
+    for (;;) {
+        if (bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); return -2; }
+        ULONGLONG elapsed = GetTickCount64() - start;
+        DWORD rem = elapsed >= timeout_ms ? 0 :
+            (timeout_ms - elapsed > (uint64_t)(INFINITE - 1) ? (INFINITE - 1) : (DWORD)(timeout_ms - elapsed));
+        HANDLE hs[2] = {f->h, cancel ? cancel->event : NULL};
+        DWORD count = cancel ? 2 : 1;
+        DWORD w = WaitForMultipleObjects(count, hs, FALSE, rem);
+        if (w == WAIT_TIMEOUT) { err(out_err, ETIMEDOUT); return -3; }
+        if (w == WAIT_OBJECT_0 + 1 || bw_cancel_is_set(cancel)) { err(out_err, ECANCELED); return -2; }
+        if (w != WAIT_OBJECT_0) { err(out_err, winerr(GetLastError())); return -1; }
+        INPUT_RECORD rec = {0};
+        DWORD got = 0;
+        if (!PeekConsoleInputW(f->h, &rec, 1, &got)) { err(out_err, winerr(GetLastError())); return -1; }
+        if (!got) {
+            if (GetTickCount64() - start >= timeout_ms) { err(out_err, ETIMEDOUT); return -3; }
+            continue;
+        }
+        if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) {
+            (void)ReadConsoleInputW(f->h, &rec, 1, &got);
+            continue;
+        }
+        if (!n) { err(out_err, 0); return 1; }
+        return bw_fd_read(f, buf, n, out_err);
+    }
+}
 ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
 {
     if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
@@ -1081,6 +1145,65 @@ bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *o
         if (ok && out_copied) *out_copied = true;
     }
     free(src); free(dst);
+    err(out_err, ok ? 0 : winerr(e));
+    return ok != FALSE;
+}
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+bool bw_pal_link(const char *cwd, const char *target, const char *link_path, bool symbolic, bool force, int *out_err)
+{
+    if (!target || !*target || !link_path || !*link_path) { err(out_err, EINVAL); return false; }
+    wchar_t *dst = wide_path(cwd, link_path, out_err);
+    if (!dst) return false;
+    if (force) {
+        DWORD attr = GetFileAttributesW(dst);
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            BOOL rm_ok = (attr & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(dst) : DeleteFileW(dst);
+            if (!rm_ok && (attr & FILE_ATTRIBUTE_READONLY)) {
+                (void)SetFileAttributesW(dst, attr & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+                rm_ok = (attr & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(dst) : DeleteFileW(dst);
+            }
+            if (!rm_ok) {
+                DWORD e = GetLastError();
+                free(dst); err(out_err, winerr(e)); return false;
+            }
+        }
+    }
+    if (!symbolic) {
+        wchar_t *src = wide_path(cwd, target, out_err);
+        if (!src) { free(dst); return false; }
+        BOOL ok = CreateHardLinkW(dst, src, NULL);
+        DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+        free(src); free(dst);
+        err(out_err, ok ? 0 : winerr(e));
+        return ok != FALSE;
+    }
+    BwStrBuf resolved = {0}, parent = {0};
+    bool is_dir = false;
+    if (bw_pal_resolve_path(cwd, link_path, &resolved)) {
+        const char *slash = strrchr(resolved.data, '\\');
+        const char *fslash = strrchr(resolved.data, '/');
+        if (fslash && (!slash || fslash > slash)) slash = fslash;
+        if (slash && slash > resolved.data && bw_sb_append(&parent, resolved.data, (size_t)(slash - resolved.data))) {
+            BwStat st = {0};
+            if (bw_pal_stat(parent.data, target, true, &st) && st.exists && st.is_dir) is_dir = true;
+        }
+    }
+    bw_sb_destroy(&resolved); bw_sb_destroy(&parent);
+    uint16_t *wtarget = NULL; size_t wlen = 0;
+    if (!bw_utf8_to_utf16(target, strlen(target), &wtarget, &wlen)) {
+        free(dst); err(out_err, ENOMEM); return false;
+    }
+    for (size_t i = 0; i < wlen; ++i) if (wtarget[i] == L'/') wtarget[i] = L'\\';
+    DWORD flags = (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    BOOLEAN ok = CreateSymbolicLinkW(dst, (const wchar_t *)wtarget, flags);
+    DWORD e = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok && e == ERROR_INVALID_PARAMETER) {
+        ok = CreateSymbolicLinkW(dst, (const wchar_t *)wtarget, is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0u);
+        e = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    free(wtarget); free(dst);
     err(out_err, ok ? 0 : winerr(e));
     return ok != FALSE;
 }

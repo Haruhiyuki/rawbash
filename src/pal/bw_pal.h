@@ -13,6 +13,8 @@ BwFd *bw_fd_open_raw(const char *cwd, const char *path, BwOpenMode mode, int *ou
 BwFd *bw_fd_temp_readonly(const void *data, size_t len, int *out_err);
 bool bw_fd_pipe(BwFd **out_read, BwFd **out_write, int *out_err);
 ptrdiff_t bw_fd_read(BwFd *fd, void *buf, size_t len, int *out_err);
+/* 带超时读取：>0 字节数，0 EOF，-3 超时 (ETIMEDOUT)，-2 取消，-1 错误；len==0 时仅探测是否可读（就绪返回 1）。 */
+ptrdiff_t bw_fd_read_timeout(BwFd *fd, void *buf, size_t len, uint64_t timeout_ms, int *out_err);
 ptrdiff_t bw_fd_write(BwFd *fd, const void *buf, size_t len, int *out_err);
 bool bw_fd_is_tty(const BwFd *fd);
 bool bw_fd_truncate(BwFd *fd, int *out_err);
@@ -98,6 +100,8 @@ bool bw_pal_sleep_ms(uint64_t ms, BwCancelToken *cancel);
 bool bw_pal_self_exe(BwStrBuf *out);
 /* 同卷优先硬链接，不支持时降级为复制；绝不覆盖已有目标。 */
 bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *out_copied, int *out_err);
+/* 创建硬链接或符号链接；force=true 时允许覆盖已有目标文件/链接。 */
+bool bw_pal_link(const char *cwd, const char *target, const char *link_path, bool symbolic, bool force, int *out_err);
 typedef bool (*BwDirCallback)(const char *name, bool is_dir, void *userdata);
 bool bw_pal_readdir(const char *cwd, const char *dir_path, BwDirCallback cb, void *userdata);
 bool bw_pal_default_path(BwStrBuf *out);

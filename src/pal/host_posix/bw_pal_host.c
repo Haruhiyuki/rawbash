@@ -307,6 +307,67 @@ ptrdiff_t bw_fd_read(BwFd *f, void *buf, size_t n, int *out_err)
         err(out_err, r < 0 ? errno : 0); return r;
     }
 }
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+ptrdiff_t bw_fd_read_timeout(BwFd *f, void *buf, size_t n, uint64_t timeout_ms, int *out_err)
+{
+    if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
+    BwCancelToken *current_cancel = thread_cancel();
+    if (bw_cancel_is_set(current_cancel)) { err(out_err, ECANCELED); return -2; }
+    uint64_t start = mono_ms();
+    for (;;) {
+        if (bw_cancel_is_set(current_cancel)) { err(out_err, ECANCELED); return -2; }
+        uint64_t elapsed = mono_ms() - start;
+        int rem = 0;
+        if (elapsed < timeout_ms) {
+            uint64_t diff = timeout_ms - elapsed;
+            rem = diff > (uint64_t)INT_MAX ? INT_MAX : (int)diff;
+        }
+        int rc = 0;
+#ifdef __APPLE__
+        if (f->fifo) {
+            int cfd = current_cancel ? current_cancel->rd : -1;
+            int max = f->fd > cfd ? f->fd : cfd;
+            uint32_t local[FD_SETSIZE / 32];
+            size_t words = (size_t)max / 32 + 1;
+            uint32_t *bits = words <= sizeof(local)/sizeof(*local) ? local : calloc(words, sizeof(*bits));
+            if (!bits) { err(out_err, ENOMEM); return -1; }
+            memset(bits, 0, words * sizeof(*bits));
+            bits[(size_t)f->fd / 32] |= UINT32_C(1) << (f->fd % 32);
+            if (cfd >= 0) bits[(size_t)cfd / 32] |= UINT32_C(1) << (cfd % 32);
+            struct timeval tv = {rem / 1000, (rem % 1000) * 1000};
+            rc = select(max + 1, (fd_set *)(void *)bits, NULL, NULL, &tv);
+            if (bits != local) free(bits);
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc < 0) { err(out_err, errno); return -1; }
+            if (bw_cancel_is_set(current_cancel)) { err(out_err, ECANCELED); return -2; }
+            if (rc == 0) {
+                if (elapsed >= timeout_ms) { err(out_err, ETIMEDOUT); return -3; }
+                continue;
+            }
+        } else
+#endif
+        {
+            struct pollfd p[2] = {{f->fd, POLLIN, 0}, {current_cancel ? current_cancel->rd : -1, POLLIN, 0}};
+            rc = poll(p, 2, rem);
+            if (rc < 0 && errno == EINTR) continue;
+            if (rc < 0) { err(out_err, errno); return -1; }
+            if (bw_cancel_is_set(current_cancel) || p[1].revents) { err(out_err, ECANCELED); return -2; }
+            if (rc == 0) {
+                if (elapsed >= timeout_ms) { err(out_err, ETIMEDOUT); return -3; }
+                continue;
+            }
+        }
+        if (!n) { err(out_err, 0); return 1; }
+        ssize_t r = read(f->fd, buf, n);
+        if (r < 0 && errno == EINTR) continue;
+        err(out_err, r < 0 ? errno : 0); return r;
+    }
+}
 ptrdiff_t bw_fd_write(BwFd *f, const void *buf, size_t n, int *out_err)
 {
     if (!f || n > PTRDIFF_MAX) { err(out_err, EINVAL); return -1; }
@@ -856,6 +917,24 @@ bool bw_pal_hardlink_or_copy(const char *src_path, const char *dst_path, bool *o
     if (!ok) unlink(dst_path);
     else if (out_copied) *out_copied = true;
     err(out_err, e); return ok;
+}
+bool bw_pal_link(const char *cwd, const char *target, const char *link_path, bool symbolic, bool force, int *out_err)
+{
+    if (!target || !*target || !link_path || !*link_path) { err(out_err, EINVAL); return false; }
+    BwStrBuf dst = {0}, src = {0};
+    if (!bw_pal_resolve_path(cwd, link_path, &dst)) { err(out_err, EINVAL); return false; }
+    if (!symbolic && !bw_pal_resolve_path(cwd, target, &src)) {
+        bw_sb_destroy(&dst); err(out_err, EINVAL); return false;
+    }
+    if (force) {
+        if (unlink(dst.data) != 0 && errno != ENOENT) {
+            int e = errno; bw_sb_destroy(&dst); bw_sb_destroy(&src); err(out_err, e); return false;
+        }
+    }
+    int rc = symbolic ? symlink(target, dst.data) : link(src.data, dst.data);
+    int e = rc == 0 ? 0 : errno;
+    bw_sb_destroy(&dst); bw_sb_destroy(&src);
+    err(out_err, e); return rc == 0;
 }
 bool bw_pal_readdir(const char *cwd, const char *path, BwDirCallback cb, void *ud)
 {

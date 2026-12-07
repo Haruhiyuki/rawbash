@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rawbash VERSION 0.1.0 LANGUAGES C)
+project(rawbash VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -13,6 +13,7 @@ if(MSVC)
 endif()
 
 add_library(bashwin_warnings INTERFACE)
+target_compile_definitions(bashwin_warnings INTERFACE RAWBASH_VERSION="${PROJECT_VERSION}")
 if(MSVC)
     target_compile_options(bashwin_warnings INTERFACE /W4 /WX /utf-8 /D_CRT_SECURE_NO_WARNINGS)
 else()
