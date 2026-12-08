@@ -992,6 +992,46 @@ bool bw_pal_touch_time(const char *cwd, const char *path, int *out_err)
 bool bw_pal_temp_dir(BwStrBuf *out)
 {
     bw_sb_clear(out);
+    SetLastError(ERROR_SUCCESS);
+    DWORD size = GetEnvironmentVariableW(L"TMPDIR", NULL, 0);
+    if (!size && GetLastError() != ERROR_SUCCESS && GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+        return false;
+    while (size) {
+        wchar_t *value = calloc(size, sizeof(*value));
+        if (!value) return false;
+        SetLastError(ERROR_SUCCESS);
+        DWORD len = GetEnvironmentVariableW(L"TMPDIR", value, size);
+        DWORD error = GetLastError();
+        if (len && len < size) {
+            BwStrBuf raw, cwd;
+            bw_sb_init(&raw);
+            bw_sb_init(&cwd);
+            bool ok = utf8(value, len, &raw);
+            free(value);
+            if (ok) {
+                bool is_abs = (raw.len >= 3 && raw.data[1] == ':' &&
+                               (raw.data[2] == '\\' || raw.data[2] == '/')) ||
+                              (raw.len >= 2 && (raw.data[0] == '\\' || raw.data[0] == '/') &&
+                               (raw.data[1] == '\\' || raw.data[1] == '/'));
+                if (is_abs) {
+                    ok = bw_sb_append(out, raw.data, raw.len);
+                } else {
+                    ok = bw_pal_getcwd(&cwd) &&
+                         bw_win_resolve_path(cwd.data, raw.data, false, out) == BW_CODEC_OK;
+                }
+            }
+            bw_sb_destroy(&raw);
+            bw_sb_destroy(&cwd);
+            return ok;
+        }
+        free(value);
+        if (!len) {
+            if (error != ERROR_SUCCESS && error != ERROR_ENVVAR_NOT_FOUND) return false;
+            break;
+        }
+        /* 环境值可能在查询长度后增长，按新长度重新读取。 */
+        size = len;
+    }
     wchar_t buf[MAX_PATH + 2];
     DWORD n = GetTempPathW(MAX_PATH + 2, buf);
     if (!n || n >= MAX_PATH + 2) return false;

@@ -29,6 +29,28 @@ static void save_fd(BwShell *sh, int fd, BwFd **saved, bool *changed)
 {
     if (!changed[fd]) { saved[fd] = bw_fd_retain(sh->fds[fd]); changed[fd] = true; }
 }
+#ifdef _WIN32
+/* -1 表示普通路径，BW_MAX_FDS 表示数字合法但超出 FD 表范围。 */
+static int redir_alias_fd(const char *path)
+{
+    if (!strcmp(path, "/dev/stdin")) return 0;
+    if (!strcmp(path, "/dev/stdout")) return 1;
+    if (!strcmp(path, "/dev/stderr")) return 2;
+    if (strncmp(path, "/dev/fd/", 8)) return -1;
+    path += 8;
+    if (!*path) return -1;
+    int fd = 0;
+    for (; *path; ++path) {
+        if (*path < '0' || *path > '9') return -1;
+        /* 饱和后继续验证剩余字符，避免溢出及误判近似路径。 */
+        if (fd < BW_MAX_FDS) {
+            fd = fd * 10 + (*path - '0');
+            if (fd >= BW_MAX_FDS) fd = BW_MAX_FDS;
+        }
+    }
+    return fd;
+}
+#endif
 bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *changed)
 {
     for (size_t i = 0; i < node->redir_count; ++i) {
@@ -76,7 +98,17 @@ bool bw_apply_redirs(BwShell *sh, const BwNode *node, BwFd **saved, bool *change
             if (sh->opts.noclobber && (r->kind == BW_REDIR_OUT || r->kind == BW_REDIR_BOTH))
                 mode = BW_OPEN_WRITE_EXCL;
             int err=0;
-            BwFd *f = ok ? bw_fd_open(sh->cwd, path, mode, &err) : NULL;
+            BwFd *f;
+#ifdef _WIN32
+            int src_fd = redir_alias_fd(path);
+            if (src_fd >= 0) {
+                f = bw_fd_retain(bw_ctx_get_fd(sh, src_fd));
+                if (!f) err = EBADF;
+            } else
+#endif
+            {
+                f = bw_fd_open(sh->cwd, path, mode, &err);
+            }
             if (!f) {
                 bw_ctx_printf_fd(sh,2,"%s: %s\n",path,strerror(err?err:EIO));
                 bw_sb_destroy(&target);

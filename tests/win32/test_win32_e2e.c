@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,12 +58,10 @@ static int path_for(wchar_t *path, const wchar_t *name)
     return 1;
 }
 
-static int read_bytes(const wchar_t *name, Bytes *bytes)
+static int read_path_bytes(const wchar_t *path, Bytes *bytes)
 {
-    wchar_t path[MAX_PATH];
     bytes->length = 0;
     bytes->bytes[0] = 0;
-    if (!path_for(path, name)) return 0;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return 0;
@@ -74,6 +73,12 @@ static int read_bytes(const wchar_t *name, Bytes *bytes)
     bytes->length = got;
     bytes->bytes[got] = 0;
     return ok != FALSE;
+}
+
+static int read_bytes(const wchar_t *name, Bytes *bytes)
+{
+    wchar_t path[MAX_PATH];
+    return path_for(path, name) && read_path_bytes(path, bytes);
 }
 
 static int same(const Bytes *bytes, const char *expected)
@@ -230,6 +235,18 @@ static void test_argv(void)
            "ARG[5]=2f6170692f7631\nARG_TEXT[5]=/api/v1\n"
            "ARG[6]=e4b8ade69687\nARG_TEXT[6]=\xe4\xb8\xad\xe6\x96\x87\n"
            "ARG[7]=2f6465762f6e756c6c\nARG_TEXT[7]=/dev/null\n", "");
+    expect("字面路径和参数保持原始字节",
+           L"\"$BW_TEST_PROBE\" --dump-args /tmp/x /c /c/Users/x /F /api/v1 /dev/null /dev/stderr /dev/fd/3",
+           0,
+           "ARGC=8\n"
+           "ARG[0]=2f746d702f78\nARG_TEXT[0]=/tmp/x\n"
+           "ARG[1]=2f63\nARG_TEXT[1]=/c\n"
+           "ARG[2]=2f632f55736572732f78\nARG_TEXT[2]=/c/Users/x\n"
+           "ARG[3]=2f46\nARG_TEXT[3]=/F\n"
+           "ARG[4]=2f6170692f7631\nARG_TEXT[4]=/api/v1\n"
+           "ARG[5]=2f6465762f6e756c6c\nARG_TEXT[5]=/dev/null\n"
+           "ARG[6]=2f6465762f737464657272\nARG_TEXT[6]=/dev/stderr\n"
+           "ARG[7]=2f6465762f66642f33\nARG_TEXT[7]=/dev/fd/3\n", "");
 }
 
 static void test_environment(void)
@@ -289,6 +306,116 @@ static void test_redirections(void)
     expect("持久高位虚拟 FD",
            L"exec 3>out; printf 'fd\\n' >&3; exec 3>&-; "
            L"\"$BW_TEST_PROBE\" --echo-stdin <out", 0, "fd\n", "");
+}
+
+static void test_fd_aliases(void)
+{
+    expect("标准流别名及自引用",
+           L"printf 'input\\n' >out; \"$BW_TEST_PROBE\" --echo-stdin <out </dev/stdin >/dev/stdout; "
+           L"echo error >/dev/stderr; echo self 2>/dev/stderr >&2; echo zero >/dev/fd/001",
+           0, "input\nzero\n", "error\nself\n");
+    expect("按顺序解析当前 FD",
+           L"echo first 2>alias.err 1>/dev/stderr; echo second 1>/dev/stderr 2>out; "
+           L"\"$BW_TEST_PROBE\" --echo-stdin <alias.err",
+           0, "first\n", "second\n");
+    expect("双流、追加、读写及强制覆盖别名",
+           L"{ echo one; echo two >&2; } &>/dev/stderr; "
+           L"{ echo three; echo four >&2; } &>>/dev/stdout; "
+           L"echo five >>/dev/stderr; echo six 1<>/dev/stdout; echo seven >|/dev/stdout",
+           0, "three\nfour\nsix\nseven\n", "one\ntwo\nfive\n");
+    expect("noclobber 允许 FD 别名",
+           L"set -C; echo out >/dev/stdout; echo err >/dev/stderr",
+           0, "out\n", "err\n");
+    expect("高位 FD 边界及持久化外部进程标准输出",
+           L"exec 63>out; echo high >/dev/fd/63; exec 63>&-; "
+           L"exec 3>alias.err; \"$BW_TEST_PROBE\" --write-bytes 3 65 >/dev/fd/3; "
+           L"printf B >&3; exec 3>&-; "
+           L"\"$BW_TEST_PROBE\" --echo-stdin <out; \"$BW_TEST_PROBE\" --echo-stdin <alias.err",
+           0, "high\nAAAB", "");
+    expect("已有文件共享偏移和访问模式",
+           L"printf abcdefgh >out; exec 3<>out; printf X >&3; printf Y >/dev/fd/3; "
+           L"printf Z >>/dev/fd/3; exec 3>&-; \"$BW_TEST_PROBE\" --echo-stdin <out",
+           0, "XYZdefgh", "");
+    expect("管道 FD 别名及时传递 EOF",
+           L"\"$BW_TEST_PROBE\" --write-bytes 4 65 >/dev/stdout | "
+           L"\"$BW_TEST_PROBE\" --echo-stdin </dev/stdin >/dev/stdout",
+           0, "AAAA", "");
+
+    wchar_t root[MAX_PATH] = {0};
+    if (workspace[0] && workspace[1] == L':' && (workspace[2] == L'\\' || workspace[2] == L'/')) {
+        root[0] = workspace[0];
+        root[1] = L':';
+        root[2] = L'\\';
+        root[3] = 0;
+    } else if ((workspace[0] == L'\\' || workspace[0] == L'/') &&
+               (workspace[1] == L'\\' || workspace[1] == L'/')) {
+        const wchar_t *p = workspace + 2;
+        while (*p && *p != L'\\' && *p != L'/') ++p;
+        if (*p) ++p;
+        while (*p && *p != L'\\' && *p != L'/') ++p;
+        size_t rlen = (size_t)(p - workspace);
+        if (rlen + 2 >= COUNT(root)) { report("取得工作区根", 0); return; }
+        memcpy(root, workspace, rlen * sizeof(wchar_t));
+        root[rlen] = L'\\';
+        root[rlen + 1] = 0;
+    } else {
+        report("取得工作区根", 0);
+        return;
+    }
+    const struct { const wchar_t *path; const char *text; } invalid[] = {
+        {L"/dev/fd/3", "/dev/fd/3"},
+        {L"/dev/fd/63", "/dev/fd/63"},
+        {L"/dev/fd/64", "/dev/fd/64"},
+        {L"/dev/fd/9999999999999999999999999", "/dev/fd/9999999999999999999999999"},
+        {L"/dev/stdout", "/dev/stdout"}
+    };
+    for (size_t i = 0; i < COUNT(invalid); ++i) {
+        wchar_t script[256], disk_path[MAX_PATH];
+        char expected[256];
+        int ok = swprintf(disk_path, COUNT(disk_path), L"%ls%ls", root, invalid[i].path + 1) > 0;
+        for (wchar_t *p = disk_path; ok && *p; ++p) if (*p == L'/') *p = L'\\';
+        DWORD before = ok ? GetFileAttributesW(disk_path) : INVALID_FILE_ATTRIBUTES;
+        /* 使用只读重定向验证 EBADF，避免回归时污染真实盘符或共享根。 */
+        ok = ok && swprintf(script, COUNT(script),
+                          L"exec 3>&- 63>&-; : 1>&- <%ls", invalid[i].path) > 0 &&
+            snprintf(expected, COUNT(expected), "%s: %s\n", invalid[i].text, strerror(EBADF)) > 0;
+        if (ok) {
+            expect("关闭或越界 FD 返回 EBADF", script, 1, "", expected);
+            report("无 FD 别名磁盘文件创建", GetFileAttributesW(disk_path) == before);
+        }
+        else report("构造 EBADF 测试", 0);
+    }
+    char diagnostic[256];
+    snprintf(diagnostic, COUNT(diagnostic), "/dev/fd/3: %s\n", strerror(EBADF));
+    Result r = {0};
+    int ok = run_shell(L"exec 3>&-; echo BAD >out 2>alias.err >/dev/fd/3; "
+                       L"test $? -ne 0 || exit 42; echo restored; echo restored-err >&2",
+                       5000, &r) && r.status == 0 &&
+             same(&r.out, "restored\n") && same(&r.err, "restored-err\n");
+    Bytes contents = {0};
+    ok = ok && read_bytes(L"out", &contents) && same(&contents, "") &&
+         read_bytes(L"alias.err", &contents) && same(&contents, diagnostic);
+    report("失败诊断进入当前 FD 2，随后恢复标准流", ok);
+
+    /* 只读比较卷根实际路径，近似拼写无需在宿主卷根创建测试文件。 */
+    const wchar_t *near_misses[] = {
+        L"/DEV/STDERR", L"/dev/stderr/", L"/dev/fd/+1", L"/dev/fd/-1",
+        L"/dev/fd/", L"/dev/fd/1/x", L"/dev/fd/999999999999999999999x"
+    };
+    for (size_t i = 0; i < COUNT(near_misses); ++i) {
+        wchar_t script[MAX_PATH + 128];
+        Result ordinary = {0};
+        ok = swprintf(script, COUNT(script), L": <%ls", near_misses[i]) > 0 &&
+             run_shell(script, 5000, &r) &&
+             swprintf(script, COUNT(script), L": <'%ls%ls'", root, near_misses[i] + 1) > 0 &&
+             run_shell(script, 5000, &ordinary) && r.status == ordinary.status &&
+             r.out.length == 0 && ordinary.out.length == 0;
+        const char *first = strstr(r.err.bytes, ": ");
+        const char *second = strstr(ordinary.err.bytes, ": ");
+        ok = ok && ((first && second && !strcmp(first, second)) ||
+                    (!r.err.length && !ordinary.err.length));
+        report("近似别名按普通路径打开", ok);
+    }
 }
 
 static void test_batch(void)
@@ -583,6 +710,109 @@ static int save_env(const wchar_t *name, wchar_t **value)
     return 1;
 }
 
+/* 由独立的 Win32 测试进程打开 Shell 写入的路径，核对文件身份及内容。 */
+static void expect_temp_path(const char *name, const wchar_t *script,
+                             const wchar_t *parent, const wchar_t *prefix)
+{
+    Result r = {0};
+    wchar_t printed[1024] = {0}, absolute[1024] = {0}, expected[1024] = {0};
+    int ok = run_shell(script, 5000, &r) && r.status == 0 && !r.err.length &&
+        r.out.length > 1 && r.out.bytes[r.out.length - 1] == '\n' &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, r.out.bytes,
+                            (int)r.out.length - 1, printed, (int)COUNT(printed) - 1) > 0;
+    if (ok) {
+        if (parent) {
+            size_t n = wcslen(parent);
+            ok = swprintf(expected, COUNT(expected), L"%ls%ls%ls", parent,
+                          n && parent[n - 1] == L'\\' ? L"" : L"\\", prefix) > 0 &&
+                swprintf(absolute, COUNT(absolute), L"%ls", printed) > 0;
+        } else {
+            ok = swprintf(expected, COUNT(expected), L"%ls", prefix) > 0 &&
+                swprintf(absolute, COUNT(absolute), L"%ls\\%ls", workspace, printed) > 0;
+        }
+    }
+    size_t n = wcslen(expected);
+    Bytes file = {0};
+    ok = ok && !wcsncmp(printed, expected, n) && wcslen(printed) > n &&
+        !wcspbrk(printed + n, L"\\/\r\n") &&
+        read_path_bytes(absolute, &file) && same(&file, "payload");
+    if (absolute[0]) DeleteFileW(absolute);
+    if (!ok) show_result(name, &r);
+    report(name, ok);
+}
+
+static void test_tmpdir(void)
+{
+    const wchar_t *names[] = {L"TMPDIR", L"TEMP", L"TMP"};
+    wchar_t *saved[COUNT(names)] = {0};
+    size_t saved_count = 0;
+    for (; saved_count < COUNT(names); ++saved_count)
+        if (!save_env(names[saved_count], &saved[saved_count])) break;
+
+    wchar_t explicit_dir[MAX_PATH], temp[MAX_PATH], tmp[MAX_PATH], unicode[MAX_PATH], missing[MAX_PATH];
+    int ok = saved_count == COUNT(names) &&
+        path_for(explicit_dir, L"pe-tmpdir") && CreateDirectoryW(explicit_dir, NULL) &&
+        path_for(temp, L"pe-temp") && CreateDirectoryW(temp, NULL) &&
+        path_for(tmp, L"pe-tmp") && CreateDirectoryW(tmp, NULL) &&
+        path_for(unicode, L"pe-中文 空格") && CreateDirectoryW(unicode, NULL) &&
+        path_for(missing, L"pe-missing") &&
+        (!saved[0] || SetEnvironmentVariableW(L"TMPDIR", NULL)) &&
+        SetEnvironmentVariableW(L"TmpDir", explicit_dir) &&
+        SetEnvironmentVariableW(L"TEMP", temp) && SetEnvironmentVariableW(L"TMP", tmp);
+    const wchar_t *create = L"p=$(\"$BW_TEST_TOOLS\" mktemp) || exit 41; "
+                            L"test -f \"$p\" || exit 43; "
+                            L"printf payload >\"$p\" || exit 42; printf '%s\\n' \"$p\"";
+    if (report("mktemp 独立临时目录测试环境", ok)) {
+        expect_temp_path("混合大小写 TmpDir 优先于 TEMP 和 TMP", create, explicit_dir, L"tmp.");
+        wchar_t expected_wide[MAX_PATH + 32];
+        char expected[4 * MAX_PATH + 128];
+        ok = swprintf(expected_wide, COUNT(expected_wide), L"ENV:TMPDIR=%ls\n", explicit_dir) > 0 &&
+            WideCharToMultiByte(CP_UTF8, 0, expected_wide, -1, expected, (int)COUNT(expected), NULL, NULL) > 0;
+        if (ok) expect("原生子进程继承 TMPDIR",
+                       L"\"$BW_TEST_PROBE\" --dump-env TMPDIR", 0, expected, "");
+        else report("构造 TMPDIR 继承断言", 0);
+        expect_temp_path("mktemp -p 优先于 TMPDIR",
+                         L"p=$(\"$BW_TEST_TOOLS\" mktemp -p \"$TEMP\") || exit 41; "
+                         L"test -f \"$p\" || exit 43; "
+                         L"printf payload >\"$p\" || exit 42; printf '%s\\n' \"$p\"", temp, L"tmp.");
+        expect_temp_path("相对模板在工作目录创建",
+                         L"p=$(\"$BW_TEST_TOOLS\" mktemp pe-relative.XXXXXX) || exit 41; "
+                         L"test -f \"$p\" || exit 43; "
+                         L"printf payload >\"$p\" || exit 42; printf '%s\\n' \"$p\"", NULL, L"pe-relative.");
+        expect_temp_path("相对 TMPDIR 解析为绝对路径创建",
+                         L"export TMPDIR='.'; p=$(\"$BW_TEST_TOOLS\" mktemp) || exit 41; "
+                         L"test -f \"$p\" || exit 43; "
+                         L"printf payload >\"$p\" || exit 42; printf '%s\\n' \"$p\"", workspace, L"tmp.");
+        expect_temp_path("空 TMPDIR 回退 GetTempPathW 的 TMP",
+                         L"export TMPDIR=''; p=$(\"$BW_TEST_TOOLS\" mktemp) || exit 41; "
+                         L"test -f \"$p\" || exit 43; "
+                         L"printf payload >\"$p\" || exit 42; printf '%s\\n' \"$p\"", tmp, L"tmp.");
+        if (report("仅保留 TMP", SetEnvironmentVariableW(L"TMPDIR", NULL) &&
+                                 SetEnvironmentVariableW(L"TEMP", NULL))) {
+            expect_temp_path("仅 TMP 时成功创建", create, tmp, L"tmp.");
+        }
+        if (report("设置 Unicode TMPDIR", SetEnvironmentVariableW(L"TMPDIR", unicode))) {
+            expect_temp_path("Unicode 临时目录及 -t",
+                             L"p=$(\"$BW_TEST_TOOLS\" mktemp -t test.XXXXXX) || exit 41; "
+                             L"test -f \"$p\" || exit 43; "
+                             L"printf payload >\"$p\" || exit 42; printf '%s\\n' \"$p\"", unicode, L"test.");
+        }
+        if (report("设置不存在的 TMPDIR", SetEnvironmentVariableW(L"TMPDIR", missing))) {
+            Result r = {0};
+            ok = run_shell(L"\"$BW_TEST_TOOLS\" mktemp", 5000, &r) &&
+                r.status != 0 && !r.out.length && r.err.length > 0;
+            if (!ok) show_result("无效 TMPDIR", &r);
+            report("无效 TMPDIR 创建失败", ok);
+            expect("无效 TMPDIR -q 静默失败", L"\"$BW_TEST_TOOLS\" mktemp -q", 1, "", "");
+            report("没有创建不存在的 TMPDIR", GetFileAttributesW(missing) == INVALID_FILE_ATTRIBUTES);
+        }
+    }
+    for (size_t i = 0; i < saved_count; ++i) {
+        SetEnvironmentVariableW(names[i], saved[i]);
+        free(saved[i]);
+    }
+}
+
 static int expect_tool_paths(const wchar_t *option, const wchar_t *dir)
 {
     Result r = {0};
@@ -862,10 +1092,31 @@ static int setup(void)
 static void cleanup(void)
 {
     const wchar_t *names[] = {L"stdout.bin", L"stderr.bin", L"out", L"ok.cmd",
-                              L"cmd-ran", L"grandchild.pid", L".bash_history"};
+                              L"cmd-ran", L"grandchild.pid", L".bash_history", L"alias.err"};
     for (size_t i = 0; i < COUNT(names); ++i) {
         wchar_t path[MAX_PATH];
         if (path_for(path, names[i])) DeleteFileW(path);
+    }
+    /* mktemp 名称随机，清理本测试专属目录及相对模板产生的文件。 */
+    const wchar_t *dirs[] = {L"pe-tmpdir", L"pe-temp", L"pe-tmp", L"pe-中文 空格", L"pe-missing"};
+    for (size_t i = 0; i <= COUNT(dirs); ++i) {
+        wchar_t dir[MAX_PATH], pattern[MAX_PATH], file[MAX_PATH];
+        if (i < COUNT(dirs)) {
+            if (!path_for(dir, dirs[i])) continue;
+        } else wcscpy(dir, workspace);
+        if (swprintf(pattern, COUNT(pattern), L"%ls\\%ls", dir,
+                     i < COUNT(dirs) ? L"*" : L"pe-relative.*") <= 0) continue;
+        WIN32_FIND_DATAW item;
+        HANDLE search = FindFirstFileW(pattern, &item);
+        if (search != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                    swprintf(file, COUNT(file), L"%ls\\%ls", dir, item.cFileName) > 0)
+                    DeleteFileW(file);
+            } while (FindNextFileW(search, &item));
+            FindClose(search);
+        }
+        if (i < COUNT(dirs)) RemoveDirectoryW(dir);
     }
     if (!RemoveDirectoryW(workspace)) report("清理临时目录", win_error("RemoveDirectoryW"));
 }
@@ -876,11 +1127,13 @@ int main(void)
     test_argv();
     test_environment();
     test_redirections();
+    test_fd_aliases();
     test_batch();
     test_job();
     test_pipeline();
     test_conpty();
     test_bwtools();
+    test_tmpdir();
     test_ntfs_rm_and_procsub();
     cleanup();
     printf("Win32 E2E FAIL=%u\n", failures);
