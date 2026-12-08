@@ -2,76 +2,73 @@
 
 [English](README.md) | 简体中文
 
-一个用 C11 从零写成的 Windows 版 Bash 5.2 兼容 Shell。它直接运行在 Win32 之上，不需要 WSL、Cygwin 或 MSYS2，整个程序只有一个约 346 KB 的可执行文件。
+一个用 C11 从零写成的 Windows 原生 Bash 5.2 兼容 Shell。它直接运行在 Win32 之上，不需要 WSL、Cygwin 或 MSYS2，整个程序只有一个约 354 KB 的可执行文件。
 
-另附一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`awk`、`sed`、`diff`、`sha256sum`、`timeout` 等 36 个常用 Unix 命令打包进一个约 289 KB 的程序里。
+另附一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`awk`、`sed`、`diff`、`sha256sum`、`timeout` 等 36 个常用 Unix 命令打包进一个约 289 KB 的单文件里。
 
 ```powershell
-rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
+rawbash --tools-first -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
 ```
 
 ## 为什么做 rawbash
 
-在 Windows 上用 Bash，通常要么装一套 POSIX 模拟环境（Git Bash、MSYS2、Cygwin），要么跑一个 Linux 虚拟机（WSL）。rawbash 换了个思路：语法是 Bash，操作的却是普通的 Windows 进程、路径和文件。
+在 Windows 上用 Bash，通常要么装一套 POSIX 模拟环境（Git Bash、MSYS2、Cygwin），要么跑一个 Linux 虚拟机（WSL）。rawbash 换了个思路：语法是 Bash，直接操作的却是普通的 Windows 进程、路径和文件。
 
-- **路径原样传递。** `/F`、`/c`、`/api/v1` 会按你写的样子交给程序，没有 `/c/Users/...` 这类虚拟挂载；Shell 重定向支持 `/dev/null`、`/dev/stdin`、`/dev/stdout`、`/dev/stderr` 和 `/dev/fd/N`。临时文件建议用 `mktemp` 或 `"${TMPDIR:?}"`，拼接 `PATH` 使用分号（`export PATH="$PWD/bin${PATH:+;$PATH}"`）。
-- **不留孤儿进程。** Shell 启动的所有进程都放在同一个 Job Object 里，退出 Shell 或取消命令时，整棵进程树会一起结束。
-- **UTF-8 与二进制安全。** 管道和重定向直接使用原生句柄，输出不会被代码页或 CRT 文本模式改动。
+- **零路径改写。** `/F`、`/c`、`/api/v1` 会原封不动传给程序，没有 `/c/Users/...` 这类虚拟挂载；Shell 重定向支持 `/dev/null`、`/dev/stdin`、`/dev/stdout`、`/dev/stderr` 和 `/dev/fd/N`。临时文件建议用 `mktemp` 或 `"${TMPDIR:?}"`，拼接 `PATH` 使用分号（`export PATH="$PWD/bin${PATH:+;$PATH}"`）。
+- **原生兼容 Windows 工具与 POSIX 脚本。** `npm`、`npx` 等无后缀命令自动优先命中同目录 `.exe`/`.cmd` 入口；带 `#!/bin/sh`、`#!/bin/bash` 或 `#!/usr/bin/env <prog>` 的独立脚本（如 `./scripts/verify.sh`）可直接运行，不会误触发 WSL 的 `System32\bash.exe`。
+- **不留孤儿进程。** Shell 启动的所有子进程都纳入同一个 Windows Job Object（`KILL_ON_JOB_CLOSE`），退出 Shell 或超时取消时，整棵进程树会被干净回收。
+- **UTF-8 与二进制安全。** 管道和重定向直接使用原生 Win32 句柄，输出不会被控制台代码页或 CRT 文本模式破坏。
 - **小巧、独立。** 两个程序都只依赖系统 DLL（`KERNEL32`、`ADVAPI32` 和 UCRT）。
 
-它最初是为 AI 编程助手和自动化脚本设计的，日常当交互式 Shell 用也同样顺手。
+它最初是为 AI 编程助手和自动化流水线设计的，日常当交互式 Shell 用也同样顺手。
 
 ## 安装
 
 ```powershell
-# 使用 WinGet（安装 rawbash 与 bwtools）
-winget install rawbash
-
-# 或使用 npm（同时展开 36 个独立工具、rawbash-mcp、rawbash-upgrade 与 Agent Skill）
+# 使用 npm（安装 rawbash、36 个独立工具、rawbash-mcp、rawbash-upgrade 与 Agent Skill）
 npx @rawbash/cli install
-```
 
-没有 Node.js 或 WinGet 的话：
-
-```powershell
+# 没有 Node.js 时直接使用 PowerShell
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 ```
 
 安装程序会把所有文件放到 `%LOCALAPPDATA%\rawbash`，加入用户 `PATH`，并配置好 Agent Skill（见下文）。重新打开终端，输入 `rawbash` 即可。
 
-工具包默认追加在 `PATH` 末尾，所以你已经装好的 `git`、`rg`、GNU coreutils 等仍然优先。需要让 POSIX 版 `find`/`sort`/`timeout` 压过 Windows `System32` 同名命令时，加 `--tools-first` 参数（或设 `RAWBASH_TOOLS_PRECEDENCE=before-system32`）即可。
+36 个工具默认追加在 `PATH` **末尾**，你已安装的 `git`、`rg`、GNU coreutils 等仍保持优先。需要让 POSIX 版 `find`/`sort`/`timeout` 压过 Windows `System32` 同名命令（同时保留用户工具靠前）时，加 `--tools-first` 参数（或设 `RAWBASH_TOOLS_PRECEDENCE=before-system32`）即可。
 
 ```powershell
-npx @rawbash/cli upgrade     # 原地升级（也可直接运行 `rawbash-upgrade` 或 `winget upgrade rawbash`）
+npx @rawbash/cli upgrade     # 原地升级（也可直接运行 `rawbash-upgrade`）
 npx @rawbash/cli doctor      # 检查安装状态与新版本
 npx @rawbash/cli uninstall   # 卸载，并清理 PATH
 ```
 
 交互终端启动时会读取本地缓存给出新版本提示（`bash.exe` 自身零网络请求、不影响启动速度；设置 `RAWBASH_NO_UPDATE_CHECK=1` 可关闭提示）。
 
-不想安装的话，也可以从 [Releases](https://github.com/Haruhiyuki/rawbash/releases) 下载压缩包，解压后直接运行 `bash.exe`。
+不想安装的话，也可以从 [Releases](https://github.com/Haruhiyuki/rawbash/releases) 下载压缩包，解压后直接运行 `rawbash.exe` / `bash.exe`。
 
-> **为什么命令叫 `rawbash` 而不是 `bash`？** Windows 自带一个 `System32\bash.exe`（WSL 启动器），它在 `PATH` 里排得更靠前。安装程序也会在 `rawbash.exe` 旁边放一个 `bash.exe`，方便那些按这个名字调用的脚本。
+> **为什么命令叫 `rawbash` 而不是 `bash`？** Windows 自带一个 `System32\bash.exe`（WSL 启动器），它在 `PATH` 里排得更靠前。安装程序也会在 `rawbash.exe` 旁边放一个 `bash.exe`，方便脚本与子进程按 `bash` 名字调用。
 
-### 给 AI 编程助手用
+## 给 AI 编程助手用
 
-安装程序会把一份简短的 `SKILL.md` 写到 `~/.agents/skills/rawbash/`，如果本机有 `.claude`、`.codex`、`.cursor` 或 `.gemini` 目录也会一并写入。它告诉 Agent 本机装了 rawbash，以及它和 Git Bash 的主要区别：路径是原生的，后台进程会随 Shell 一起结束。
+rawbash 提供三种接入方式，可按场景选用：
 
-`@rawbash/cli` 还内置了一个零第三方依赖的 stdio MCP Server，只暴露一个干净的 `bash` 工具（完全绕开 PowerShell 5.1 的引号与编码问题，按需启动、不常驻后台）。安装后直接把 MCP 客户端指向 `rawbash-mcp` 即可：
+1. **CLI + Agent Skill**（*支持 Skill 的 Codex / Claude Code / Cursor / Gemini 长任务 Token 成本最低*）：安装程序会自动把简短的 `SKILL.md` 写入 `~/.agents/skills/rawbash/`（以及本机已存在的 `.claude`、`.codex`、`.cursor`、`.gemini`），说明原生路径、`--tools-first` 与 PowerShell 5.1 UTF-8 管道用法。
+2. **MCP Server（`rawbash-mcp`）**（*速度最快、无需配置 Skill、彻底绕开 PowerShell 引号转义*）：零第三方依赖的 stdio MCP Server，只暴露一个 `bash` 工具，按需启动、不常驻后台：
 
 ```json
 {
   "mcpServers": {
     "rawbash": {
-      "command": "rawbash-mcp"
+      "command": "rawbash-mcp",
+      "args": ["--tools-first"]
     }
   }
 }
 ```
 
-（未提前安装也可以直接用 `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp"]`。）
+未提前安装也可以直接按需拉起：`"command": "npx", "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]`。
 
-如果要在自己的 Agent 或 Electron 应用里嵌入 rawbash（详见 [docs/embedding.md](docs/embedding.md)）：
+3. **嵌入式 Node.js SDK（`@rawbash/cli`）**（*适合自研 Agent 与 Electron 应用，详见 [docs/embedding.md](docs/embedding.md)*）：
 
 ```ts
 import { exec } from '@rawbash/cli';
@@ -83,17 +80,32 @@ const res = await exec('find src -name "*.ts" | sort', {
 });
 ```
 
-`exec()` 默认开启环境变量白名单隔离（防止宿主 API Key 泄漏）、原子化 SDK 工具缓存、流式输出回调、`AbortSignal` 取消与 Electron `app.asar.unpacked` 路径解析；同时也导出底层 `bashPath` 与 `createShellEnv()`。
+`exec()` 默认开启环境变量白名单隔离（防止宿主 API Key 泄漏）、原子化内容哈希 SDK 工具缓存、流式输出回调、`AbortSignal` 取消与 Electron `app.asar.unpacked` 路径解析；同时也导出底层 `bashPath` 与 `createShellEnv()`。
 
 ## Windows 11 实测基准
+
+### 启动与管道微基准
 
 在 Windows 11（`NT 10.0.26300`）上运行 [`benchmarks/bench.ps1`](benchmarks/bench.ps1)（每项 30 轮）：
 
 | Shell | 冷启动（`true`，中位数） | 200 行管道（`wc -l`，中位数） | 体积 |
 |---|---:|---:|---:|
-| **rawbash** | **6.87 ms** | **23.72 ms** | **346 KB**（+ 289 KB `bwtools`） |
+| **rawbash** | **6.87 ms** | **23.72 ms** | **354 KB**（+ 289 KB `bwtools`） |
 | Git Bash (MSYS2) | 41.55 ms（慢 6.0 倍） | 76.29 ms（慢 3.2 倍） | 约 300+ MB 安装 |
 | Windows PowerShell 5.1 | 173.05 ms（慢 25.2 倍） | 231.65 ms（慢 9.8 倍） | 系统自带 |
+
+### 多步 Coding Agent 实战对比
+
+在 Windows 11 上用 Codex CLI（`0.174.0`）执行同一项 16 文件工程长任务（4 处多模块 Bug 修复 + UTF-8 无 BOM/LF lint、跨中文与空格目录配置迁移、150 行日志错误统计与 Top-3 慢请求聚合、配置 diff、严格参数 `npm test -- --filter "order pipeline" --strict` 与 `./scripts/verify.sh`）：
+
+| 使用方式 | 步数（报错） | 总耗时 | Input Tokens（非缓存） | Output Tokens |
+|---|---:|---:|---:|---:|
+| **`rawbash` CLI + `SKILL.md`** | **5**（0） | 80.1 s | **163,150**（**17,230**） | **2,146** |
+| **`rawbash-mcp --tools-first`（无 Skill）** | **5**（0） | **79.1 s** | 183,724（29,740） | 2,720 |
+| Windows PowerShell 5.1 | 6（1） | 117.1 s | 210,279（19,943） | 3,732 |
+| `rawbash` CLI（无 Skill / 无 MCP） | 12（2） | 108.6 s | 349,898（40,906） | 2,689 |
+
+> 仅执行 1–3 步简单本地命令（无 `.sh` 脚本与 `--` 参数透传）时，原生 PowerShell 省去首轮读 Skill 的开销，输入 Token 可更少；进入多步工程任务后，`rawbash`（Skill 或 MCP 模式）快约 32%、输出 Token 减少 27–42%，并彻底避开 PowerShell 静默吞 `--` 参数和默认写 BOM/CRLF 的坑。
 
 ## 功能
 

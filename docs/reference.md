@@ -81,7 +81,7 @@ npx @rawbash/cli path      [--from <dir>]
 npx @rawbash/cli skill-path
 ```
 
-The default location is `%LOCALAPPDATA%\rawbash`. Installed users can also run `rawbash-upgrade` (with `--check` or `--force`) directly, or `winget upgrade rawbash` if installed via WinGet. Set `RAWBASH_NO_UPDATE_CHECK=1` to silence interactive update hints.
+The default location is `%LOCALAPPDATA%\rawbash`. Installed users can also run `rawbash-upgrade` (with `--check` or `--force`) directly. Set `RAWBASH_NO_UPDATE_CHECK=1` to silence interactive update hints.
 
 ### PowerShell
 
