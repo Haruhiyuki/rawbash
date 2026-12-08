@@ -1,6 +1,6 @@
 {
   "name": "@rawbash/cli",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "One-command installer, zero-dependency MCP server, and Node.js SDK for rawbash (native Windows GNU Bash 5.2 + 36 bwtools utilities + Agent Skill).",
   "type": "module",
   "license": "MIT",
@@ -27,7 +27,7 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@rawbash/win32-x64": "0.3.0"
+    "@rawbash/win32-x64": "0.3.1"
   },
   "engines": {
     "node": ">=18"

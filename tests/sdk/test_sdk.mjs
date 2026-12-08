@@ -424,7 +424,7 @@ await test('MCP server: initialize, tools/call, unknown cancel ignored, and conc
 
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
     const initResp = await waitFor(1);
-    assert.equal(initResp.result.serverInfo.version, '0.3.0');
+    assert.equal(initResp.result.serverInfo.version, '0.3.1');
 
     // Unknown cancel ID must be ignored without blocking future reuse of same ID or crashing.
     send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 999 } });

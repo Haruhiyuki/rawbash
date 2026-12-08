@@ -263,6 +263,16 @@ static void test_environment(void)
     SetEnvironmentVariableW(L"PATH", NULL);
     if (old_path) SetEnvironmentVariableW(L"Path", old_path);
     free(old_path);
+    if (SetEnvironmentVariableW(L"=ExitCode", L"00000000") &&
+        SetEnvironmentVariableW(L"=ExitCodeAscii", L"00000000") &&
+        SetEnvironmentVariableW(L"=::", L"::\\")) {
+        expect("兼容 cmd.exe 隐藏环境变量 =ExitCode",
+               L"\"$BW_TEST_PROBE\" --dump-env BW_E2E_INHERITED",
+               0, "ENV:BW_E2E_INHERITED=inherited\n", "");
+    } else report("设置 cmd.exe 隐藏环境变量", win_error("SetEnvironmentVariableW"));
+    SetEnvironmentVariableW(L"=ExitCode", NULL);
+    SetEnvironmentVariableW(L"=ExitCodeAscii", NULL);
+    SetEnvironmentVariableW(L"=::", NULL);
 }
 
 static void test_redirections(void)

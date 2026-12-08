@@ -5,7 +5,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { exec, DEFAULT_MAX_OUTPUT_BYTES } from './exec.js';
 
-const SERVER_INFO = { name: 'rawbash', version: '0.3.0' };
+const SERVER_INFO = { name: 'rawbash', version: '0.3.1' };
 const DEFAULT_PROTOCOL = '2024-11-05';
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 const DEFAULT_TIMEOUT_MS = 120_000;

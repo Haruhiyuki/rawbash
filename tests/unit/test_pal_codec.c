@@ -60,11 +60,12 @@ static void env_tests(void)
 {
     const BwEnvKV env[] = {
         {"z", 1, "last", 4}, {"Path", 4, "old", 3}, {"=C:", 3, "C:\\foo", 6},
+        {"=ExitCode", 9, "00000000", 8}, {"=::", 3, "::\\", 3},
         {"PATH", 4, "new", 3}, {"a", 1, "", 0}, {"é", 2, "旧", 3}, {"É", 2, "新", 3}
     };
     uint16_t *w; size_t n;
     assert(bw_win_build_env_block(env, sizeof(env)/sizeof(env[0]), &w, &n) == BW_CODEC_OK);
-    const char *expected[] = {"=C:=C:\\foo", "a=", "PATH=new", "z=last", "É=新"};
+    const char *expected[] = {"=::=::\\", "=C:=C:\\foo", "=ExitCode=00000000", "a=", "PATH=new", "z=last", "É=新"};
     size_t off = 0;
     for (size_t i = 0; i < sizeof(expected)/sizeof(expected[0]); i++) {
         size_t j = off; while (j < n && w[j]) j++;
@@ -74,6 +75,8 @@ static void env_tests(void)
     assert(bw_win_build_env_block(NULL, 0, &w, &n) == BW_CODEC_OK && n == 2 && !w[0] && !w[1]); free(w);
     const BwEnvKV bad[] = {{"bad=name", 8, "", 0}};
     assert(bw_win_build_env_block(bad, 1, &w, &n) == BW_CODEC_ERR_INVALID);
+    const BwEnvKV lone_eq[] = {{"=", 1, "x", 1}};
+    assert(bw_win_build_env_block(lone_eq, 1, &w, &n) == BW_CODEC_ERR_INVALID);
     const BwEnvKV nul[] = {{"a", 1, "x\0y", 3}};
     assert(bw_win_build_env_block(nul, 1, &w, &n) == BW_CODEC_ERR_INVALID);
 }

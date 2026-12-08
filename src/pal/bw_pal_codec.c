@@ -165,8 +165,7 @@ BwCodecStatus bw_win_build_env_block(const BwEnvKV *items, size_t count, uint16_
         if (!v->name_len || !valid_utf8(v->name, v->name_len) ||
             !valid_utf8(v->value, v->value_len) ||
             memchr(v->name + 1, '=', v->name_len - 1) ||
-            (v->name[0] == '=' && !(v->name_len == 3 && v->name[2] == ':' &&
-              ((v->name[1] >= 'A' && v->name[1] <= 'Z') || (v->name[1] >= 'a' && v->name[1] <= 'z'))))) {
+            (v->name[0] == '=' && v->name_len < 2)) {
             rc = BW_CODEC_ERR_INVALID; goto done;
         }
         e[i].index = i;

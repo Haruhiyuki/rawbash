@@ -1348,7 +1348,7 @@ void bw_pal_iter_host_env(BwEnvIterFn cb, void *ud)
     BwStrBuf name, value; bw_sb_init(&name); bw_sb_init(&value);
     for (wchar_t *p = block; *p; p += wcslen(p)+1) {
         wchar_t *eq = wcschr(p+(*p == L'='), L'=');
-        if (!eq || eq == p) continue;
+        if (!eq || eq == p || (*p == L'=' && eq == p+1)) continue;
         if (!utf8(p, (size_t)(eq-p), &name) || !utf8(eq+1, wcslen(eq+1), &value)) break;
         const char *key = name.data;
         if (CompareStringOrdinal(p, (int)(eq-p), L"PATH", 4, TRUE) == CSTR_EQUAL) key = "PATH";
