@@ -1,59 +1,64 @@
 # rawbash
 
-English | [简体中文](README.zh-CN.md)
+[![npm](https://img.shields.io/npm/v/@rawbash/cli?label=npm)](https://www.npmjs.com/package/@rawbash/cli)
+[![CI](https://github.com/Haruhiyuki/rawbash/actions/workflows/ci.yml/badge.svg)](https://github.com/Haruhiyuki/rawbash/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/Haruhiyuki/rawbash/blob/main/LICENSE)
+
+English | [简体中文](https://github.com/Haruhiyuki/rawbash/blob/main/README.zh-CN.md)
 
 A Bash 5.2–compatible shell for Windows, written from scratch in C11. It runs directly on Win32 — no WSL, Cygwin, or MSYS2 — and ships as a single ~354 KB executable.
 
 An optional companion, `bwtools.exe`, bundles 36 common Unix utilities (`ls`, `grep`, `find`, `awk`, `sed`, `diff`, `sha256sum`, `timeout`, …) into one ~289 KB binary.
 
 ```powershell
-rawbash --tools-first -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
+rawbash --tools-first -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
 ```
-
-## Why rawbash
-
-Bash on Windows usually means either emulating a POSIX system (Git Bash, MSYS2, Cygwin) or running Linux in a VM (WSL). rawbash takes a different route: it speaks Bash, but works directly with ordinary Windows processes, paths, and files.
-
-- **Zero path rewriting.** `/F`, `/c`, and `/api/v1` reach programs exactly as typed — no `/c/Users/...` mount table. Shell redirections support `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N`; use `mktemp` or `"${TMPDIR:?}"` for temp files and `;` for `PATH` (`export PATH="$PWD/bin${PATH:+;$PATH}"`).
-- **Native Windows + POSIX interop.** Bare commands like `npm` or `npx` prefer sibling `.exe`/`.cmd` wrappers over POSIX shims, while standalone `./scripts/verify.sh` scripts with `#!/bin/sh`, `#!/bin/bash`, or `#!/usr/bin/env <prog>` execute natively without triggering WSL's `System32\bash.exe`.
-- **No orphaned processes.** Every child process joins a Windows Job Object (`KILL_ON_JOB_CLOSE`), so exiting the shell or timing out tears down the entire process tree cleanly.
-- **UTF-8 and binary-safe I/O.** Pipes and redirections use raw Win32 handles. Output is never mangled by console code pages or CRT text mode.
-- **Small and self-contained.** Both binaries depend only on system DLLs (`KERNEL32`, `ADVAPI32`, and the UCRT).
-
-Built for coding agents and CI/automation first, and equally comfortable as a daily interactive shell.
 
 ## Install
 
 ```powershell
-# With npm (installs rawbash, 36 standalone tools, rawbash-mcp, rawbash-upgrade & Agent Skill)
+# With Node.js 18+ (also installs the MCP server and the upgrade helper)
 npx @rawbash/cli install
 
-# Or without Node.js (PowerShell)
+# Without Node.js
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 ```
 
-This installs under `%LOCALAPPDATA%\rawbash`, adds it to your user `PATH`, and configures the Agent Skill (see below). Open a new terminal and run `rawbash`.
-
-By default, the 36 utilities are appended to the **end** of `PATH`, so tools you already have (`git`, `rg`, GNU coreutils) keep precedence. Pass `--tools-first` (or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) when you want POSIX `find`, `sort`, and `timeout` to win over Windows `System32` while keeping your own tools ahead.
+Both install to `%LOCALAPPDATA%\rawbash`, add it to your user `PATH`, and set up an agent skill (see [For coding agents](#for-coding-agents)). Open a new terminal and run `rawbash`.
 
 ```powershell
-npx @rawbash/cli upgrade     # upgrade in place (or run `rawbash-upgrade`)
-npx @rawbash/cli doctor      # check installation and updates
-npx @rawbash/cli uninstall   # remove it, including PATH entries
+npx @rawbash/cli upgrade     # or: rawbash-upgrade
+npx @rawbash/cli doctor      # check the installation and look for updates
+npx @rawbash/cli uninstall   # remove everything, including PATH entries
 ```
 
-Interactive sessions show a one-line notice when a newer release is cached (zero network overhead inside `bash.exe`; set `RAWBASH_NO_UPDATE_CHECK=1` to disable).
+Prefer not to install anything? Download the zip from [Releases](https://github.com/Haruhiyuki/rawbash/releases), unpack it anywhere, and run `bash.exe`.
 
-For portable use without installing, download the zip from [Releases](https://github.com/Haruhiyuki/rawbash/releases) and run `rawbash.exe` / `bash.exe` directly.
+> **Why `rawbash` and not `bash`?** Windows ships its own `System32\bash.exe` (the WSL launcher), and it comes earlier in `PATH`. The installer also puts a `bash.exe` next to `rawbash.exe` for scripts that call it by that name.
 
-> **Why `rawbash` and not `bash`?** Windows ships its own `System32\bash.exe` (the WSL launcher) earlier in `PATH`. The installer also places a `bash.exe` next to `rawbash.exe` for scripts and subshells that call `bash` directly.
+## Why rawbash
+
+Bash on Windows usually means either emulating a POSIX system (Git Bash, MSYS2, Cygwin) or running Linux in a VM (WSL). rawbash takes a different route: it speaks Bash, but works with ordinary Windows processes, paths, and files.
+
+- **Arguments are left alone.** `/F`, `/c`, and `/api/v1` reach programs exactly as you typed them. There is no `/c/Users/...` mount table to translate through.
+- **Windows tools and POSIX scripts both just work.** `npm`, `npx`, and other CLIs resolve to their `.cmd`/`.exe` wrappers. Scripts starting with `#!/bin/sh`, `#!/bin/bash`, or `#!/usr/bin/env node` run directly, without falling through to WSL.
+- **No orphaned processes.** Everything the shell starts runs inside a Job Object, so exiting the shell or hitting a timeout takes down the whole process tree.
+- **UTF-8 and binary-safe I/O.** Pipes and redirections use raw handles. Output is never mangled by code pages or CRT text mode.
+- **Small, fast, self-contained.** Both binaries depend only on system DLLs (`KERNEL32`, `ADVAPI32`, and the UCRT). Startup takes about 7 ms (see [Benchmarks](#benchmarks)).
+
+It was built with coding agents and automation in mind, and works just as well as an everyday interactive shell.
 
 ## For coding agents
 
-rawbash supports three integration modes depending on your setup:
+On Windows, coding agents usually fall back to PowerShell, where Bash habits break in quiet ways: nested quotes get mangled on the way to native programs, and `npm test -- --grep x` loses its `--` because `npm` resolves to `npm.ps1`. rawbash gives agents the shell they already know. There are three ways to connect it:
 
-1. **CLI + Agent Skill** *(lowest token cost on multi-step workflows with Codex / Claude Code / Cursor / Gemini)*: the installer writes a concise `SKILL.md` to `~/.agents/skills/rawbash/` (and `.claude`, `.codex`, `.cursor`, `.gemini` when present) covering native paths, `--tools-first`, and PowerShell 5.1 UTF-8 piping.
-2. **MCP Server (`rawbash-mcp`)** *(fastest, zero Skill required, bypasses PowerShell quoting completely)*: zero-dependency stdio MCP server exposing a single `bash` tool with no background daemon:
+| Option | Best for | Setup |
+|---|---|---|
+| **MCP server** | Any MCP client; no skill needed, never touches PowerShell quoting | Add `rawbash-mcp` to your MCP config (below) |
+| **Agent skill** | Agents that read skills (Codex, Claude Code, Cursor, Gemini) | Done by the installer |
+| **Node.js SDK** | Your own agent, IDE plugin, or Electron app | `npm install @rawbash/cli` |
+
+**MCP server.** `@rawbash/cli` ships a zero-dependency stdio server exposing one `bash` tool. It starts on demand and needs no background daemon:
 
 ```json
 {
@@ -66,9 +71,11 @@ rawbash supports three integration modes depending on your setup:
 }
 ```
 
-Or run on demand without prior install: `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]`.
+Without a prior install, use `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]`.
 
-3. **Embedded Node.js SDK (`@rawbash/cli`)** *(for custom agents and Electron apps; see [docs/embedding.md](docs/embedding.md))*:
+**Agent skill.** The installer writes a short `SKILL.md` to `~/.agents/skills/rawbash/`, plus `.claude`, `.codex`, `.cursor`, or `.gemini` if those exist. It tells agents that rawbash is available, how to call it from PowerShell, and where it differs from Git Bash.
+
+**Node.js SDK.** See [docs/embedding.md](https://github.com/Haruhiyuki/rawbash/blob/main/docs/embedding.md) for the full API, including Electron packaging.
 
 ```ts
 import { exec } from '@rawbash/cli';
@@ -80,52 +87,64 @@ const res = await exec('find src -name "*.ts" | sort', {
 });
 ```
 
-`exec()` defaults to `allowlist` environment isolation (keeping host API keys out of child processes), atomic content-hashed SDK tool caching, streaming callbacks, `AbortSignal` cancellation, and Electron `app.asar.unpacked` resolution. Low-level `bashPath` and `createShellEnv()` are also exported.
+`exec()` passes only an allowlist of environment variables by default, so API keys on the host don't leak into agent commands. It also supports streaming callbacks, `AbortSignal` cancellation, and output size limits, and cleans up the whole process tree on timeout.
 
-## Benchmarks (Windows 11)
+### About `--tools-first`
 
-### Microbenchmarks
+The 36 utilities are added to the **end** of `PATH`, so tools you already have (`git`, `rg`, GNU coreutils) keep winning. The catch is that Windows' own `find.exe`, `sort.exe`, and `timeout.exe` in `System32` win too. Pass `--tools-first` (or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) to move the utilities just ahead of `System32` while leaving your own tools in front. The examples above use it because agents almost always want the POSIX versions.
 
-Measured on Windows 11 (`NT 10.0.26300`) with [`benchmarks/bench.ps1`](benchmarks/bench.ps1) (30 iterations each):
+## Benchmarks
 
-| Shell | Startup (`true`, median) | 200-line pipeline (`wc -l`, median) | Binary size |
+Measured on Windows 11 (`NT 10.0.26300`) with [`benchmarks/bench.ps1`](https://github.com/Haruhiyuki/rawbash/blob/main/benchmarks/bench.ps1), 30 iterations each:
+
+| Shell | Startup (`true`, median) | 200-line pipeline (`wc -l`, median) | Size |
 |---|---:|---:|---:|
 | **rawbash** | **6.87 ms** | **23.72 ms** | **354 KB** (+ 289 KB `bwtools`) |
-| Git Bash (MSYS2) | 41.55 ms (6.0x slower) | 76.29 ms (3.2x slower) | ~300+ MB install |
-| Windows PowerShell 5.1 | 173.05 ms (25.2x slower) | 231.65 ms (9.8x slower) | OS built-in |
+| Git Bash (MSYS2) | 41.55 ms (6.0× slower) | 76.29 ms (3.2× slower) | ~300+ MB install |
+| Windows PowerShell 5.1 | 173.05 ms (25.2× slower) | 231.65 ms (9.8× slower) | built in |
 
-### Multi-step Coding Agent benchmark
+We also gave Codex CLI the same multi-step engineering task (fix four bugs, migrate a config key across Chinese and space-containing paths, summarize logs, pass lint, tests, and a verify script) under each setup. All four runs completed the task:
 
-Measured on Windows 11 with Codex CLI (`0.174.0`) on the same 16-file repo task (4 multi-module bug fixes with UTF-8 no-BOM/LF lint, cross-directory migration across Chinese and spaced paths, 150-line log analytics, config diff, strict `npm test -- --filter "order pipeline" --strict`, and `./scripts/verify.sh`):
-
-| Mode | Steps (errors) | Wall time | Input tokens (uncached) | Output tokens |
+| Agent setup | Tool calls (failed) | Wall time | Input tokens | Output tokens |
 |---|---:|---:|---:|---:|
-| **`rawbash` CLI + `SKILL.md`** | **5** (0) | 80.1 s | **163,150** (**17,230**) | **2,146** |
-| **`rawbash-mcp --tools-first` (no Skill)** | **5** (0) | **79.1 s** | 183,724 (29,740) | 2,720 |
-| Windows PowerShell 5.1 | 6 (1) | 117.1 s | 210,279 (19,943) | 3,732 |
-| `rawbash` CLI (no Skill, no MCP) | 12 (2) | 108.6 s | 349,898 (40,906) | 2,689 |
+| rawbash + skill | 5 (0) | 80 s | 163 K | 2.1 K |
+| rawbash MCP, no skill | 5 (0) | 79 s | 184 K | 2.7 K |
+| PowerShell only | 6 (1) | 117 s | 210 K | 3.7 K |
+| rawbash on `PATH`, no skill or MCP | 12 (2) | 109 s | 350 K | 2.7 K |
 
-> For trivial 1–3 step local commands without `.sh` scripts or `--` argument forwarding, native PowerShell can use fewer input tokens by avoiding the initial Skill read. On multi-step engineering tasks, `rawbash` via Skill or MCP is ~32% faster, cuts output tokens by 27–42%, and avoids PowerShell's `--` parameter swallowing and default BOM/CRLF pitfalls.
+These are single runs, so treat them as indicative rather than precise. For very short tasks (one or two commands), PowerShell alone can be cheaper because there's no skill to read first. Setup, task details, and caveats are in [docs/agent-benchmark.md](https://github.com/Haruhiyuki/rawbash/blob/main/docs/agent-benchmark.md).
 
 ## What's supported
 
 - **Language:** pipelines (`|` and `|&`) with `PIPESTATUS` and `pipefail`, compound commands, functions, indexed and associative arrays, parameter expansion, arithmetic, brace expansion, globbing (`globstar`, `nullglob`, `dotglob`, `nocaseglob`), `[[ ... =~ ... ]]`, here-docs, `trap`, `set`, and `shopt`.
 - **Process substitution:** `<(cmd)` and `>(cmd)`, backed by per-user named pipes.
 - **Jobs:** `&`, `jobs`, `wait`, and `kill`.
-- **Interactive use:** Emacs-style line editing, persistent cross-session history (`$HISTFILE`, `↑`/`↓`, `Ctrl+R`), Tab completion with automatic path quoting for spaces, Windows Terminal `OSC 9;9` directory sync, CJK and emoji cursor movement, and suggestions for mistyped commands.
+- **Interactive use:** Emacs-style line editing, persistent history (`$HISTFILE`, `↑`/`↓`, `Ctrl+R`), Tab completion that quotes paths with spaces, Windows Terminal `OSC 9;9` directory sync, correct cursor movement over CJK and emoji, and suggestions for mistyped commands.
 - **44 builtins** (including `mapfile`/`readarray`, `getopts`, `pushd`/`popd`/`dirs`, `read -t`, `printf '%q'`) and **36 utilities** (including `awk`, `timeout`, `date`, `stat`, `base64`, `sha256sum`, `which`, `ln`), each with `--help`.
 
-The full list of builtins, utilities, and key bindings is in [docs/reference.md](docs/reference.md).
+The full list of builtins, utilities, options, and key bindings is in [docs/reference.md](https://github.com/Haruhiyuki/rawbash/blob/main/docs/reference.md).
 
-## Differences from Bash on Linux
+## Differences from Bash on Linux and Git Bash
 
-Where Windows and POSIX disagree, rawbash follows Windows:
+Where Windows and POSIX disagree, rawbash follows Windows.
+
+**Paths and environment**
+
+- There are no `/c/...` mount paths. Use relative paths or native ones such as `C:/Users/me` (forward slashes avoid backslash escaping).
+- `/tmp` isn't special; it's just `\tmp` on the current drive. Use `mktemp` or `"$TMPDIR"`, which rawbash sets from `TEMP`.
+- Redirections understand `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N`. Passing those paths as plain file arguments (`cat /dev/null`) does not work.
+- `PATH` entries are separated by `;`, not `:` — for example, `export PATH="$PWD/bin${PATH:+;$PATH}"`.
+
+**Processes**
 
 - There's no `Ctrl+Z`, `fg`, or `bg`. Windows has no equivalent of terminal job suspension.
 - Background processes end when the shell exits.
 - File descriptors 3 and up work inside the shell (`exec 3>file`), but aren't passed on to external programs.
-- Arguments to `.bat` and `.cmd` files can't contain characters that `cmd.exe` would reinterpret, such as `%`, `^`, `&`, or `|`.
 - `<(cmd)` only lives as long as the command that uses it.
+- Arguments to `.bat` and `.cmd` files can't contain characters that `cmd.exe` would reinterpret, such as `%`, `^`, `&`, or `|`.
+
+**Text**
+
 - Windows tools usually end lines with `\r\n`. Run `shopt -s igncr` to drop the `\r` when reading their output with `$(...)` or `read`.
 
 ## Building
@@ -155,7 +174,7 @@ On macOS and Linux the engine and utilities run against a POSIX backend, so most
 
 If GNU Bash 5 is on your `PATH`, the test suite also runs 88+ differential tests that compare rawbash's output with real Bash. macOS ships Bash 3.2, so run `brew install bash` first.
 
-For a tour of the internals, see [docs/design.md](docs/design.md).
+For a tour of the internals, see [docs/design.md](https://github.com/Haruhiyuki/rawbash/blob/main/docs/design.md).
 
 ## Project layout
 
@@ -177,4 +196,4 @@ tests/         Unit, differential, and Windows end-to-end tests
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/Haruhiyuki/rawbash/blob/main/LICENSE)
