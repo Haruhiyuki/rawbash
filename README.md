@@ -1,8 +1,10 @@
 # rawbash
 
-[![npm](https://img.shields.io/npm/v/@rawbash/cli?label=npm)](https://www.npmjs.com/package/@rawbash/cli)
-[![CI](https://github.com/Haruhiyuki/rawbash/actions/workflows/ci.yml/badge.svg)](https://github.com/Haruhiyuki/rawbash/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/Haruhiyuki/rawbash/blob/main/LICENSE)
+<p>
+  <a href="https://www.npmjs.com/package/@rawbash/cli"><img src="https://img.shields.io/npm/v/@rawbash/cli?label=npm" alt="npm" height="20"></a>
+  <a href="https://github.com/Haruhiyuki/rawbash/actions/workflows/ci.yml"><img src="https://github.com/Haruhiyuki/rawbash/actions/workflows/ci.yml/badge.svg" alt="CI" height="20"></a>
+  <a href="https://github.com/Haruhiyuki/rawbash/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" height="20"></a>
+</p>
 
 English | [简体中文](https://github.com/Haruhiyuki/rawbash/blob/main/README.zh-CN.md)
 
@@ -58,7 +60,9 @@ On Windows, coding agents usually fall back to PowerShell, where Bash habits bre
 | **Agent skill** | Agents that read skills (Codex, Claude Code, Cursor, Gemini) | Done by the installer |
 | **Node.js SDK** | Your own agent, IDE plugin, or Electron app | `npm install @rawbash/cli` |
 
-**MCP server.** `@rawbash/cli` ships a zero-dependency stdio server exposing one `bash` tool. It starts on demand and needs no background daemon:
+### MCP server
+
+`@rawbash/cli` ships a zero-dependency stdio server exposing one `bash` tool. Your client starts it on demand; there is no background daemon.
 
 ```json
 {
@@ -71,11 +75,24 @@ On Windows, coding agents usually fall back to PowerShell, where Bash habits bre
 }
 ```
 
-Without a prior install, use `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]`.
+If you haven't installed rawbash, launch it through `npx` instead:
 
-**Agent skill.** The installer writes a short `SKILL.md` to `~/.agents/skills/rawbash/`, plus `.claude`, `.codex`, `.cursor`, or `.gemini` if those exist. It tells agents that rawbash is available, how to call it from PowerShell, and where it differs from Git Bash.
+```json
+{
+  "mcpServers": {
+    "rawbash": {
+      "command": "npx",
+      "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]
+    }
+  }
+}
+```
 
-**Node.js SDK.** See [docs/embedding.md](https://github.com/Haruhiyuki/rawbash/blob/main/docs/embedding.md) for the full API, including Electron packaging.
+### Agent skill
+
+The installer writes a short `SKILL.md` to `~/.agents/skills/rawbash/`, plus `.claude`, `.codex`, `.cursor`, or `.gemini` if those exist. It tells agents that rawbash is available, how to call it from PowerShell, and where it differs from Git Bash.
+
+### Node.js SDK
 
 ```ts
 import { exec } from '@rawbash/cli';
@@ -87,7 +104,7 @@ const res = await exec('find src -name "*.ts" | sort', {
 });
 ```
 
-`exec()` passes only an allowlist of environment variables by default, so API keys on the host don't leak into agent commands. It also supports streaming callbacks, `AbortSignal` cancellation, and output size limits, and cleans up the whole process tree on timeout.
+`exec()` passes only an allowlist of environment variables by default, so API keys on the host don't leak into agent commands. It also supports streaming callbacks, `AbortSignal` cancellation, and output size limits, and cleans up the whole process tree on timeout. See [docs/embedding.md](https://github.com/Haruhiyuki/rawbash/blob/main/docs/embedding.md) for the full API, including Electron packaging.
 
 ### About `--tools-first`
 
@@ -128,14 +145,14 @@ The full list of builtins, utilities, options, and key bindings is in [docs/refe
 
 Where Windows and POSIX disagree, rawbash follows Windows.
 
-**Paths and environment**
+### Paths and environment
 
 - There are no `/c/...` mount paths. Use relative paths or native ones such as `C:/Users/me` (forward slashes avoid backslash escaping).
 - `/tmp` isn't special; it's just `\tmp` on the current drive. Use `mktemp` or `"$TMPDIR"`, which rawbash sets from `TEMP`.
 - Redirections understand `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N`. Passing those paths as plain file arguments (`cat /dev/null`) does not work.
 - `PATH` entries are separated by `;`, not `:` — for example, `export PATH="$PWD/bin${PATH:+;$PATH}"`.
 
-**Processes**
+### Processes
 
 - There's no `Ctrl+Z`, `fg`, or `bg`. Windows has no equivalent of terminal job suspension.
 - Background processes end when the shell exits.
@@ -143,7 +160,7 @@ Where Windows and POSIX disagree, rawbash follows Windows.
 - `<(cmd)` only lives as long as the command that uses it.
 - Arguments to `.bat` and `.cmd` files can't contain characters that `cmd.exe` would reinterpret, such as `%`, `^`, `&`, or `|`.
 
-**Text**
+### Line endings
 
 - Windows tools usually end lines with `\r\n`. Run `shopt -s igncr` to drop the `\r` when reading their output with `$(...)` or `read`.
 
