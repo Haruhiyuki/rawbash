@@ -655,8 +655,49 @@ export async function upgrade(options = {}) {
     }
 
     const targetSpec = options.version || 'latest';
-    const release = await fetchRelease({ repo, version: targetSpec, timeoutMs: options.timeoutMs || 6000 });
-    writeUpdateCache(prefix, release.version, 'github');
+    let bundled = null;
+    let bundledVer = null;
+    try {
+        bundled = resolveBinaries();
+        bundledVer = probeRawbashVersion(bundled.bashPath);
+    } catch {
+        bundled = null;
+    }
+
+    let release = null;
+    let releaseErr = null;
+    try {
+        release = await fetchRelease({ repo, version: targetSpec, timeoutMs: options.timeoutMs || 10000 });
+        writeUpdateCache(prefix, release.version, 'github');
+    } catch (err) {
+        releaseErr = err;
+    }
+
+    // If GitHub API is unreachable/timed out, gracefully upgrade from bundled @rawbash/win32-x64 when available.
+    if (!release) {
+        if (targetSpec === 'latest' && bundled && bundledVer) {
+            if (!options.force && current && compareSemver(bundledVer, current) <= 0) {
+                return {
+                    upgraded: false,
+                    upToDate: true,
+                    previousVersion: current,
+                    version: current,
+                    latest: bundledVer,
+                    url: null,
+                };
+            }
+            const manifest = install({ ...installOpts, fromDir: path.dirname(bundled.bashPath) });
+            return {
+                upgraded: true,
+                upToDate: false,
+                previousVersion: current,
+                version: manifest.version,
+                source: bundled.source,
+                manifest,
+            };
+        }
+        throw releaseErr;
+    }
 
     if (!options.force && current && compareSemver(release.version, current) <= 0) {
         return {
@@ -670,22 +711,16 @@ export async function upgrade(options = {}) {
     }
 
     // Reuse bundled @rawbash/win32-x64 binaries when they already match target version.
-    try {
-        const bundled = resolveBinaries();
-        const bundledVer = probeRawbashVersion(bundled.bashPath);
-        if (bundledVer && compareSemver(bundledVer, release.version) >= 0 && targetSpec === 'latest') {
-            const manifest = install({ ...installOpts, fromDir: path.dirname(bundled.bashPath) });
-            return {
-                upgraded: true,
-                upToDate: false,
-                previousVersion: current,
-                version: manifest.version,
-                source: bundled.source,
-                manifest,
-            };
-        }
-    } catch {
-        // Fall through to GitHub Release download.
+    if (bundled && bundledVer && compareSemver(bundledVer, release.version) >= 0 && targetSpec === 'latest') {
+        const manifest = install({ ...installOpts, fromDir: path.dirname(bundled.bashPath) });
+        return {
+            upgraded: true,
+            upToDate: false,
+            previousVersion: current,
+            version: manifest.version,
+            source: bundled.source,
+            manifest,
+        };
     }
 
     const tempStage = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-upgrade-'));
