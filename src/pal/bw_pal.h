@@ -64,6 +64,10 @@ typedef struct {
 
 typedef struct BwProc BwProc;
 BwProc *bw_pal_spawn(const BwSpawnOpts *opts, int *out_err);
+#ifdef _WIN32
+/* 可选的逐次启动诊断，保留 errno 契约。 */
+BwProc *bw_pal_spawn_with_reason(const BwSpawnOpts *opts, int *out_err, bool *unsafe_batch);
+#endif
 bool bw_pal_wait(BwProc *proc, BwCancelToken *cancel, int *out_exit_code, int *out_err);
 /* 以持有的进程对象发送信号；调用者须保证对象在调用期间存活。 */
 bool bw_pal_proc_signal(BwProc *proc, BwSignal sig, int *out_err);
@@ -108,6 +112,10 @@ bool bw_pal_default_path(BwStrBuf *out);
 bool bw_pal_getcwd(BwStrBuf *out);
 bool bw_pal_resolve_path(const char *cwd, const char *path, BwStrBuf *out);
 typedef enum { BW_EXE_NONE = 0, BW_EXE_NATIVE, BW_EXE_BATCH, BW_EXE_SHEBANG } BwExeKind;
+#ifdef _WIN32
+/* 补全及拼写建议使用与查找一致的后缀规则。 */
+bool bw_pal_pathext_contains(const char *ext, const char *suffix);
+#endif
 BwExeKind bw_pal_find_exe(const char *cwd, const char *name, const char *path_env, const char *pathext_env, BwStrBuf *out_path, BwStrBuf *out_shebang_interp, BwStrBuf *out_shebang_arg, int *out_err);
 typedef void (*BwEnvIterFn)(const char *name, size_t name_len, const char *val, size_t val_len, void *userdata);
 void bw_pal_iter_host_env(BwEnvIterFn cb, void *userdata);

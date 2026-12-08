@@ -710,6 +710,212 @@ static int save_env(const wchar_t *name, wchar_t **value)
     return 1;
 }
 
+static int sp_write(const wchar_t *name, const char *data)
+{
+    wchar_t path[MAX_PATH];
+    if (!path_for(path, name)) return 0;
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD wrote = 0, n = (DWORD)strlen(data);
+    int ok = f != INVALID_HANDLE_VALUE && WriteFile(f, data, n, &wrote, NULL) && wrote == n;
+    close_handle(f);
+    return ok;
+}
+
+static int sp_copy(const wchar_t *name, const wchar_t *source)
+{
+    wchar_t path[MAX_PATH];
+    return path_for(path, name) && CopyFileW(source, path, FALSE);
+}
+
+static int sp_dir(const wchar_t *name)
+{
+    wchar_t path[MAX_PATH];
+    return path_for(path, name) && CreateDirectoryW(path, NULL);
+}
+
+static void expect_failure(const char *name, const wchar_t *script, DWORD status, const char *diagnostic)
+{
+    Result r = {0};
+    int ok = run_shell(script, 5000, &r) && r.status == status && !r.out.length &&
+        r.err.length && (!diagnostic || strstr(r.err.bytes, diagnostic));
+    if (!ok) show_result(name, &r);
+    report(name, ok);
+}
+
+static void test_shebang_pathext(void)
+{
+    const char batch[] = "@echo off\r\necho BATCH\r\n";
+    int ok = sp_dir(L"sp-a") && sp_dir(L"sp-b") && sp_dir(L"dir.v1") &&
+        sp_dir(L"sp-directory") && sp_dir(L"sp (x86)") &&
+        sp_write(L"sp-a\\foo", "#!/bin/sh\necho SHIM\n") &&
+        sp_write(L"sp-a\\first", "#!/bin/sh\necho FIRST\n") && sp_copy(L"sp-b\\first.exe", probe_path) &&
+        sp_write(L"sp-a\\foo.cmd", batch) && sp_copy(L"sp-a\\foo.exe", probe_path) &&
+        sp_write(L"sp-a\\bad", "plain") && sp_write(L"sp-a\\bad.cmd", batch) &&
+        sp_write(L"sp-a\\plain.sh", "plain") && sp_write(L"sp-a\\plain.js", "plain") &&
+        sp_write(L"sp-a\\good.sh", "#!/bin/sh\necho CUSTOM\n") &&
+        sp_copy(L"sp-b\\foo.exe", probe_path) && sp_copy(L"sp-b\\onlyexe.exe", probe_path) &&
+        sp_write(L"sp-a\\foo.sh.cmd", batch) && sp_write(L"sp-a\\absent.exe.cmd", batch) &&
+        sp_write(L"sp-a\\.hook.cmd", batch) && sp_write(L"sp-a\\tail..cmd", batch) &&
+        sp_write(L"sp-directory.cmd", batch) && sp_write(L"dir.v1\\foo.cmd", batch) &&
+        sp_copy(L"sp-a\\bash.exe", probe_path) && sp_copy(L"sp-a\\probe.exe", probe_path) &&
+        sp_copy(L"sp-a\\runner.exe", bash_path) && sp_copy(L"sp-probe.exe", probe_path) &&
+        sp_write(L"sp (x86)\\ok.cmd", "@echo off\r\n\"%BW_TEST_PROBE%\" --dump-args %*\r\n");
+    if (!report("PATHEXT 测试夹具", ok)) return;
+
+    expect("同目录优先 CMD 且查询一致",
+           L"PATH=sp-a; PATHEXT='.CMD;.EXE'; p=$(type -P foo); "
+           L"test \"$p\" = \"$(type -P ./sp-a/foo.CMD)\" || exit 41; "
+           L"test \"$(command -v foo)\" = \"$p\" || exit 42; foo",
+           0, "BATCH\r\n", "");
+    expect("调换 PATHEXT 优先 EXE", L"PATH=sp-a; PATHEXT='.EXE;.CMD'; foo --exit-code 43", 43, "", "");
+    expect("前一目录脚本优先于后一目录 EXE",
+           L"PATH='sp-a;sp-b'; PATHEXT=.EXE; first", 0, "FIRST\n", "");
+    expect("空 PATHEXT 保留裸脚本", L"PATH=sp-a; PATHEXT=''; foo", 0, "SHIM\n", "");
+    expect("显式无后缀路径优先精确文件",
+           L"PATHEXT='.CMD;.EXE'; ./sp-a/foo", 0, "SHIM\n", "");
+    expect("显式缺失允许补后缀",
+           L"PATHEXT=.EXE; ./sp-b/onlyexe --exit-code 44", 44, "", "");
+    expect("父目录中的点不影响后缀探测",
+           L"PATHEXT=.CMD; ./dir.v1/foo", 0, "BATCH\r\n", "");
+    expect("无效 PATHEXT 项、空白和重复项",
+           L"PATH=sp-a; PATHEXT=$' EXE; .x/y; .x:y; .x*; .x y; .; .CMD \t;.cmd;.EXE'; foo",
+           0, "BATCH\r\n", "");
+    expect("未设置 PATHEXT 使用默认顺序",
+           L"PATH=sp-a; unset PATHEXT; foo --exit-code 45", 45, "", "");
+    expect("自定义后缀有效 shebang",
+           L"PATH=sp-a; PATHEXT=.SH; good", 0, "CUSTOM\n", "");
+    expect_failure("自定义后缀不会赋予普通文件执行能力",
+                   L"PATH=sp-a; PATHEXT='.SH;.JS'; plain", 126, NULL);
+    expect_failure("空 PATHEXT 禁止补后缀", L"PATH=sp-b; PATHEXT=''; onlyexe", 127, NULL);
+    expect_failure("已有不可执行文件禁止回退", L"PATHEXT=.CMD; ./sp-a/bad", 126, NULL);
+    expect_failure("已有目录禁止回退", L"PATHEXT=.CMD; ./sp-directory", 126, NULL);
+    expect_failure("显式扩展名禁止追加后缀", L"PATHEXT=.CMD; ./sp-a/foo.sh", 127, NULL);
+    expect_failure("裸名扩展名禁止追加后缀", L"PATH=sp-a; PATHEXT=.CMD; absent.exe", 127, NULL);
+    expect_failure("点开头文件禁止追加后缀", L"PATH=sp-a; PATHEXT=.CMD; .hook", 127, NULL);
+    expect_failure("尾点文件禁止追加后缀", L"PATH=sp-a; PATHEXT=.CMD; tail.", 127, NULL);
+
+    expect_failure("无效异盘相对 PATH 目录不掩盖缺失命令 127",
+                   L"PATH='Z:relative;sp-a'; nonexistent_cmd_xyz", 127, NULL);
+
+    wchar_t *saved_ext = NULL;
+    if (report("保存宿主 PATHEXT", save_env(L"PATHEXT", &saved_ext))) {
+        ok = (!saved_ext || SetEnvironmentVariableW(L"PATHEXT", NULL)) &&
+            SetEnvironmentVariableW(L"PathExt", L".CMD");
+        if (report("设置混合大小写 PathExt", ok))
+            expect("宿主 PATHEXT 规范化", L"PATH=sp-a; echo \"$PATHEXT|${PathExt-unset}\"; foo",
+                   0, ".CMD|unset\nBATCH\r\n", "");
+        SetEnvironmentVariableW(L"PATHEXT", NULL);
+        SetEnvironmentVariableW(L"PATHEXT", saved_ext);
+        free(saved_ext);
+    }
+
+    const char *headers[] = {
+        "#!/bin/sh", "#!/usr/bin/sh", "#!/bin/bash", "#!/usr/bin/bash",
+        "#!/bin/bash -e", "#!/usr/bin/env sh", "#!/usr/bin/env bash",
+        "#!/bin/env sh", "#!/bin/env bash", "#!/usr/bin/env runner", "#!/bin/sh\r"
+    };
+    for (size_t i = 0; i < COUNT(headers); ++i) {
+        char data[512];
+        int len = snprintf(data, sizeof(data),
+            "%s\n[ \"$0\" = \"$EXPECTED\" ] || exit 41\nprintf '<%%s>\\n' \"$@\"\n", headers[i]);
+        if (!report("创建 shebang 脚本", len > 0 && (size_t)len < sizeof(data) && sp_write(L"sp-script", data))) continue;
+        expect("真实解释器 argv 与脚本绝对路径",
+               L"PATH=sp-a; PATHEXT=.EXE; export EXPECTED=\"$(type -P ./sp-script)\"; "
+               L"./sp-script '' 'a b' 'c\"d'",
+               0, "<>\n<a b>\n<c\"d>\n", "");
+    }
+    if (report("shell 可选参数夹具", sp_write(L"sp-script", "#!/bin/bash -e\nfalse\necho BAD\n")))
+        expect("shebang -e 生效", L"PATH=sp-a; ./sp-script", 1, "", "");
+    if (report("命令级环境覆盖夹具", sp_write(L"sp-script", "#!/usr/bin/env runner\nprintf '<%s>\\n' \"$@\"\n")))
+        expect("env 解释器沿用命令级 PATH 和 PATHEXT",
+               L"unset PATH; PATHEXT=''; PATH=sp-a PATHEXT=.EXE ./sp-script 'a b'",
+               0, "<a b>\n", "");
+    ok = sp_write(L"sp-script", "#!/usr/bin/env bash\necho SELF\n");
+    if (report("self 分派测试夹具", ok)) {
+        expect("空 PATH 仍能运行 self", L"PATH=''; ./sp-script", 0, "SELF\n", "");
+        expect("未设置 PATH 仍能运行 self", L"unset PATH; ./sp-script", 0, "SELF\n", "");
+        expect("command -p self", L"unset PATH; command -p ./sp-script", 0, "SELF\n", "");
+    }
+    if (report("普通 shebang 探针夹具", sp_write(L"sp-script", "#!probe --dump-args\n"))) {
+        Result r = {0};
+        ok = run_shell(L"PATH=sp-a; PATHEXT=.EXE; ./sp-script '' 'a b' 'c\"d'", 5000, &r) &&
+            r.status == 0 && !r.err.length && strstr(r.out.bytes, "ARGC=4\n") &&
+            strstr(r.out.bytes, "sp-script\n") &&
+            strstr(r.out.bytes, "ARG[1]=\nARG_TEXT[1]=\nARG[2]=612062\nARG_TEXT[2]=a b\n"
+                                "ARG[3]=632264\nARG_TEXT[3]=c\\\"d\n");
+        if (!ok) show_result("普通 shebang argv", &r);
+        report("普通 shebang 保留单个可选参数及 argv", ok);
+    }
+    if (report("env probe 测试夹具", sp_write(L"sp-script", "#!/usr/bin/env probe\n"))) {
+        expect_failure("env probe 原生退出状态", L"PATH=sp-a; PATHEXT=.EXE; ./sp-script", 1, "探针错误");
+        expect_failure("command -p 使用默认 PATH", L"PATH=sp-a; PATHEXT=.EXE; command -p ./sp-script", 126, "interpreter not found");
+        expect_failure("unset PATH 无法查找 env probe", L"unset PATH; ./sp-script", 126, "interpreter not found");
+        expect_failure("PATH 空不搜索 sp-a", L"PATH=''; ./sp-script", 126, "interpreter not found");
+    }
+    if (report("空 PATH 原生查找夹具", sp_write(L"sp-script", "#!/usr/bin/env sp-probe\n")))
+        expect_failure("空 PATH 搜索当前目录", L"PATH=''; PATHEXT=.EXE; ./sp-script", 1, "探针错误");
+
+    const char *invalid[] = {
+        "#!/usr/bin/env bash -e\n", "#!/usr/bin/env -S\n", "#!/usr/bin/env --\n",
+        "#!/usr/bin/env FOO=1\n", "#!/usr/bin/env\n", "#!/bin/env ./bash\n",
+        "#!/usr/bin/env 'bash'\n", "#!/usr/bin/env a\\b\n"
+    };
+    for (size_t i = 0; i < COUNT(invalid); ++i)
+        if (report("创建无效 env shebang", sp_write(L"sp-script", invalid[i])))
+            expect_failure("env 仅允许单个程序名", L"PATH=sp-a; ./sp-script", 126, "only supports a single program name");
+    if (report("缺失解释器夹具", sp_write(L"sp-script", "#!/usr/bin/env nonexistent_xyz\n")))
+        expect_failure("缺失 env 解释器", L"PATH=sp-a; ./sp-script", 126, "nonexistent_xyz");
+    if (report("循环解释器夹具", sp_write(L"sp-script", "#!./sp-script\n")))
+        expect_failure("shebang 循环", L"./sp-script", 126, "recursion limit");
+    ok = sp_write(L"sp-link7", "#!/bin/bash\necho LIMIT\n") &&
+        sp_write(L"sp-link8", "#!./sp-link0\n");
+    for (int i = 0; i < 7 && ok; ++i) {
+        wchar_t name[32];
+        char data[32];
+        ok = swprintf(name, COUNT(name), L"sp-link%d", i) > 0 &&
+            snprintf(data, sizeof(data), "#!./sp-link%d\n", i + 1) > 0 &&
+            sp_write(name, data);
+    }
+    if (report("递归深度夹具", ok)) {
+        expect("允许八次解释器转换", L"./sp-link0", 0, "LIMIT\n", "");
+        expect_failure("拒绝第九次解释器转换", L"./sp-link8", 126, "recursion limit");
+    }
+    if (report("退出 127 夹具", sp_write(L"sp-script", "#!/bin/bash\nexit 127\n")))
+        expect("子进程退出 127 保留", L"./sp-script", 127, "", "");
+    if (report("无尾 LF 夹具", sp_write(L"sp-script", "#!/bin/bash")))
+        expect("无尾 LF shebang", L"./sp-script", 0, "", "");
+    char boundary[4100];
+    memset(boundary, ' ', sizeof(boundary));
+    memcpy(boundary, "#!/bin/sh", 9);
+    boundary[4096] = 0;
+    if (report("4096 字节 EOF 夹具", sp_write(L"sp-script", boundary)))
+        expect("4096 字节 EOF shebang", L"./sp-script", 0, "", "");
+    boundary[4095] = '\n';
+    boundary[4096] = '#';
+    boundary[4097] = 0;
+    if (report("4096 字节 LF 夹具", sp_write(L"sp-script", boundary)))
+        expect("LF 位于首 4096 字节", L"./sp-script", 0, "", "");
+    boundary[4095] = boundary[4096] = ' ';
+    if (report("4097 字节超长夹具", sp_write(L"sp-script", boundary) && sp_write(L"sp-script.cmd", batch)))
+        expect_failure("4097 字节首行拒绝截断及回退", L"PATHEXT=.CMD; ./sp-script", 126, NULL);
+
+    if (report("批处理无回退夹具",
+               sp_write(L"sp-a\\foo", "#!/bin/sh\necho SHIM >sp-shim-ran\n") &&
+               sp_write(L"sp-a\\foo.cmd", "@echo off\r\necho BATCH>sp-batch-ran\r\n"))) {
+        expect_failure("拒绝字面双引号", L"PATH=sp-a; PATHEXT=.CMD; foo 'a\"b'", 126, "unsafe for cmd.exe");
+        expect_failure("拒绝字面百分号", L"PATH=sp-a; PATHEXT=.CMD; foo '%OS%'", 126, "unsafe for cmd.exe");
+        wchar_t marker[MAX_PATH];
+        report("批处理拒绝后无入口执行",
+               path_for(marker, L"sp-shim-ran") && GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES &&
+               path_for(marker, L"sp-batch-ran") && GetFileAttributesW(marker) == INVALID_FILE_ATTRIBUTES);
+    }
+    expect("批处理允许参数与括号路径",
+           L"'./sp (x86)/ok.cmd' '' 'a b' '中文' $'a\\tb'", 0,
+           "ARGC=4\nARG[0]=\nARG_TEXT[0]=\nARG[1]=612062\nARG_TEXT[1]=a b\n"
+           "ARG[2]=e4b8ade69687\nARG_TEXT[2]=\xe4\xb8\xad\xe6\x96\x87\n"
+           "ARG[3]=610962\nARG_TEXT[3]=a\\tb\n", "");
+}
+
 /* 由独立的 Win32 测试进程打开 Shell 写入的路径，核对文件身份及内容。 */
 static void expect_temp_path(const char *name, const wchar_t *script,
                              const wchar_t *parent, const wchar_t *prefix)
@@ -1092,10 +1298,25 @@ static int setup(void)
 static void cleanup(void)
 {
     const wchar_t *names[] = {L"stdout.bin", L"stderr.bin", L"out", L"ok.cmd",
-                              L"cmd-ran", L"grandchild.pid", L".bash_history", L"alias.err"};
+                              L"cmd-ran", L"grandchild.pid", L".bash_history", L"alias.err",
+                              L"sp-a\\foo", L"sp-a\\foo.exe", L"sp-a\\foo.cmd",
+                              L"sp-a\\first", L"sp-b\\first.exe", L"sp-b\\foo.exe", L"sp-b\\onlyexe.exe",
+                              L"sp-a\\bad", L"sp-a\\bad.cmd", L"sp-a\\plain.sh", L"sp-a\\plain.js",
+                              L"sp-a\\good.sh", L"sp-a\\foo.sh.cmd", L"sp-a\\absent.exe.cmd",
+                              L"sp-a\\.hook.cmd", L"sp-a\\tail..cmd", L"sp-directory.cmd",
+                              L"dir.v1\\foo.cmd", L"sp-a\\bash.exe", L"sp-a\\probe.exe",
+                              L"sp-a\\runner.exe", L"sp-probe.exe", L"sp (x86)\\ok.cmd",
+                              L"sp-script", L"sp-script.cmd", L"sp-shim-ran", L"sp-batch-ran",
+                              L"sp-link0", L"sp-link1", L"sp-link2", L"sp-link3", L"sp-link4",
+                              L"sp-link5", L"sp-link6", L"sp-link7", L"sp-link8"};
     for (size_t i = 0; i < COUNT(names); ++i) {
         wchar_t path[MAX_PATH];
         if (path_for(path, names[i])) DeleteFileW(path);
+    }
+    const wchar_t *sp_dirs[] = {L"sp-a", L"sp-b", L"dir.v1", L"sp-directory", L"sp (x86)"};
+    for (size_t i = 0; i < COUNT(sp_dirs); ++i) {
+        wchar_t path[MAX_PATH];
+        if (path_for(path, sp_dirs[i])) RemoveDirectoryW(path);
     }
     /* mktemp 名称随机，清理本测试专属目录及相对模板产生的文件。 */
     const wchar_t *dirs[] = {L"pe-tmpdir", L"pe-temp", L"pe-tmp", L"pe-中文 空格", L"pe-missing"};
@@ -1129,6 +1350,7 @@ int main(void)
     test_redirections();
     test_fd_aliases();
     test_batch();
+    test_shebang_pathext();
     test_job();
     test_pipeline();
     test_conpty();

@@ -537,8 +537,9 @@ BwJob *bw_job_create(void)
 }
 void bw_job_destroy(BwJob *j) { if (j) { CloseHandle(j->h); free(j); } }
 
-BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
+BwProc *bw_pal_spawn_with_reason(const BwSpawnOpts *o, int *out_err, bool *unsafe_batch)
 {
+    if (unsafe_batch) *unsafe_batch = false;
     if (!o || !o->exe_path || !o->cwd || !o->argv || !o->argc) { err(out_err, EINVAL); return NULL; }
     int e = ENOMEM;
     BwProc *p = calloc(1, sizeof(*p));
@@ -565,9 +566,12 @@ BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
         bool ok = utf8(system, n, &sys) && bw_sb_append_cstr(&sys, "\\cmd.exe") &&
             utf8(exe, wcslen(exe), &batch);
         status = ok ? bw_win_encode_cmd_batch(sys.data, batch.data, o->argv+1, o->argc-1, &cmdline, &len) : BW_CODEC_ERR_OOM;
-        free(exe); exe = ok ? wide(sys.data) : NULL;
+        if (unsafe_batch && status == BW_CODEC_ERR_UNSAFE_BATCH_CHAR) *unsafe_batch = true;
+        if (status == BW_CODEC_OK) {
+            free(exe); exe = wide(sys.data);
+            if (!exe) status = BW_CODEC_ERR_OOM;
+        }
         bw_sb_destroy(&sys); bw_sb_destroy(&batch);
-        if (!exe) { e = ENOMEM; goto done; }
     } else status = bw_win_encode_argv_ucrt(o->argv, o->argc, &cmdline, &len);
     if (status != BW_CODEC_OK) { e = codecerr(status); goto done; }
     status = bw_win_build_env_block(o->env, o->env_count, &env, &len);
@@ -617,6 +621,10 @@ done:
     free(attrs); free(exe); free(cwd); free(cmdline); free(env);
     if (!success && p) { bw_job_destroy(p->task_job); free(p); p = NULL; }
     err(out_err, e); return p;
+}
+BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
+{
+    return bw_pal_spawn_with_reason(o, out_err, NULL);
 }
 bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)
 {
@@ -1325,39 +1333,123 @@ done:
 }
 static BwExeKind candidate(const char *cwd, const char *name, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *e)
 {
-    BwStat s;
-    if (!bw_pal_stat(cwd, name, true, &s)) return BW_EXE_NONE;
-    if (!s.is_regular || !s.executable) { *e = EACCES; return BW_EXE_NONE; }
-    BwExeKind kind = BW_EXE_NONE;
+    *e = ENOENT;
+    bw_sb_clear(interp); bw_sb_clear(arg);
+    wchar_t *w = wide_path(cwd, name, e);
+    if (!w) return BW_EXE_NONE;
+    DWORD attrs = GetFileAttributesW(w);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD failure = GetLastError();
+        *e = winerr(failure);
+        if (*e == ENOENT && failure != ERROR_FILE_NOT_FOUND && failure != ERROR_PATH_NOT_FOUND)
+            *e = EACCES;
+        free(w);
+        return BW_EXE_NONE;
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+        free(w);
+        *e = EACCES;
+        return BW_EXE_NONE;
+    }
+    BwExeKind kind = BW_EXE_SHEBANG;
     if (ext_is(name, ".exe") || ext_is(name, ".com")) kind = BW_EXE_NATIVE;
     else if (ext_is(name, ".bat") || ext_is(name, ".cmd")) kind = BW_EXE_BATCH;
-    else {
-        BwFd *f = bw_fd_open(cwd, name, BW_OPEN_READ, NULL);
-        if (f) {
-            char b[4096]; ptrdiff_t n = bw_fd_read(f, b, sizeof(b), NULL); bw_fd_release(f);
-            if (n > 0 && bw_parse_shebang(b, (size_t)n, interp, arg)) kind = BW_EXE_SHEBANG;
-        }
+    HANDLE f = CreateFileW(w, kind == BW_EXE_NATIVE ? FILE_EXECUTE : GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (!valid_handle(f)) {
+        *e = winerr(GetLastError());
+        if (*e == ENOENT) *e = EACCES;
+        free(w);
+        return BW_EXE_NONE;
     }
-    if (!kind) { *e = EACCES; return kind; }
-    if (!bw_pal_resolve_path(cwd, name, out)) { *e = ENOMEM; return BW_EXE_NONE; }
+    free(w);
+    *e = EACCES;
+    if (GetFileType(f) != FILE_TYPE_DISK) kind = BW_EXE_NONE;
+    else if (kind == BW_EXE_SHEBANG) {
+        char b[4097];
+        DWORD got = 0;
+        if (!ReadFile(f, b, sizeof(b), &got, NULL)) {
+            *e = winerr(GetLastError());
+            if (*e == ENOENT) *e = EACCES;
+        }
+        else if (got >= 2 && !memcmp(b, "#!", 2)) {
+            if (got == sizeof(b) && !memchr(b, '\n', 4096)) *e = E2BIG;
+            else if (!bw_sb_reserve(interp, got) || !bw_sb_reserve(arg, got)) *e = ENOMEM;
+            else if (bw_parse_shebang(b, got, interp, arg)) *e = 0;
+        }
+        if (*e) kind = BW_EXE_NONE;
+    }
+    CloseHandle(f);
+    if (kind && !bw_pal_resolve_path(cwd, name, out)) { *e = ENOMEM; return BW_EXE_NONE; }
+    if (kind) *e = 0;
+    return kind;
+}
+static bool ascii_alnum(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+static char ascii_lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c;
+}
+static bool ext_equal(const char *a, size_t n, const char *b, size_t m)
+{
+    if (n != m) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return false;
+    return true;
+}
+static const char *next_ext(const char **cursor, size_t *len)
+{
+    while (**cursor) {
+        const char *start = *cursor;
+        const char *end = strchr(start, ';');
+        if (!end) end = start + strlen(start);
+        *cursor = *end ? end + 1 : end;
+        while (start < end && (*start == ' ' || *start == '\t')) ++start;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        if (end - start < 2 || *start != '.') continue;
+        const char *p = start + 1;
+        while (p < end && (ascii_alnum(*p) || *p == '_' || *p == '-')) ++p;
+        if (p == end) { *len = (size_t)(end - start); return start; }
+    }
+    return NULL;
+}
+static const char default_ext[] = ".COM;.EXE;.BAT;.CMD";
+bool bw_pal_pathext_contains(const char *ext, const char *suffix)
+{
+    if (!ext) ext = default_ext;
+    size_t len, n = strlen(suffix);
+    const char *item;
+    while ((item = next_ext(&ext, &len)) != NULL)
+        if (ext_equal(item, len, suffix, n)) return true;
+    return false;
+}
+static BwExeKind probe(const char *cwd, const char *name, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *e)
+{
+    int failure;
+    BwExeKind kind = candidate(cwd, name, out, interp, arg, &failure);
+    if (kind || failure != ENOENT) *e = failure;
     return kind;
 }
 static BwExeKind with_ext(const char *cwd, BwStrBuf *p, const char *ext, BwStrBuf *out, BwStrBuf *interp, BwStrBuf *arg, int *e)
 {
-    BwExeKind k = candidate(cwd, p->data, out, interp, arg, e);
-    if (k) return k;
-    size_t base = p->len;
-    if (!ext) ext = ".COM;.EXE;.BAT;.CMD";
-    while (*ext) {
-        const char *end = strchr(ext, ';'); size_t n = end ? (size_t)(end-ext) : strlen(ext);
-        if (n && ext[0] == '.') {
-            if (!bw_sb_append(p, ext, n)) { *e = ENOMEM; break; }
-            k = candidate(cwd, p->data, out, interp, arg, e);
-            p->len = base; p->data[base] = 0;
-            if (k) return k;
+    size_t base = p->len, n;
+    const char *first = ext ? ext : default_ext;
+    const char *cursor = first, *item;
+    while ((item = next_ext(&cursor, &n)) != NULL) {
+        const char *prior = first, *previous;
+        size_t m;
+        bool duplicate_ext = false;
+        while ((previous = next_ext(&prior, &m)) != NULL && previous != item) {
+            if (ext_equal(previous, m, item, n)) { duplicate_ext = true; break; }
         }
-        if (!end) break;
-        ext = end+1;
+        if (duplicate_ext) continue;
+        if (!bw_sb_append(p, item, n)) { *e = ENOMEM; break; }
+        BwExeKind k = probe(cwd, p->data, out, interp, arg, e);
+        p->len = base; p->data[base] = 0;
+        if (k || *e == ENOMEM) return k;
     }
     return BW_EXE_NONE;
 }
@@ -1366,19 +1458,49 @@ BwExeKind bw_pal_find_exe(const char *cwd, const char *name, const char *path, c
     int e = ENOENT; BwExeKind k = BW_EXE_NONE;
     bw_sb_clear(out); bw_sb_clear(interp); bw_sb_clear(arg);
     if (!name || !*name) { err(out_err, e); return k; }
+    const char *component = name;
+    for (const char *p = name; *p; ++p)
+        if (*p == '/' || *p == '\\' || (p == name + 1 && *p == ':')) component = p + 1;
+    bool exact_only = !*component || strchr(component, '.') != NULL;
     BwStrBuf p; bw_sb_init(&p);
     if (strpbrk(name, "/\\:")) {
-        if (bw_sb_append_cstr(&p, name)) k = with_ext(cwd, &p, ext, out, interp, arg, &e);
-        else e = ENOMEM;
+        k = candidate(cwd, name, out, interp, arg, &e);
+        if (!k && e == ENOENT && !exact_only) {
+            if (bw_sb_append_cstr(&p, name)) k = with_ext(cwd, &p, ext, out, interp, arg, &e);
+            else e = ENOMEM;
+        }
     } else if (path) {
+        BwStrBuf dir = {0}, resolved_dir = {0};
         for (;;) {
             const char *end = strchr(path, ';'); size_t n = end ? (size_t)(end-path) : strlen(path);
-            bw_sb_clear(&p);
-            if ((n && (!bw_sb_append(&p, path, n) || !bw_sb_push_char(&p, '\\'))) || !bw_sb_append_cstr(&p, name)) { e = ENOMEM; break; }
-            k = with_ext(cwd, &p, ext, out, interp, arg, &e);
-            if (k || !end) break;
+            bw_sb_clear(&dir);
+            bw_sb_clear(&resolved_dir);
+            bool dir_ok = false;
+            if (!n) {
+                dir_ok = bw_sb_append_cstr(&dir, ".");
+            } else {
+                dir_ok = bw_sb_append(&dir, path, n);
+            }
+            if (!dir_ok) { e = ENOMEM; break; }
+            /* 跳过本身无效或无法解析的 PATH 搜索目录（例如异盘相对目录），避免掩盖 ENOENT。 */
+            BwCodecStatus drc = bw_win_resolve_path(cwd, dir.data, false, &resolved_dir);
+            if (drc == BW_CODEC_ERR_OOM) { e = ENOMEM; break; }
+            if (drc == BW_CODEC_OK) {
+                bw_sb_clear(&p);
+                if (!bw_sb_append(&p, resolved_dir.data, resolved_dir.len) ||
+                    (p.len && p.data[p.len - 1] != '\\' && !bw_sb_push_char(&p, '\\')) ||
+                    !bw_sb_append_cstr(&p, name)) {
+                    e = ENOMEM;
+                    break;
+                }
+                if (!exact_only) k = with_ext(cwd, &p, ext, out, interp, arg, &e);
+                if (!k && e != ENOMEM) k = probe(cwd, p.data, out, interp, arg, &e);
+            }
+            if (k || e == ENOMEM || !end) break;
             path = end+1;
         }
+        bw_sb_destroy(&dir);
+        bw_sb_destroy(&resolved_dir);
     }
     bw_sb_destroy(&p); err(out_err, k ? 0 : e); return k;
 }
@@ -1392,6 +1514,7 @@ void bw_pal_iter_host_env(BwEnvIterFn cb, void *ud)
         if (!utf8(p, (size_t)(eq-p), &name) || !utf8(eq+1, wcslen(eq+1), &value)) break;
         const char *key = name.data;
         if (CompareStringOrdinal(p, (int)(eq-p), L"PATH", 4, TRUE) == CSTR_EQUAL) key = "PATH";
+        else if (CompareStringOrdinal(p, (int)(eq-p), L"PATHEXT", 7, TRUE) == CSTR_EQUAL) key = "PATHEXT";
         cb(key, name.len, value.data ? value.data : "", value.len, ud);
     }
     bw_sb_destroy(&name); bw_sb_destroy(&value); FreeEnvironmentStringsW(block);

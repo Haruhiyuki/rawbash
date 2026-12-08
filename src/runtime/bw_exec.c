@@ -37,7 +37,7 @@ static BwFd *closed_stream(int fd)
 /* 限制候选长度与目录枚举数量，不调用外部程序。 */
 enum { SPELL_LEN = 256, SPELL_COUNT = 3, SPELL_DIR_LIMIT = 512 };
 typedef struct {
-    const char *word, *cwd, *dir, *ext;
+    const char *word, *cwd, *dir, *ext, *path;
     BwCancelToken *cancel;
     char names[SPELL_COUNT][SPELL_LEN];
     unsigned scores[SPELL_COUNT];
@@ -87,25 +87,6 @@ static bool spell_named(const char *name, const char *value, void *ud)
 {
     (void)value; spell_add(ud,name); return true;
 }
-#ifdef _WIN32
-static bool spell_ext(const char *suffix, const char *ext)
-{
-    if (!ext) ext=".COM;.EXE;.BAT;.CMD";
-    size_t n=strlen(suffix);
-    while (*ext) {
-        const char *end=strchr(ext,';');
-        size_t m=end?(size_t)(end-ext):strlen(ext);
-        if (n==m) {
-            size_t i=0;
-            while (i<n && tolower((unsigned char)suffix[i])==tolower((unsigned char)ext[i])) ++i;
-            if (i==n) return true;
-        }
-        if (!end) break;
-        ext=end+1;
-    }
-    return false;
-}
-#endif
 static bool spell_file(const char *name, bool is_dir, void *ud)
 {
     Spell *s=ud;
@@ -115,7 +96,7 @@ static bool spell_file(const char *name, bool is_dir, void *ud)
     strcpy(stem,name);
 #ifdef _WIN32
     char *dot=strrchr(stem,'.');
-    if (dot && spell_ext(dot,s->ext)) *dot=0;
+    if (dot && dot != stem && bw_pal_pathext_contains(s->ext,dot)) *dot=0;
 #endif
     bool same=!strcmp(stem,name);
     if (edit_distance(s->word,stem)<=2 || (!same && edit_distance(s->word,name)<=2)) {
@@ -123,8 +104,15 @@ static bool spell_file(const char *name, bool is_dir, void *ud)
         if (bw_sb_append_cstr(&full,s->dir) && bw_sb_push_char(&full,'/') &&
             bw_sb_append_cstr(&full,name) &&
             bw_pal_find_exe(s->cwd,full.data,NULL,s->ext,&exe,&interp,&arg,NULL)!=BW_EXE_NONE) {
+#ifdef _WIN32
+            if (bw_pal_find_exe(s->cwd,stem,s->path,s->ext,&exe,&interp,&arg,NULL)!=BW_EXE_NONE)
+                spell_add(s,stem);
+            if (!same && bw_pal_find_exe(s->cwd,name,s->path,s->ext,&exe,&interp,&arg,NULL)!=BW_EXE_NONE)
+                spell_add(s,name);
+#else
             spell_add(s,stem);
             if (!same) spell_add(s,name);
+#endif
         }
         bw_sb_destroy(&full); bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg);
     }
@@ -133,7 +121,7 @@ static bool spell_file(const char *name, bool is_dir, void *ud)
 static void suggest_command(BwShell *sh, const char *word, const char *path, const char *ext)
 {
     if (!*word || strlen(word)>=SPELL_LEN || strpbrk(word,"/\\:")) return;
-    Spell s={.word=word,.cwd=sh->cwd,.ext=ext,.cancel=bw_shell_get_cancel_token(sh)};
+    Spell s={.word=word,.cwd=sh->cwd,.ext=ext,.path=path,.cancel=bw_shell_get_cancel_token(sh)};
 #define SPELL_BUILTIN(name, fn, usage, summary, details) if (bw_shell_lookup_builtin(sh,name)) spell_add(&s,name);
     BW_BUILTIN_TABLE(SPELL_BUILTIN)
 #undef SPELL_BUILTIN
@@ -165,11 +153,66 @@ static void suggest_command(BwShell *sh, const char *word, const char *path, con
         bw_ctx_printf_fd(sh,2,"?\n");
     }
 }
+static BwExecResult spawn_external(BwShell *sh, const char *exe_path, const char *const *argv,
+                                   size_t argc, const BwEnvKV *extra, size_t n, BwExeKind kind)
+{
+    BwExecResult r = bw_result(126);
+    int err = 0;
+    BwEnvKV *env = NULL; size_t count = 0;
+    if (bw_var_iter_exports(sh, extra, n, &env, &count)) {
+        BwFd *streams[3] = {0}; bool ok = true;
+        for (int i = 0; i < 3; ++i) {
+            streams[i] = sh->fds[i] ? bw_fd_retain(sh->fds[i]) : closed_stream(i);
+            if (!streams[i]) ok = false;
+        }
+        BwSpawnOpts opts = {exe_path, argv, argc, sh->cwd, env, count,
+                            streams[0], streams[1], streams[2], sh->job, kind == BW_EXE_BATCH};
+        bool unsafe_batch = false;
+#ifdef _WIN32
+        BwProc *proc = ok ? bw_pal_spawn_with_reason(&opts, &err, &unsafe_batch) : NULL;
+#else
+        BwProc *proc = ok ? bw_pal_spawn(&opts, &err) : NULL;
+#endif
+        for (int i = 0; i < 3; ++i) bw_fd_release(streams[i]);
+        free(env);
+        if (proc) {
+            bw_bg_proc_start(sh, proc);
+            int status = 0;
+            if (bw_pal_wait(proc, sh->cancel, &status, &err)) r = bw_result(status);
+            else if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
+            bw_bg_proc_done(sh, proc);
+            bw_pal_proc_destroy(proc);
+        } else bw_ctx_printf_fd(sh, 2, "bash: %s: %s\n", argv[0], unsafe_batch ?
+            "batch path or argument contains characters unsafe for cmd.exe" : strerror(err?err:EIO));
+    }
+    return r;
+}
+#ifdef _WIN32
+static bool shell_interpreter(const char *name)
+{
+    return !strcmp(name, "/bin/sh") || !strcmp(name, "/usr/bin/sh") ||
+        !strcmp(name, "/bin/bash") || !strcmp(name, "/usr/bin/bash");
+}
+static bool env_utility(const char *name)
+{
+    if (!name || !*name || *name == '-' || !strcmp(name, ".") || !strcmp(name, ".."))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        if (*p <= 0x20 || *p == 0x7f) return false;
+        if (*p == '/' || *p == '\\' || *p == ':' || *p == '=' || *p == '"' || *p == '\'')
+            return false;
+    }
+    return true;
+}
+#endif
 static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
                              const BwEnvKV *extra, size_t n, unsigned depth)
 {
     if (!argc) return bw_result(0);
-    if (depth > 8) return bw_result(126);
+    if (depth > 8) {
+        bw_ctx_printf_fd(sh, 2, "bash: %s: shebang recursion limit exceeded\n", argv[0]);
+        return bw_result(126);
+    }
     char *path_owned = NULL, *ext_owned = NULL;
     const char *path = env_override(sh, "PATH", extra, n, &path_owned);
     const char *ext = env_override(sh, "PATHEXT", extra, n, &ext_owned);
@@ -177,46 +220,61 @@ static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
     BwExeKind kind = bw_pal_find_exe(sh->cwd, argv[0], path, ext, &exe, &interp, &arg, &err);
     BwExecResult r = bw_result(126);
     if (kind == BW_EXE_NONE) {
-        r.status = err == ENOENT ? 127 : 126;
+        r.status = err == ENOENT && depth == 0 ? 127 : 126;
         bool explicit_path=strpbrk(argv[0],"/\\:")!=NULL;
         BwStat st;
         const char *message=r.status==127 && !explicit_path ? "command not found" : strerror(err?err:EACCES);
+        if (depth && err == ENOENT) message = "shebang interpreter not found";
         if (explicit_path && r.status==126 && bw_pal_stat(sh->cwd,argv[0],true,&st) && st.is_dir)
             message="Is a directory";
         bw_ctx_printf_fd(sh,2,"bash: %s: %s\n",argv[0],message);
         if (r.status==127 && sh->opts.interactive && !sh->subshell_depth && depth==0) suggest_command(sh,argv[0],path,ext);
     } else if (kind == BW_EXE_SHEBANG) {
-        const char **args = calloc(argc + 3, sizeof(*args));
-        if (args) {
-            size_t i = 0; args[i++] = bw_text(&interp);
-            if (arg.len) args[i++] = arg.data;
-            args[i++] = exe.data;
-            for (size_t j = 1; j < argc; ++j) args[i++] = argv[j];
-            r = external(sh, args, i, extra, n, depth + 1); free(args);
-            if (r.status == 127) r.status = 126;
+        if (depth == 8) {
+            bw_ctx_printf_fd(sh, 2, "bash: %s: shebang recursion limit exceeded\n", argv[0]);
+        } else {
+            const char *program = bw_text(&interp), *optional = bw_text(&arg);
+#ifdef _WIN32
+            bool self = shell_interpreter(program);
+            BwStrBuf self_exe = {0};
+            if (!strcmp(program, "/usr/bin/env") || !strcmp(program, "/bin/env")) {
+                if (!env_utility(optional)) {
+                    bw_ctx_printf_fd(sh, 2, "bash: %s: %s in shebang only supports a single program name\n", argv[0], program);
+                    goto shebang_done;
+                }
+                program = optional;
+                optional = "";
+                self = !strcmp(program, "sh") || !strcmp(program, "bash");
+            }
+            if (self) {
+                if (!bw_pal_self_exe(&self_exe)) {
+                    bw_ctx_printf_fd(sh, 2, "bash: %s: cannot resolve shell interpreter\n", argv[0]);
+                    goto shebang_done;
+                }
+                program = self_exe.data;
+            }
+#endif
+            const char **args = calloc(argc + 3, sizeof(*args));
+            if (args) {
+                size_t i = 0;
+                args[i++] = program;
+                if (*optional) args[i++] = optional;
+                args[i++] = exe.data;
+                for (size_t j = 1; j < argc; ++j) args[i++] = argv[j];
+#ifdef _WIN32
+                if (self) r = spawn_external(sh, program, args, i, extra, n, BW_EXE_NATIVE);
+                else
+#endif
+                    r = external(sh, args, i, extra, n, depth + 1);
+                free(args);
+            }
+#ifdef _WIN32
+shebang_done:
+            bw_sb_destroy(&self_exe);
+#endif
         }
     } else {
-        BwEnvKV *env = NULL; size_t count = 0;
-        if (bw_var_iter_exports(sh, extra, n, &env, &count)) {
-            BwFd *streams[3] = {0}; bool ok = true;
-            for (int i = 0; i < 3; ++i) {
-                streams[i] = sh->fds[i] ? bw_fd_retain(sh->fds[i]) : closed_stream(i);
-                if (!streams[i]) ok = false;
-            }
-            BwSpawnOpts opts = {exe.data, argv, argc, sh->cwd, env, count,
-                                streams[0], streams[1], streams[2], sh->job, kind == BW_EXE_BATCH};
-            BwProc *proc = ok ? bw_pal_spawn(&opts, &err) : NULL;
-            for (int i = 0; i < 3; ++i) bw_fd_release(streams[i]);
-            free(env);
-            if (proc) {
-                bw_bg_proc_start(sh, proc);
-                int status = 0;
-                if (bw_pal_wait(proc, sh->cancel, &status, &err)) r = bw_result(status);
-                else if (bw_cancel_is_set(sh->cancel)) r = (BwExecResult){BW_FLOW_CANCELLED, 130, 0};
-                bw_bg_proc_done(sh, proc);
-                bw_pal_proc_destroy(proc);
-            } else bw_ctx_printf_fd(sh, 2, "bash: %s: %s\n", argv[0], strerror(err?err:EIO));
-        }
+        r = spawn_external(sh, exe.data, argv, argc, extra, n, kind);
     }
     free(path_owned); free(ext_owned);
     bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg); return r;

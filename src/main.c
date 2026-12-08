@@ -50,6 +50,7 @@ typedef struct {
     void *add_ctx;
     const char *dir;
     const char *pathext;
+    const char *path;
     size_t seen;
     size_t added;
     bool ok;
@@ -83,22 +84,16 @@ static bool comp_fs_prefix_matches(const char *name, const char *prefix, size_t 
     }
     return true;
 }
-static bool comp_has_pathext(const char *suffix, const char *ext)
+static bool comp_file_executable(ShellCompCtx *c, const char *name)
 {
-    if (!ext || !*ext) ext = ".COM;.EXE;.BAT;.CMD";
-    size_t n = strlen(suffix);
-    while (*ext) {
-        const char *end = strchr(ext, ';');
-        size_t m = end ? (size_t)(end - ext) : strlen(ext);
-        if (n == m) {
-            size_t i = 0;
-            while (i < n && tolower((unsigned char)suffix[i]) == tolower((unsigned char)ext[i])) ++i;
-            if (i == n) return true;
-        }
-        if (!end) break;
-        ext = end + 1;
-    }
-    return false;
+    BwStrBuf full = {0}, exe = {0}, interp = {0}, arg = {0};
+    bool ok = bw_sb_append_cstr(&full, c->dir) &&
+        (!full.len || (full.data[full.len - 1] != '\\' && full.data[full.len - 1] != '/' ? bw_sb_push_char(&full, '\\') : true)) &&
+        bw_sb_append_cstr(&full, name) &&
+        bw_pal_find_exe(bw_shell_cwd(c->sh), full.data, NULL, "",
+                        &exe, &interp, &arg, NULL) != BW_EXE_NONE;
+    bw_sb_destroy(&full); bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg);
+    return ok;
 }
 #endif
 static bool comp_path_cmd_cb(const char *name, bool is_dir, void *ud)
@@ -107,22 +102,31 @@ static bool comp_path_cmd_cb(const char *name, bool is_dir, void *ud)
     if (!c->ok || ++c->seen > 2048 || c->added >= 512) return false;
     if (is_dir || !strcmp(name, ".") || !strcmp(name, "..")) return true;
 #ifdef _WIN32
-    const char *dot = strrchr(name, '.');
-    if (!dot || !comp_has_pathext(dot, c->pathext)) return true;
     if (!comp_fs_prefix_matches(name, c->prefix, c->prefix_len)) return true;
-    size_t stem_len = (size_t)(dot - name);
-    if (stem_len >= c->prefix_len) {
-        BwStrBuf stem = {0};
-        if (bw_sb_append(&stem, name, stem_len)) {
-            c->ok = c->add(text(&stem), false, c->add_ctx);
-            if (c->ok) ++c->added;
-        } else c->ok = false;
-        bw_sb_destroy(&stem);
-        if (!c->ok) return false;
+    const char *dot = strrchr(name, '.');
+    bool has_pathext = dot && dot != name && bw_pal_pathext_contains(c->pathext, dot);
+    bool stem_resolvable = has_pathext && !memchr(name, '.', (size_t)(dot - name));
+    bool exec_checked = false, is_exec = false;
+    if (stem_resolvable && (size_t)(dot - name) >= c->prefix_len) {
+        exec_checked = true;
+        is_exec = comp_file_executable(c, name);
+        if (is_exec) {
+            BwStrBuf stem = {0};
+            if (!bw_sb_append(&stem, name, (size_t)(dot - name))) c->ok = false;
+            else {
+                c->ok = c->add(stem.data, false, c->add_ctx);
+                if (c->ok) ++c->added;
+            }
+            bw_sb_destroy(&stem);
+            if (!c->ok) return false;
+        }
     }
-    if (memchr(c->prefix, '.', c->prefix_len)) {
-        c->ok = c->add(name, false, c->add_ctx);
-        if (c->ok) ++c->added;
+    if (!stem_resolvable || memchr(c->prefix, '.', c->prefix_len)) {
+        if (!exec_checked) is_exec = comp_file_executable(c, name);
+        if (is_exec) {
+            c->ok = c->add(name, false, c->add_ctx);
+            if (c->ok) ++c->added;
+        }
     }
     return c->ok;
 #else
@@ -148,7 +152,7 @@ static void shell_complete_provider(BwCompKind kind, const char *prefix, size_t 
 {
     BwShell *sh = userdata;
     if (!sh || kind == BW_COMP_PATH) return;
-    ShellCompCtx c = {sh, prefix, prefix_len, add, add_ctx, NULL, NULL, 0, 0, true};
+    ShellCompCtx c = {sh, prefix, prefix_len, add, add_ctx, NULL, NULL, NULL, 0, 0, true};
     if (kind == BW_COMP_VAR) {
         if (prefix_len && prefix[0] == '$') {
             size_t skip = (prefix_len >= 2 && prefix[1] == '{') ? 2u : 1u;
@@ -170,6 +174,7 @@ static void shell_complete_provider(BwCompKind kind, const char *prefix, size_t 
     const char *path = bw_var_get(sh, "PATH");
     if (!c.ok || !path) return;
     c.pathext = bw_var_get(sh, "PATHEXT");
+    c.path = path;
 #ifdef _WIN32
     const char sep = ';';
 #else
