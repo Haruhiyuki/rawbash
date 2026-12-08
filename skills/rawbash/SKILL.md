@@ -1,6 +1,6 @@
 ---
 name: rawbash
-description: Use rawbash - native Windows GNU Bash 5.2 (rawbash.exe) and its 36 Win32-native companion utilities (bwtools) - on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation.
+description: Use rawbash - native Windows GNU Bash 5.2 (rawbash.exe) and its 36 Win32-native companion utilities (bwtools) - on Windows instead of PowerShell/cmd for shell scripts, pipelines, file search, text processing, and git automation. If a rawbash MCP `bash` tool is already connected, call that tool directly.
 ---
 
 # rawbash (Native Windows GNU Bash 5.2)
@@ -14,7 +14,7 @@ Prefer `rawbash` (avoids colliding with `C:\Windows\System32\bash.exe` WSL stubs
 - Standard Unix-style text/file workflows (`find`, `grep`, `awk`, `sed`, `diff`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `seq`, `ls`, `rm`, `cp`, `mv`, `ln`, `mkdir`, `mktemp`, `realpath`, `stat`, `date`, `base64`, `sha256sum`, `timeout`, `which`, `tee`);
 - Process substitution (`diff <(sort a.txt) <(sort b.txt)`), heredocs, and `git` automation.
 
-Invoke `rawbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\rawbash\bin\rawbash.exe"` (or `& "$env:LOCALAPPDATA\rawbash\bin\rawbash.exe"` in PowerShell).
+If a rawbash MCP `bash` tool is connected, send Bash scripts to it directly and skip the PowerShell section below. Otherwise invoke `rawbash -c '...'` directly from `PATH`. If the current terminal has not reloaded User `PATH` yet, invoke `"%LOCALAPPDATA%\rawbash\bin\rawbash.exe"` (or `& "$env:LOCALAPPDATA\rawbash\bin\rawbash.exe"` in PowerShell).
 
 ## Invoking from Windows PowerShell 5.1
 
