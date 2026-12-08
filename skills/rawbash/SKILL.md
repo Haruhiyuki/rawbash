@@ -40,25 +40,38 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
 
 ## Critical Rules (Unlike Git Bash / MSYS2)
 
-1. **Zero path rewriting - never use `/c/Users/...`:**
-   - Use standard relative paths (`src/app.ts`) or native Windows paths (`C:/Users/...` or `C:\Users\...`).
+1. **Zero path rewriting & Windows path quoting:**
+   - **Never use `/c/Users/...`** (Git Bash mount paths do not exist; `/c/...` resolves to `<current-drive>:\c\...`).
+   - Use relative paths (`src/app.ts`) or native Windows paths. For hand-typed drive paths, prefer forward slashes (`C:/Users/...`) or single-quoted backslashes (`'C:\Users\...'`) so Bash does not treat `\` as an escape character.
+   - Passing path values through variables works safely as-is (`p=$(mktemp) || exit 1; cat "$p"` — expanded backslashes are not re-parsed as Bash escapes). When printing a path to paste back as Bash source, format it with `printf '%q\n' "$p"`.
    - Flags and slash arguments (`/F`, `/c`, `/api/v1`) are passed untouched to external executables.
-   - `/dev/null` maps to `NUL` **only** as a redirection target (`>/dev/null 2>&1`).
-   - `bwtools` treats `tee /dev/stderr` and `tee /dev/stdout` as file paths. Use Bash redirection `>&2` for stderr and normal stdout for stdout.
-2. **Tool precedence (`--tools-first`):**
+2. **Temporary files (do not hardcode `/tmp/...`):**
+   - `/tmp` is not virtualized (it resolves to `<current-drive>:\tmp`). Always create temporary files/directories via `mktemp` or `"${TMPDIR:?}"`:
+     - `d=$(mktemp -d) || exit 1` then use `"$d/out.txt"`;
+     - or `d=$(mktemp -d -p "${TMPDIR:?}") || exit 1` (`rawbash` initializes and exports `TMPDIR` from `TEMP`/`TMP`, and `bwtools mktemp` honors `TMPDIR`).
+3. **Device paths (`/dev/null`, `/dev/std*`, `/dev/fd/N`):**
+   - Shell **redirections** support `/dev/null` (maps to `NUL`), `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N` (duplicates the shell's current virtual descriptor, e.g. `>/dev/null 2>&1`, `echo err >/dev/stderr`, `exec 3>out; cmd >/dev/fd/3`).
+   - Ordinary command **file operands** (such as `cat /dev/null`, `diff /dev/null a.txt`, `tee /dev/stderr`) are **not** virtualized. Use Shell redirections instead:
+     - Empty input: `cat </dev/null`, `grep x - </dev/null`, `diff -u - a.txt </dev/null`;
+     - Stderr only: `>&2`; both stdout and stderr: `producer | tee >(cat >&2)`.
+4. **`PATH` separator is `;` (not `:`):**
+   - Append or prepend directories with `;`, avoiding empty segments when `PATH` is unset:
+     - `export PATH="$PWD/bin${PATH:+;$PATH}"`
+     - Cross-platform scripts: `case $OSTYPE in mswin) sep=';' ;; *) sep=':' ;; esac; export PATH="$PWD/bin${PATH:+$sep$PATH}"`
+5. **Tool precedence (`--tools-first`):**
    - By default, the 36 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
    - Windows `System32` ships its own `find.exe`, `sort.exe`, and `timeout.exe` earlier in `PATH`. Pass `rawbash --tools-first -c '...'` (or `--tools=before-system32`, or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) whenever you want POSIX `find`/`sort`/`timeout` to win over `System32` automatically while still keeping user tools ahead of `bwtools`. Alternatively invoke `bwtools find ...`, `bwtools sort ...`, or `bwtools timeout ...`.
    - Every `bwtools` utility supports `--help` and standard exit codes.
-3. **CRLF from Windows CLI tools:**
+6. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).
    - When capturing output from native Windows tools (`where`, `cmd`, `powershell`) in `$(...)` or `read`, enable `shopt -s igncr` at the top of the script.
-4. **Process-tree cleanup (Job Object):**
+7. **Process-tree cleanup (Job Object):**
    - Background jobs (`server &`, `jobs`, `kill -0`, `wait`) work inside a single `rawbash -c` invocation.
    - Because `rawbash` attaches all descendants to a Windows Job Object with `KILL_ON_JOB_CLOSE`, every child process is automatically terminated when `rawbash` exits. Do not expect background daemons to survive after `rawbash` finishes.
-5. **`.bat` / `.cmd` safety boundary:**
+8. **`.bat` / `.cmd` safety boundary:**
    - Batch paths with parentheses (such as `C:\Program Files (x86)\...`) are allowed.
    - Arguments passed to `.bat`/`.cmd` wrappers cannot contain `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) or control characters (other than horizontal tab `\t`).
-6. **Scoped process substitution:**
+9. **Scoped process substitution:**
    - `<(cmd)` and `>(cmd)` are scoped to their enclosing command and backed by per-user Win32 Named Pipes. Do not persist them across commands via `exec 3< <(cmd)`.
 
 ## Quick Examples
@@ -68,6 +81,17 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
 rawbash --tools-first -euo pipefail -c '
   find src -name "*.ts" | xargs grep -n "TODO" || true
   diff -u <(sort expected.txt) <(sort actual.txt)
+'
+
+# Safe temp workspace + redirection FD aliases + PATH update
+rawbash --tools-first -euo pipefail -c '
+  d=$(mktemp -d) || exit 1
+  cleanup() { rm -rf -- "$d"; }
+  trap cleanup EXIT
+  printf "hello\n" > "$d/out.txt"
+  diff -u - "$d/out.txt" </dev/null || true
+  echo "diagnostic" >/dev/stderr
+  export PATH="$PWD/bin${PATH:+;$PATH}"
 '
 
 # Capturing Windows native tool output cleanly

@@ -14,7 +14,7 @@ rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
 
 在 Windows 上用 Bash，通常要么装一套 POSIX 模拟环境（Git Bash、MSYS2、Cygwin），要么跑一个 Linux 虚拟机（WSL）。rawbash 换了个思路：语法是 Bash，操作的却是普通的 Windows 进程、路径和文件。
 
-- **路径原样传递。** `/F`、`/c`、`/api/v1` 会按你写的样子交给程序，没有 `/c/Users/...` 这类虚拟挂载；`>/dev/null` 照样能用。
+- **路径原样传递。** `/F`、`/c`、`/api/v1` 会按你写的样子交给程序，没有 `/c/Users/...` 这类虚拟挂载；Shell 重定向支持 `/dev/null`、`/dev/stdin`、`/dev/stdout`、`/dev/stderr` 和 `/dev/fd/N`。临时文件建议用 `mktemp` 或 `"${TMPDIR:?}"`，拼接 `PATH` 使用分号（`export PATH="$PWD/bin${PATH:+;$PATH}"`）。
 - **不留孤儿进程。** Shell 启动的所有进程都放在同一个 Job Object 里，退出 Shell 或取消命令时，整棵进程树会一起结束。
 - **UTF-8 与二进制安全。** 管道和重定向直接使用原生句柄，输出不会被代码页或 CRT 文本模式改动。
 - **小巧、独立。** 两个程序都只依赖系统 DLL（`KERNEL32`、`ADVAPI32` 和 UCRT）。

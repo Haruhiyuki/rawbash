@@ -14,7 +14,7 @@ rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
 
 Bash on Windows usually means either emulating a POSIX system (Git Bash, MSYS2, Cygwin) or running Linux in a VM (WSL). rawbash takes a different route: it speaks Bash, but works with ordinary Windows processes, paths, and files.
 
-- **Paths are left alone.** `/F`, `/c`, and `/api/v1` reach the program exactly as you typed them. There's no `/c/Users/...` mount table, though `>/dev/null` still works.
+- **Paths are left alone.** `/F`, `/c`, and `/api/v1` reach the program exactly as you typed them. There's no `/c/Users/...` mount table, though shell redirections support `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N`. Use `mktemp` or `"${TMPDIR:?}"` for temp files and `;` when appending to `PATH` (`export PATH="$PWD/bin${PATH:+;$PATH}"`).
 - **No orphaned processes.** Everything the shell starts runs inside a Job Object, so exiting the shell or cancelling a command takes down the whole process tree.
 - **UTF-8 and binary-safe I/O.** Pipes and redirections use raw handles. Output is never mangled by code pages or CRT text mode.
 - **Small and self-contained.** Both binaries depend only on system DLLs (`KERNEL32`, `ADVAPI32`, and the UCRT).

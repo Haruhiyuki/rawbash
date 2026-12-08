@@ -55,15 +55,15 @@ Prompt escapes like `\w` and `\u` strip control characters, so a directory name 
 
 Expansion follows Bash's order: braces, tilde, then parameters, arithmetic, and command and process substitution left to right, followed by word splitting, globbing, and quote removal.
 
-The current directory is tracked per shell context rather than through `SetCurrentDirectoryW`, which is process-wide and unsafe with threaded subshells. Long paths are converted to the `\\?\` form automatically. Arguments are otherwise never rewritten; the only special case is a redirection target that expands to exactly `/dev/null`, which maps to `NUL`.
+The current directory is tracked per shell context rather than through `SetCurrentDirectoryW`, which is process-wide and unsafe with threaded subshells. Long paths are converted to the `\\?\` form automatically. Arguments are otherwise never rewritten. For shell redirection targets only, exact `/dev/null` maps to `NUL`, and on Windows exact `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N` duplicate the corresponding virtual descriptor from the shell's current FD table (sharing offset and access mode without re-opening or truncating, following GNU Bash 5.2's fallback emulation on systems without `/dev/fd` — note that unlike Linux where `/dev/fd/N` re-opens the file with the redirection mode, `>/dev/fd/3` on Windows duplicates FD 3 like `>&3` and does not expose high FDs to external child processes).
 
-Variable names are case-sensitive inside the shell, as in Bash. On startup, Windows' `Path` is imported as `PATH`, and `HOME` and `TMPDIR` are filled in from `USERPROFILE` and `TEMP` if unset. When building a child's environment block, rawbash removes case-insensitive duplicates and keeps the hidden `=C:` drive entries.
+Variable names are case-sensitive inside the shell, as in Bash. On startup, Windows' `Path` is imported as `PATH`, and `HOME` and `TMPDIR` are filled in from `USERPROFILE` and `TEMP`/`TMP` if unset; `bwtools mktemp` honors `TMPDIR` before falling back to `GetTempPathW()`. When building a child's environment block, rawbash removes case-insensitive duplicates and preserves Windows' hidden `=...` entries (such as `=C:` and `=ExitCode`).
 
 All I/O is binary. `\r` is preserved unless you enable `shopt -s igncr`.
 
 ## The utilities
 
-`bwtools.exe` implements 28 commands with familiar Unix interfaces on top of the same platform layer the shell uses. It doesn't link against the shell's parser or runtime.
+`bwtools.exe` implements 36 commands with familiar Unix interfaces on top of the same platform layer the shell uses. It doesn't link against the shell's parser or runtime.
 
 `bwtools --install <dir>` creates one `.exe` per command, using hard links when possible. It won't overwrite existing files and rolls back if anything fails partway. Unknown options are errors rather than being silently ignored.
 
@@ -79,7 +79,7 @@ There are two installers that do the same thing:
 Both place files under `%LOCALAPPDATA%\rawbash`:
 
 - `bin\rawbash.exe` and `bin\bwtools.exe`, plus `bin\bash.exe` as a hard link to `rawbash.exe`. The `rawbash` name exists because `System32\bash.exe` (the WSL launcher) is on the system `PATH`, which Windows searches before the user `PATH`.
-- `tools\` with the 28 utilities.
+- `tools\` with the 36 utilities.
 - `install-manifest.json`, which records what was installed so `uninstall` can remove it cleanly.
 
 The user `PATH` is edited in the registry directly, preserving `REG_EXPAND_SZ` and any `%VAR%` references. `bin` is prepended and `tools` is appended, so existing tools keep priority.
@@ -88,6 +88,6 @@ The agent skill is written to `~/.agents/skills/rawbash/` and to any existing `.
 
 ## Testing
 
-On macOS and Linux, the engine and utilities build against `src/pal/host_posix/` and run under AddressSanitizer and UBSan. That covers the base library, parser, expander, line editor, runtime, builtins, and all 28 utilities. When GNU Bash 5 is on `PATH`, 82 differential tests also run.
+On macOS and Linux, the engine and utilities build against `src/pal/host_posix/` and run under AddressSanitizer and UBSan. That covers the base library, parser, expander, line editor, runtime, builtins, and all 36 utilities. When GNU Bash 5 is on `PATH`, 88+ differential tests also run.
 
 On Windows, CI builds with both MSVC and MinGW, runs the same unit tests, and runs `tests/win32/test_win32_e2e.c` for ConPTY, Job Object, named pipe, and NTFS behavior. It also checks that the release binaries import only `KERNEL32`, `ADVAPI32`, and the UCRT.
