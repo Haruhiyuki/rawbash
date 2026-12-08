@@ -145,6 +145,7 @@ jobs:
 
       - name: Submit winget-pkgs update PR (when WINGET_GITHUB_TOKEN is configured)
         if: steps.meta.outputs.has_winget_token == 'true'
+        continue-on-error: true
         uses: vedantmgoyal9/winget-releaser@main
         with:
           identifier: Haruhiyuki.rawbash
