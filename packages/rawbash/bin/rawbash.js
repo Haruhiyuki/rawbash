@@ -3,9 +3,9 @@ import path from 'node:path';
 import {
     BWTOOLS_APPLETS,
     checkForUpdate,
-    createShellEnv,
     defaultPrefix,
     doctor,
+    ensureToolsDir,
     install,
     resolveBinaries,
     resolveSkillPath,
@@ -36,6 +36,10 @@ Options:
   --force              Reinstall even if already on the target version (with \`upgrade\`)
   --offline            Skip online update check (with \`doctor\`)
   --cwd <dir>          Default working directory for \`mcp\`
+  --tools-precedence <mode>
+                       PATH precedence for bwtools in \`mcp\` (append|before-system32|prepend)
+  --tools-first        Shorthand for \`--tools-precedence before-system32\` (with \`mcp\`)
+  --max-concurrent <n> Max concurrent tool calls for \`mcp\` (default: 8)
   --skill-dir <dir>    Additional global skill directory (repeatable)
   --no-tools           Skip expanding the ${BWTOOLS_APPLETS.length} bwtools utilities
   --no-path            Skip modifying Windows User PATH
@@ -50,6 +54,8 @@ function parseArgs(argv) {
         fromDir: undefined,
         version: undefined,
         cwd: undefined,
+        toolsPrecedence: undefined,
+        maxConcurrentCalls: undefined,
         checkOnly: false,
         force: false,
         offline: false,
@@ -68,6 +74,17 @@ function parseArgs(argv) {
             opts.version = argv[++i];
         } else if (a === '--cwd' && argv[i + 1]) {
             opts.cwd = argv[++i];
+        } else if (a === '--tools-precedence' && argv[i + 1]) {
+            opts.toolsPrecedence = argv[++i];
+        } else if (a === '--tools-first') {
+            opts.toolsPrecedence = 'before-system32';
+        } else if (a === '--max-concurrent' && argv[i + 1]) {
+            const n = Number.parseInt(argv[++i], 10);
+            if (!Number.isInteger(n) || n <= 0) {
+                console.error(`rawbash: invalid --max-concurrent value '${argv[i]}'`);
+                process.exit(2);
+            }
+            opts.maxConcurrentCalls = n;
         } else if (a === '--skill-dir' && argv[i + 1]) {
             opts.extraSkillDirs.push(argv[++i]);
         } else if (a === '--check') {
@@ -178,21 +195,31 @@ async function main() {
         process.exit(res.ok ? 0 : 1);
     } else if (command === 'mcp') {
         let bashPath = null;
-        let env = null;
+        let toolsDir = null;
         if (opts.fromDir) {
             const resolved = resolveBinaries({ fromDir: opts.fromDir });
             bashPath = resolved.bashPath;
-            env = createShellEnv(process.env, { fromDir: opts.fromDir });
+            if (resolved.bwtoolsPath) {
+                toolsDir = ensureToolsDir(undefined, { fromDir: opts.fromDir });
+            }
         } else {
             try {
                 const resolved = resolveBinaries();
                 bashPath = resolved.bashPath;
-                env = createShellEnv(process.env);
+                if (resolved.bwtoolsPath) {
+                    toolsDir = ensureToolsDir(undefined);
+                }
             } catch {
                 // Fall back to installed %LOCALAPPDATA%\rawbash or PATH auto-detection.
             }
         }
-        startMcpServer({ bashPath, env, cwd: opts.cwd });
+        startMcpServer({
+            bashPath,
+            toolsDir,
+            cwd: opts.cwd,
+            toolsPrecedence: opts.toolsPrecedence,
+            maxConcurrentCalls: opts.maxConcurrentCalls,
+        });
     } else if (command === 'path') {
         const { bashPath } = resolveBinaries({ fromDir: opts.fromDir });
         console.log(bashPath);

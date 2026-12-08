@@ -2,16 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { exec, DEFAULT_MAX_OUTPUT_BYTES } from './exec.js';
 
-const SERVER_INFO = { name: 'rawbash', version: '0.2.2' };
+const SERVER_INFO = { name: 'rawbash', version: '0.3.0' };
 const DEFAULT_PROTOCOL = '2024-11-05';
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
-const MAX_OUTPUT_BYTES = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_MAX_CONCURRENT_CALLS = 8;
 const UPDATE_CHECK_INTERVAL_SEC = 86_400;
+const VALID_PRECEDENCE = new Set(['append', 'before-system32', 'prepend']);
 
 function maybeRefreshUpdateCache() {
     if (process.env.CI || process.env.RAWBASH_NO_UPDATE_CHECK === '1' || process.env.RAWBASH_NO_UPDATE_CHECK === 'true') {
@@ -77,29 +78,68 @@ const TOOL_SCHEMA = {
     },
 };
 
-function appendPathBack(env, dir) {
-    if (!dir || !fs.existsSync(dir)) return env;
-    const out = { ...env };
+function resolvePrecedence(rawValue) {
+    if (!rawValue) return 'append';
+    const val = String(rawValue).trim().toLowerCase();
+    if (val === 'tools-first') return 'before-system32';
+    if (VALID_PRECEDENCE.has(val)) return val;
+    throw new RangeError(
+        `Invalid toolsPrecedence '${rawValue}'. Expected 'append', 'before-system32', or 'prepend'.`
+    );
+}
+
+function findExecutableInPath(names, env = process.env) {
     const sep = process.platform === 'win32' ? ';' : ':';
-    const pathKey = Object.keys(out).find((k) => k.toLowerCase() === 'path') || 'PATH';
-    const current = out[pathKey] || '';
-    const entries = current.split(sep).filter(Boolean);
-    const norm = (s) => (process.platform === 'win32' ? s.trim().replace(/[\\/]+$/, '').toLowerCase() : s.trim());
-    if (!entries.some((e) => norm(e) === norm(dir))) {
-        out[pathKey] = current ? `${current}${sep}${dir}` : dir;
+    const pathKey = Object.keys(env || {}).find((k) => k.toLowerCase() === 'path') || 'PATH';
+    const raw = (env && env[pathKey]) || '';
+    if (!raw) return null;
+    for (const rawDir of raw.split(sep)) {
+        const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+        if (!dir) continue;
+        for (const name of names) {
+            const candidate = path.join(dir, name);
+            try {
+                if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                    return path.resolve(candidate);
+                }
+            } catch {
+                // Ignore inaccessible PATH entries.
+            }
+        }
     }
-    return out;
+    return null;
 }
 
 function autoResolveRuntime(options = {}) {
     const explicitEnv = options.env || null;
-    const explicitTools = options.toolsDir || null;
+    const explicitTools = options.toolsDir ? path.resolve(options.toolsDir) : null;
+    const envPrecedence = process.env.RAWBASH_TOOLS_PRECEDENCE;
+    const toolsPrecedence = resolvePrecedence(
+        options.toolsPrecedence || (envPrecedence && envPrecedence !== 'off' ? envPrecedence : 'append')
+    );
+    const envPolicy = options.envPolicy || 'inherit';
 
-    if (options.bashPath && fs.existsSync(options.bashPath)) {
-        return { bashPath: options.bashPath, toolsDir: explicitTools, env: explicitEnv };
+    if (options.bashPath) {
+        const pinned = path.resolve(options.bashPath);
+        if (!fs.existsSync(pinned)) {
+            throw new Error(`Explicit bashPath does not exist: ${pinned}`);
+        }
+        return {
+            bashPath: pinned,
+            toolsDir: explicitTools,
+            env: explicitEnv,
+            toolsPrecedence,
+            envPolicy,
+        };
     }
     if (process.env.RAWBASH_BIN && fs.existsSync(process.env.RAWBASH_BIN)) {
-        return { bashPath: process.env.RAWBASH_BIN, toolsDir: explicitTools, env: explicitEnv };
+        return {
+            bashPath: path.resolve(process.env.RAWBASH_BIN),
+            toolsDir: explicitTools,
+            env: explicitEnv,
+            toolsPrecedence,
+            envPolicy,
+        };
     }
 
     const here = path.dirname(fileURLToPath(import.meta.url));
@@ -118,167 +158,68 @@ function autoResolveRuntime(options = {}) {
             if (fs.existsSync(p)) {
                 const discoveredTools = path.join(root, 'tools');
                 return {
-                    bashPath: p,
+                    bashPath: path.resolve(p),
                     toolsDir: explicitTools || (fs.existsSync(discoveredTools) ? discoveredTools : null),
                     env: explicitEnv,
+                    toolsPrecedence,
+                    envPolicy,
                 };
             }
         }
     }
 
+    // Preserve auto-discovery for custom-prefix installs exposed on PATH.
+    const fromPath = findExecutableInPath(
+        process.platform === 'win32' ? ['rawbash.exe', 'bash.exe'] : ['rawbash', 'bash'],
+        explicitEnv || process.env
+    );
+    if (fromPath) {
+        const siblingTools = path.resolve(path.dirname(fromPath), '..', 'tools');
+        return {
+            bashPath: fromPath,
+            toolsDir: explicitTools || (fs.existsSync(siblingTools) ? siblingTools : null),
+            env: explicitEnv,
+            toolsPrecedence,
+            envPolicy,
+        };
+    }
+
     return {
-        bashPath: process.env.RAWBASH_BIN || (process.platform === 'win32' ? 'rawbash.exe' : 'bash'),
+        bashPath: null,
         toolsDir: explicitTools,
         env: explicitEnv,
+        toolsPrecedence,
+        envPolicy,
     };
 }
 
-function terminateTree(child) {
-    if (!child || !child.pid) return;
-    if (process.platform === 'win32') {
-        try {
-            child.kill('SIGKILL');
-        } catch {
-            // Child already exited.
-        }
-    } else {
-        try {
-            process.kill(-child.pid, 'SIGKILL');
-        } catch {
-            try {
-                child.kill('SIGKILL');
-            } catch {
-                // Already exited.
-            }
-        }
+function formatByteLimit(bytes) {
+    if (bytes >= 1024 && bytes % 1024 === 0) {
+        return `${bytes / 1024} KB`;
     }
-    try { child.stdout?.destroy(); } catch {}
-    try { child.stderr?.destroy(); } catch {}
+    return `${bytes} bytes`;
 }
 
-function runCommand(runtime, { command, cwd, timeoutMs, onStart }) {
-    return new Promise((resolve) => {
-        const workdir = cwd ? path.resolve(cwd) : process.cwd();
-        if (!fs.existsSync(workdir)) {
-            resolve({
-                stdout: '',
-                stderr: `Working directory does not exist: ${workdir}`,
-                exitCode: 1,
-                timedOut: false,
-                cancelled: false,
-                spawnError: true,
-            });
-            return;
-        }
-
-        const baseEnv = runtime.env
-            ? appendPathBack(runtime.env, runtime.toolsDir)
-            : appendPathBack(process.env, runtime.toolsDir);
-
-        const child = spawn(runtime.bashPath, ['-s'], {
-            cwd: workdir,
-            env: baseEnv,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            detached: process.platform !== 'win32',
-            windowsHide: true,
-        });
-
-        const stdoutChunks = [];
-        const stderrChunks = [];
-        let totalBytes = 0;
-        let truncated = false;
-        let timedOut = false;
-        let cancelled = false;
-        let settled = false;
-
-        const finish = (result) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            resolve(result);
-        };
-
-        const cancel = () => {
-            if (settled) return;
-            cancelled = true;
-            terminateTree(child);
-            const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-            const stderr = Buffer.concat(stderrChunks).toString('utf8');
-            finish({ stdout, stderr, exitCode: 130, timedOut: false, cancelled: true, spawnError: false });
-        };
-
-        if (onStart) onStart({ cancel });
-
-        const collect = (chunks) => (chunk) => {
-            if (totalBytes >= MAX_OUTPUT_BYTES) {
-                truncated = true;
-                return;
-            }
-            const remaining = MAX_OUTPUT_BYTES - totalBytes;
-            if (chunk.length > remaining) {
-                chunks.push(chunk.subarray(0, remaining));
-                totalBytes += remaining;
-                truncated = true;
-            } else {
-                chunks.push(chunk);
-                totalBytes += chunk.length;
-            }
-        };
-
-        child.stdout.on('data', collect(stdoutChunks));
-        child.stderr.on('data', collect(stderrChunks));
-
-        const timer = setTimeout(() => {
-            timedOut = true;
-            terminateTree(child);
-            const stdout = Buffer.concat(stdoutChunks).toString('utf8');
-            const stderr = Buffer.concat(stderrChunks).toString('utf8');
-            finish({ stdout, stderr, exitCode: 124, timedOut: true, cancelled: false, spawnError: false });
-        }, timeoutMs);
-
-        child.on('error', (err) => {
-            finish({
-                stdout: '',
-                stderr: `Failed to spawn ${runtime.bashPath}: ${err.message}`,
-                exitCode: 127,
-                timedOut: false,
-                cancelled: false,
-                spawnError: true,
-            });
-        });
-
-        child.on('close', (code, signal) => {
-            let stdout = Buffer.concat(stdoutChunks).toString('utf8');
-            const stderr = Buffer.concat(stderrChunks).toString('utf8');
-            if (truncated) {
-                stdout += '\n[output truncated at 512 KB]';
-            }
-            finish({
-                stdout,
-                stderr,
-                exitCode: timedOut ? 124 : (cancelled ? 130 : (typeof code === 'number' ? code : (signal ? 128 : 1))),
-                timedOut,
-                cancelled,
-                spawnError: false,
-            });
-        });
-
-        child.stdin.on('error', () => {
-            // Ignore EPIPE when command exits before consuming stdin.
-        });
-        const script = command.endsWith('\n') ? command : `${command}\n`;
-        child.stdin.end(script, 'utf8');
-    });
-}
-
-function formatToolOutput(res, timeoutMs) {
+function formatToolOutput(res, timeoutMs, maxOutputBytes) {
     const parts = [];
-    if (res.stdout) parts.push(res.stdout.replace(/\r?\n$/, ''));
+    let stdout = res.stdout || '';
+    if (res.truncated) {
+        stdout += `\n[output truncated at ${formatByteLimit(maxOutputBytes)}]`;
+    }
+    if (stdout) parts.push(stdout.replace(/\r?\n$/, ''));
     if (res.stderr) parts.push(`[stderr]\n${res.stderr.replace(/\r?\n$/, '')}`);
     if (res.cancelled) {
-        parts.push('[cancelled by client; process tree terminated]');
+        parts.push(
+            res.cleanupTimedOut
+                ? '[cancelled by client; cleanup timed out — descendant processes may still be running]'
+                : '[cancelled by client; process tree terminated]'
+        );
     } else if (res.timedOut) {
-        parts.push(`[timed out after ${timeoutMs} ms; process tree terminated]`);
+        parts.push(
+            res.cleanupTimedOut
+                ? `[timed out after ${timeoutMs} ms; cleanup timed out — descendant processes may still be running]`
+                : `[timed out after ${timeoutMs} ms; process tree terminated]`
+        );
     } else if (res.exitCode !== 0) {
         parts.push(`[exit_code: ${res.exitCode}]`);
     }
@@ -300,8 +241,13 @@ function sendError(id, code, message) {
 export function startMcpServer(options = {}) {
     const runtime = autoResolveRuntime(options);
     const defaultCwd = options.cwd ? path.resolve(options.cwd) : null;
+    const maxConcurrentCalls = Number.isInteger(options.maxConcurrentCalls) && options.maxConcurrentCalls > 0
+        ? options.maxConcurrentCalls
+        : DEFAULT_MAX_CONCURRENT_CALLS;
+    const maxOutputBytes = typeof options.maxOutputBytes === 'number' && options.maxOutputBytes >= 0
+        ? options.maxOutputBytes
+        : DEFAULT_MAX_OUTPUT_BYTES;
     const activeCalls = new Map();
-    const cancelledIds = new Set();
     maybeRefreshUpdateCache();
 
     const rl = readline.createInterface({
@@ -323,9 +269,9 @@ export function startMcpServer(options = {}) {
             });
             return;
         }
-        if (cancelledIds.delete(id)) {
+        if (activeCalls.size >= maxConcurrentCalls) {
             sendResult(id, {
-                content: [{ type: 'text', text: '[cancelled by client]' }],
+                content: [{ type: 'text', text: `Too many concurrent tool calls (limit: ${maxConcurrentCalls}).` }],
                 isError: true,
             });
             return;
@@ -335,24 +281,33 @@ export function startMcpServer(options = {}) {
         if (typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)) {
             timeoutMs = Math.max(100, Math.min(MAX_TIMEOUT_MS, Math.floor(args.timeout_ms)));
         }
+
+        const controller = new AbortController();
+        activeCalls.set(id, controller);
         try {
-            const res = await runCommand(runtime, {
-                command: args.command,
-                cwd,
+            const res = await exec(args.command, {
+                bashPath: runtime.bashPath || undefined,
+                toolsDir: runtime.toolsDir || undefined,
+                includeTools: runtime.toolsDir !== null || !runtime.bashPath,
+                toolsPrecedence: runtime.toolsPrecedence,
+                envPolicy: runtime.envPolicy,
+                baseEnv: runtime.env || process.env,
+                cwd: cwd || undefined,
                 timeoutMs,
-                onStart: (ctrl) => {
-                    activeCalls.set(id, ctrl);
-                    if (cancelledIds.delete(id)) ctrl.cancel();
-                },
+                maxOutputBytes,
+                signal: controller.signal,
             });
             activeCalls.delete(id);
             sendResult(id, {
-                content: [{ type: 'text', text: formatToolOutput(res, timeoutMs) }],
-                isError: Boolean(res.spawnError || res.timedOut || res.cancelled || res.exitCode !== 0),
+                content: [{ type: 'text', text: formatToolOutput(res, timeoutMs, maxOutputBytes) }],
+                isError: Boolean(res.timedOut || res.cancelled || res.exitCode !== 0),
             });
         } catch (err) {
             activeCalls.delete(id);
-            sendError(id, -32603, err.message || 'Internal error');
+            sendResult(id, {
+                content: [{ type: 'text', text: `[stderr]\n${err.message || 'Execution error'}` }],
+                isError: true,
+            });
         }
     }
 
@@ -389,9 +344,10 @@ export function startMcpServer(options = {}) {
         if (method === 'notifications/cancelled') {
             const reqId = params && params.requestId;
             if (reqId !== undefined) {
-                const ctrl = activeCalls.get(reqId);
-                if (ctrl) ctrl.cancel();
-                else cancelledIds.add(reqId);
+                const controller = activeCalls.get(reqId);
+                if (controller) {
+                    controller.abort();
+                }
             }
             return;
         }
@@ -431,8 +387,8 @@ export function startMcpServer(options = {}) {
     });
 
     const cleanupAll = () => {
-        for (const ctrl of activeCalls.values()) {
-            ctrl.cancel();
+        for (const controller of activeCalls.values()) {
+            controller.abort();
         }
         activeCalls.clear();
     };
@@ -443,7 +399,27 @@ export function startMcpServer(options = {}) {
     return rl;
 }
 
+function parseStandaloneArgs(argv) {
+    const opts = {};
+    for (let i = 0; i < argv.length; i += 1) {
+        const a = argv[i];
+        if (a === '--cwd' && argv[i + 1]) {
+            opts.cwd = argv[++i];
+        } else if (a === '--tools-precedence' && argv[i + 1]) {
+            opts.toolsPrecedence = argv[++i];
+        } else if (a === '--tools-first') {
+            opts.toolsPrecedence = 'before-system32';
+        } else if (a === '--max-concurrent' && argv[i + 1]) {
+            const n = Number.parseInt(argv[++i], 10);
+            if (Number.isInteger(n) && n > 0) opts.maxConcurrentCalls = n;
+        } else if (a === '--bash' && argv[i + 1]) {
+            opts.bashPath = argv[++i];
+        }
+    }
+    return opts;
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
-    startMcpServer();
+    startMcpServer(parseStandaloneArgs(process.argv.slice(2)));
 }

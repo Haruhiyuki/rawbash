@@ -1,0 +1,436 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+    DEFAULT_ALLOWLIST_WIN32,
+    createShellEnv,
+    ensureToolsDir,
+    ensureToolsDirAsync,
+    exec,
+    filterEnv,
+    hasAsarArchiveSegment,
+    reorderPathForTools,
+    resolveBinaries,
+    resolveUnpackedPath,
+    skillPath,
+    tryResolveSkillPath,
+} from '../../packages/rawbash/index.js';
+
+const HOST_BASH = process.env.TEST_BASH_PATH || '/bin/bash';
+const BUILT_BASH = path.resolve(process.env.BUILT_BASH_PATH || 'build-host/src/bash');
+let passed = 0;
+
+async function test(name, fn) {
+    try {
+        await fn();
+        passed += 1;
+        console.log(`  [PASS] ${name}`);
+    } catch (err) {
+        console.error(`  [FAIL] ${name}`);
+        console.error(err);
+        process.exitCode = 1;
+    }
+}
+
+console.log(`Running rawbash SDK & MCP tests (bash=${HOST_BASH})...`);
+
+await test('reorderPathForTools: before-system32 inserts before System32 with quotes/case/slashes', () => {
+    const winEnv = { SystemRoot: 'C:\\Windows' };
+    const tools = 'C:\\Users\\dev\\AppData\\Local\\rawbash\\tools';
+    const raw = 'C:\\Bin;;"c:/windows/system32/";C:\\Other;' + tools;
+    const out = reorderPathForTools(raw, tools, 'before-system32', { platform: 'win32', env: winEnv });
+    assert.equal(out, `C:\\Bin;;${tools};"c:/windows/system32/";C:\\Other`);
+});
+
+await test('reorderPathForTools: before-system32 matches literal %SystemRoot%\\System32 and %WINDIR%\\System32', () => {
+    const winEnv = { SystemRoot: 'D:\\Win' };
+    const tools = 'D:\\rawbash\\tools';
+    const out1 = reorderPathForTools('D:\\A;%SystemRoot%\\System32;D:\\B', tools, 'before-system32', {
+        platform: 'win32',
+        env: winEnv,
+    });
+    assert.equal(out1, 'D:\\A;D:\\rawbash\\tools;%SystemRoot%\\System32;D:\\B');
+
+    const out2 = reorderPathForTools('D:\\A;%WINDIR%/system32/;D:\\B', tools, 'before-system32', {
+        platform: 'win32',
+        env: winEnv,
+    });
+    assert.equal(out2, 'D:\\A;D:\\rawbash\\tools;%WINDIR%/system32/;D:\\B');
+});
+
+await test('reorderPathForTools: before-system32 falls back to append when System32 absent', () => {
+    const out = reorderPathForTools('C:\\A;C:\\B', 'C:\\tools', 'before-system32', {
+        platform: 'win32',
+        env: { SystemRoot: 'C:\\Windows' },
+    });
+    assert.equal(out, 'C:\\A;C:\\B;C:\\tools');
+});
+
+await test('reorderPathForTools: prepend moves existing toolsDir to front and dedupes', () => {
+    const out = reorderPathForTools('C:\\A;C:\\tools;C:\\B;c:/tools/', 'C:\\tools', 'prepend', {
+        platform: 'win32',
+        env: { SystemRoot: 'C:\\Windows' },
+    });
+    assert.equal(out, 'C:\\tools;C:\\A;C:\\B');
+});
+
+await test('reorderPathForTools: append keeps existing position and preserves empty entries', () => {
+    const raw = 'C:\\A;;C:\\tools;C:\\B';
+    assert.equal(reorderPathForTools(raw, 'C:\\tools', 'append', { platform: 'win32' }), raw);
+    assert.equal(
+        reorderPathForTools('C:\\A;;C:\\B', 'C:\\tools', 'append', { platform: 'win32' }),
+        'C:\\A;;C:\\B;C:\\tools'
+    );
+});
+
+await test('filterEnv: allowlist strips secrets and deduplicates Windows case-insensitive keys', () => {
+    const base = {
+        Path: 'C:\\Windows\\System32',
+        PATH: 'C:\\Windows\\System32;C:\\Extra',
+        SystemRoot: 'C:\\Windows',
+        OPENAI_API_KEY: 'sk-secret',
+        CUSTOM_TOKEN: 'keep-me',
+    };
+    const filtered = filterEnv(base, {
+        envPolicy: 'allowlist',
+        allowEnv: ['custom_token'],
+        extraEnv: { path: 'C:\\Override', NEW_VAR: '1' },
+        platform: 'win32',
+    });
+    assert.equal(filtered.OPENAI_API_KEY, undefined);
+    assert.equal(filtered.CUSTOM_TOKEN, 'keep-me');
+    assert.equal(filtered.NEW_VAR, '1');
+    const pathKeys = Object.keys(filtered).filter((k) => k.toLowerCase() === 'path');
+    assert.equal(pathKeys.length, 1);
+    assert.equal(filtered[pathKeys[0]], 'C:\\Override');
+    assert.ok(DEFAULT_ALLOWLIST_WIN32.includes('SYSTEMROOT'));
+});
+
+await test('Electron ASAR path rewrite only rewrites complete .asar segments', () => {
+    assert.equal(hasAsarArchiveSegment('/app/resources/app.asar/node_modules/@rawbash/win32-x64/bin'), true);
+    assert.equal(hasAsarArchiveSegment('C:\\App\\resources\\app.asar\\bin\\bash.exe'), true);
+    assert.equal(hasAsarArchiveSegment('/app/foo.asar.backup/bin'), false);
+    assert.equal(hasAsarArchiveSegment('/app/app.asar.unpacked/bin'), false);
+
+    assert.equal(
+        resolveUnpackedPath('/app/resources/app.asar/node_modules/@rawbash/win32-x64/bin/bash.exe'),
+        '/app/resources/app.asar.unpacked/node_modules/@rawbash/win32-x64/bin/bash.exe'
+    );
+    assert.equal(
+        resolveUnpackedPath('C:\\App\\resources\\app.asar\\bin\\bash.exe'),
+        'C:\\App\\resources\\app.asar.unpacked\\bin\\bash.exe'
+    );
+    assert.equal(resolveUnpackedPath('/app/foo.asar.backup/bin'), '/app/foo.asar.backup/bin');
+
+    const tmpAsarRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-asar-test-'));
+    try {
+        const fakeAsarDir = path.join(tmpAsarRoot, 'app.asar', 'bin');
+        assert.throws(
+            () => resolveBinaries({ fromDir: fakeAsarDir }),
+            /Electron ASAR archive.*asarUnpack/i
+        );
+        const unpackedDir = path.join(tmpAsarRoot, 'app.asar.unpacked', 'bin');
+        fs.mkdirSync(unpackedDir, { recursive: true });
+        fs.writeFileSync(path.join(unpackedDir, 'bash.exe'), 'dummy');
+        const resolved = resolveBinaries({ fromDir: fakeAsarDir });
+        assert.equal(resolved.bashPath, path.join(unpackedDir, 'bash.exe'));
+    } finally {
+        fs.rmSync(tmpAsarRoot, { recursive: true, force: true });
+    }
+});
+
+await test('tryResolveSkillPath and top-level skillPath work without throwing', () => {
+    assert.equal(typeof skillPath, 'string');
+    assert.equal(skillPath, tryResolveSkillPath());
+    assert.ok(fs.existsSync(skillPath));
+});
+
+await test('ensureToolsDir refuses to delete non-empty caller-owned directory', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-owned-dir-'));
+    try {
+        const fakeBwtools = path.join(tmp, 'bwtools.exe');
+        fs.writeFileSync(fakeBwtools, 'stub');
+        const callerDir = path.join(tmp, 'important-user-data');
+        fs.mkdirSync(callerDir);
+        const sentinel = path.join(callerDir, 'do-not-delete.txt');
+        fs.writeFileSync(sentinel, 'precious');
+
+        assert.throws(
+            () => ensureToolsDir(callerDir, { bwtoolsPath: fakeBwtools }),
+            /refusing to delete caller-owned directory/i
+        );
+        assert.ok(fs.existsSync(sentinel), 'sync ensureToolsDir must not delete caller file');
+
+        await assert.rejects(
+            () => ensureToolsDirAsync(callerDir, { bwtoolsPath: fakeBwtools }),
+            /refusing to delete caller-owned directory/i
+        );
+        assert.ok(fs.existsSync(sentinel), 'async ensureToolsDirAsync must not delete caller file');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+await test('createShellEnv supports toolsPrecedence and envPolicy', () => {
+    const env = createShellEnv(
+        {
+            PATH: 'C:\\Windows\\System32;C:\\Other',
+            SystemRoot: 'C:\\Windows',
+            SECRET_API_KEY: 'hidden',
+        },
+        {
+            platform: 'win32',
+            toolsDir: 'C:\\rawbash\\tools',
+            toolsPrecedence: 'before-system32',
+            envPolicy: 'allowlist',
+        }
+    );
+    assert.equal(env.SECRET_API_KEY, undefined);
+    assert.equal(env.PATH, 'C:\\rawbash\\tools;C:\\Windows\\System32;C:\\Other');
+});
+
+await test('exec: basic stdout, stderr, durationMs, and default allowlist isolation', async () => {
+    const res = await exec('printf "hello:%s:%s" "$MY_SECRET" "$ALLOWED_VAR"; printf "err" >&2', {
+        bashPath: HOST_BASH,
+        includeTools: false,
+        baseEnv: { ...process.env, MY_SECRET: 'top-secret', ALLOWED_VAR: 'ok-val' },
+        allowEnv: ['ALLOWED_VAR'],
+        env: { EXTRA_OK: 'yes' },
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stdout, 'hello::ok-val');
+    assert.equal(res.stderr, 'err');
+    assert.equal(res.timedOut, false);
+    assert.equal(res.cancelled, false);
+    assert.equal(res.truncated, false);
+    assert.equal(typeof res.durationMs, 'number');
+});
+
+await test('exec: real exit 124 and exit 130 are NOT misclassified as timeout/cancel', async () => {
+    const r124 = await exec('exit 124', { bashPath: HOST_BASH, includeTools: false });
+    assert.equal(r124.exitCode, 124);
+    assert.equal(r124.timedOut, false);
+    assert.equal(r124.cancelled, false);
+
+    const r130 = await exec('exit 130', { bashPath: HOST_BASH, includeTools: false });
+    assert.equal(r130.exitCode, 130);
+    assert.equal(r130.timedOut, false);
+    assert.equal(r130.cancelled, false);
+});
+
+await test('exec: timeout kills process tree and sets exitCode=null, timedOut=true', async () => {
+    const res = await exec('sleep 10', {
+        bashPath: HOST_BASH,
+        includeTools: false,
+        timeoutMs: 150,
+    });
+    assert.equal(res.timedOut, true);
+    assert.equal(res.cancelled, false);
+    assert.equal(res.exitCode, null);
+    assert.equal(res.cleanupTimedOut, false);
+});
+
+await test('exec: already-aborted AbortSignal returns cancelled without spawning', async () => {
+    const tmpMarker = path.join(os.tmpdir(), `rawbash-aborted-${process.pid}-${Date.now()}`);
+    const ac = new AbortController();
+    ac.abort();
+    const res = await exec(`touch "${tmpMarker}"`, {
+        bashPath: HOST_BASH,
+        includeTools: false,
+        signal: ac.signal,
+    });
+    assert.equal(res.cancelled, true);
+    assert.equal(res.timedOut, false);
+    assert.equal(res.exitCode, null);
+    assert.equal(fs.existsSync(tmpMarker), false);
+});
+
+await test('exec: AbortSignal cancels running process tree and waits for close', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 150);
+    const res = await exec('sleep 10', {
+        bashPath: HOST_BASH,
+        includeTools: false,
+        signal: ac.signal,
+    });
+    assert.equal(res.cancelled, true);
+    assert.equal(res.timedOut, false);
+    assert.equal(res.exitCode, null);
+    assert.equal(res.cleanupTimedOut, false);
+});
+
+await test('exec: shared maxOutputBytes budget applies to buffered output and streaming callbacks', async () => {
+    let streamedBytes = 0;
+    const res = await exec('head -c 4096 /dev/zero | tr "\\0" "A"; head -c 4096 /dev/zero | tr "\\0" "B" >&2', {
+        bashPath: HOST_BASH,
+        includeTools: false,
+        maxOutputBytes: 1024,
+        onStdout: (chunk) => {
+            assert.ok(Buffer.isBuffer(chunk));
+            streamedBytes += chunk.length;
+        },
+        onStderr: (chunk) => {
+            assert.ok(Buffer.isBuffer(chunk));
+            streamedBytes += chunk.length;
+        },
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.truncated, true);
+    const totalBuffered = Buffer.byteLength(res.stdout) + Buffer.byteLength(res.stderr);
+    assert.equal(totalBuffered, 1024);
+    assert.equal(streamedBytes, 1024);
+});
+
+await test('exec: explicit nonexistent bashPath rejects instead of falling back to PATH', async () => {
+    await assert.rejects(
+        () => exec('echo hi', { bashPath: '/nonexistent/path/to/rawbash', includeTools: false }),
+        /Explicit bashPath does not exist/i
+    );
+});
+
+await test('exec: nonexistent cwd rejects cleanly', async () => {
+    await assert.rejects(
+        () => exec('echo hi', { bashPath: HOST_BASH, includeTools: false, cwd: '/nonexistent/rawbash/dir' }),
+        /Working directory does not exist/i
+    );
+});
+
+await test('exec: relative explicit bashPath is pinned before switching cwd', async () => {
+    if (!fs.existsSync(BUILT_BASH)) return;
+    const relBash = `./${path.relative(process.cwd(), BUILT_BASH)}`;
+    const res = await exec('pwd', {
+        bashPath: relBash,
+        includeTools: false,
+        cwd: os.tmpdir(),
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(fs.realpathSync(res.stdout.trim()), fs.realpathSync(os.tmpdir()));
+});
+
+await test('exec: inherited RAWBASH_TOOLS_PRECEDENCE does not override SDK toolsPrecedence', async () => {
+    if (!fs.existsSync(BUILT_BASH)) return;
+    const res = await exec('printf "%s" "$PATH"', {
+        bashPath: BUILT_BASH,
+        includeTools: false,
+        envPolicy: 'inherit',
+        baseEnv: {
+            ...process.env,
+            PATH: '/usr/bin:/bin',
+            RAWBASH_TOOLS_PRECEDENCE: 'prepend',
+            RAWBASH_TOOLS_DIR: '/bin',
+        },
+        toolsPrecedence: 'before-system32',
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.stdout, '/usr/bin:/bin');
+});
+
+await test('exec: bwtools expansion failure rejects instead of silently running command', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-bad-tools-'));
+    try {
+        fs.writeFileSync(path.join(tmp, 'bash.exe'), 'stub');
+        fs.writeFileSync(path.join(tmp, 'bwtools.exe'), 'not-a-valid-executable');
+        await assert.rejects(
+            () => exec('echo should-not-run', { fromDir: tmp, toolsPrecedence: 'before-system32' }),
+            /.+/
+        );
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+await test('rawbash CLI: relative RAWBASH_TOOLS_DIR is pinned to startup cwd before cd', async () => {
+    if (!fs.existsSync(BUILT_BASH)) return;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-rel-tools-'));
+    try {
+        const relTools = path.join(tmp, 'mytools');
+        fs.mkdirSync(relTools);
+        const res = await exec('cd /tmp && printf "%s" "$PATH"', {
+            bashPath: BUILT_BASH,
+            includeTools: false,
+            cwd: tmp,
+            envPolicy: 'inherit',
+            env: {
+                PATH: '/usr/bin:/bin',
+                RAWBASH_TOOLS_PRECEDENCE: 'prepend',
+                RAWBASH_TOOLS_DIR: 'mytools',
+            },
+        });
+        assert.equal(res.exitCode, 0);
+        const firstEntry = res.stdout.split(':')[0];
+        assert.equal(path.isAbsolute(firstEntry), true);
+        assert.equal(fs.realpathSync(firstEntry), fs.realpathSync(relTools));
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+await test('MCP server: initialize, tools/call, unknown cancel ignored, and concurrency limit enforced', async () => {
+    const mcpEntry = path.resolve('packages/rawbash/lib/mcp.js');
+    const child = spawn(process.execPath, [mcpEntry, '--bash', HOST_BASH, '--max-concurrent', '1'], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, RAWBASH_NO_UPDATE_CHECK: '1' },
+    });
+
+    const responses = new Map();
+    const waiters = new Map();
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined) {
+                responses.set(msg.id, msg);
+                const w = waiters.get(msg.id);
+                if (w) {
+                    waiters.delete(msg.id);
+                    w(msg);
+                }
+            }
+        }
+    });
+
+    const waitFor = (id) => {
+        if (responses.has(id)) return Promise.resolve(responses.get(id));
+        return new Promise((resolve) => waiters.set(id, resolve));
+    };
+    const send = (obj) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+    const initResp = await waitFor(1);
+    assert.equal(initResp.result.serverInfo.version, '0.3.0');
+
+    // Unknown cancel ID must be ignored without blocking future reuse of same ID or crashing.
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 999 } });
+
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'bash', arguments: { command: 'sleep 5' } } });
+    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bash', arguments: { command: 'echo second' } } });
+
+    const r3 = await waitFor(3);
+    assert.equal(r3.result.isError, true);
+    assert.match(r3.result.content[0].text, /Too many concurrent tool calls/i);
+
+    send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+    const r2 = await waitFor(2);
+    assert.equal(r2.result.isError, true);
+    assert.match(r2.result.content[0].text, /cancelled by client/i);
+
+    // After id 2 freed the slot, id 999 should succeed normally (was not poisoned by stale cancel).
+    send({ jsonrpc: '2.0', id: 999, method: 'tools/call', params: { name: 'bash', arguments: { command: 'echo ok-999' } } });
+    const r999 = await waitFor(999);
+    assert.equal(r999.result.isError, false);
+    assert.equal(r999.result.content[0].text, 'ok-999');
+
+    child.stdin.end();
+    await new Promise((resolve) => child.on('close', resolve));
+});
+
+if (!process.exitCode) {
+    console.log(`All ${passed} SDK & MCP tests passed!`);
+}

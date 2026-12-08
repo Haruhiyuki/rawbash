@@ -302,6 +302,11 @@ if ($Uninstall) {
             $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
             if ($m.pathEntries) { $pathRemovals = @($m.pathEntries) }
             if ($m.skillFiles) { $skillFiles = @($m.skillFiles) }
+            if ($m.PSObject.Properties['mcpFiles'] -and $m.mcpFiles) {
+                foreach ($mf in @($m.mcpFiles)) {
+                    if ($mf) { $ownedFiles.Add([string]$mf) }
+                }
+            }
             if ($m.PSObject.Properties['mcpServer'] -and $m.mcpServer) { $ownedFiles.Add([string]$m.mcpServer) }
             if ($m.PSObject.Properties['upgradeScript'] -and $m.upgradeScript) { $ownedFiles.Add([string]$m.upgradeScript) }
         } catch { }
@@ -540,10 +545,12 @@ try {
 
     $installedVersion = Get-InstalledVersion $binDir $manifestPath
     $prevMcpServer = $null
+    $prevMcpFiles = @()
     if (Test-Path -LiteralPath $manifestPath) {
         try {
             $pm = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
             if ($pm.PSObject.Properties['mcpServer'] -and $pm.mcpServer) { $prevMcpServer = [string]$pm.mcpServer }
+            if ($pm.PSObject.Properties['mcpFiles'] -and $pm.mcpFiles) { $prevMcpFiles = @($pm.mcpFiles) }
         } catch { }
     }
     $manifest = [ordered]@{
@@ -553,6 +560,7 @@ try {
         binDir        = $binDir
         toolsDir      = if ($installedTools) { $toolsDir } else { $null }
         mcpServer     = $prevMcpServer
+        mcpFiles      = @($prevMcpFiles)
         upgradeShim   = $installedUpgradeShim
         upgradeScript = $installedUpgradeScript
         pathEntries   = if ($NoPath) { @() } else { $pathEntries }

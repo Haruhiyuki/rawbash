@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { filterEnv, findPathKey, reorderPathForTools } from './env.js';
 import { resolveBinaries, resolveSkillPath } from './platform.js';
 import {
     DEFAULT_REPO,
@@ -171,42 +173,244 @@ public static extern System.IntPtr SendMessageTimeoutW(
     });
 }
 
-export function ensureToolsDir(targetDir, options = {}) {
+const BWTOOLS_HASH_CACHE = new Map();
+const IN_FLIGHT_TOOLS_EXPANSION = new Map();
+const MCP_BUNDLE_FILES = ['mcp.js', 'exec.js', 'env.js', 'platform.js', 'installer.js', 'update.js'];
+
+function hashFilePrefix12(filePath) {
+    const stat = fs.statSync(filePath);
+    const cached = BWTOOLS_HASH_CACHE.get(filePath);
+    if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        return cached.hash;
+    }
+    const buf = fs.readFileSync(filePath);
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+    BWTOOLS_HASH_CACHE.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, hash });
+    return hash;
+}
+
+function hasAllApplets(dir) {
+    return BWTOOLS_APPLETS.every((a) => fs.existsSync(path.join(dir, `${a}.exe`)));
+}
+
+function ensureWritableParent(dirPath) {
+    const parent = path.dirname(dirPath);
+    fs.mkdirSync(parent, { recursive: true });
+    const probe = path.join(parent, `.probe.${process.pid}.${crypto.randomBytes(3).toString('hex')}`);
+    fs.writeFileSync(probe, '');
+    fs.rmSync(probe, { force: true });
+}
+
+export function sdkToolsCacheDir(bwtoolsPath, options = {}) {
+    const hash12 = hashFilePrefix12(bwtoolsPath);
+    const cacheKey = `${process.platform}-${process.arch}-${hash12}`;
+    const primaryRoot = options.cacheRoot
+        ? path.resolve(options.cacheRoot)
+        : path.join(defaultPrefix(), 'sdk-cache');
+    const primaryDir = path.join(primaryRoot, cacheKey, 'tools');
+    if (hasAllApplets(primaryDir)) {
+        return primaryDir;
+    }
+    try {
+        ensureWritableParent(primaryDir);
+        return primaryDir;
+    } catch (err) {
+        if (!['EACCES', 'EPERM', 'EROFS'].includes(err.code)) {
+            throw err;
+        }
+        const fallbackDir = path.join(os.tmpdir(), 'rawbash-sdk-cache', cacheKey, 'tools');
+        fs.mkdirSync(path.dirname(fallbackDir), { recursive: true });
+        return fallbackDir;
+    }
+}
+
+function resolveBwtoolsForEnsure(options = {}) {
+    if (options.bwtoolsPath) {
+        const p = path.resolve(options.bwtoolsPath);
+        if (!fs.existsSync(p)) {
+            throw new Error(`bwtools.exe not found at '${p}'.`);
+        }
+        return p;
+    }
     const { bwtoolsPath } = resolveBinaries(options);
     if (!bwtoolsPath) {
         throw new Error('bwtools.exe is not available.');
     }
-    const dir = path.resolve(targetDir || path.join(defaultPrefix(), 'tools'));
-    const allPresent = BWTOOLS_APPLETS.every((a) => fs.existsSync(path.join(dir, `${a}.exe`)));
-    if (!options.force && allPresent) {
+    return bwtoolsPath;
+}
+
+function checkCallerOwnedTargetDir(dir, force) {
+    if (!fs.existsSync(dir)) {
+        return;
+    }
+    const stat = fs.statSync(dir);
+    if (!stat.isDirectory()) {
+        throw new Error(`Target tools path '${dir}' exists and is not a directory.`);
+    }
+    const entries = fs.readdirSync(dir);
+    if (entries.length === 0) {
+        return;
+    }
+    if (!force && hasAllApplets(dir)) {
+        return;
+    }
+    throw new Error(
+        `Target tools directory '${dir}' already exists and is not empty; ` +
+        `refusing to delete caller-owned directory. Pass an empty/new directory or omit targetDir to use the managed SDK cache.`
+    );
+}
+
+function finalizeStagedToolsDir(staging, dir, { isManagedCache, force }) {
+    if (!hasAllApplets(staging)) {
+        try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+        throw new Error(`bwtools.exe --install completed but did not produce all ${BWTOOLS_APPLETS.length} applets.`);
+    }
+
+    if (fs.existsSync(dir)) {
+        if (isManagedCache && (force || !hasAllApplets(dir))) {
+            const backup = `${dir}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.old`;
+            let movedOld = false;
+            try {
+                fs.renameSync(dir, backup);
+                movedOld = true;
+                fs.renameSync(staging, dir);
+                try { fs.rmSync(backup, { recursive: true, force: true }); } catch {}
+                return dir;
+            } catch (err) {
+                if (movedOld && fs.existsSync(backup) && !fs.existsSync(dir)) {
+                    try { fs.renameSync(backup, dir); } catch {}
+                }
+                try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+                if (hasAllApplets(dir)) return dir;
+                throw err;
+            }
+        }
+        if (!isManagedCache) {
+            // Caller passed an existing empty directory; remove empty placeholder before atomic rename.
+            const entries = fs.readdirSync(dir);
+            if (entries.length === 0) {
+                fs.rmdirSync(dir);
+            }
+        }
+    }
+
+    try {
+        fs.renameSync(staging, dir);
+        return dir;
+    } catch (err) {
+        try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+        if (['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(err.code) && hasAllApplets(dir)) {
+            return dir;
+        }
+        throw err;
+    }
+}
+
+export function ensureToolsDir(targetDir, options = {}) {
+    const bwtoolsPath = resolveBwtoolsForEnsure(options);
+    const isManagedCache = !targetDir;
+    const dir = isManagedCache ? sdkToolsCacheDir(bwtoolsPath, options) : path.resolve(targetDir);
+
+    if (!options.force && hasAllApplets(dir)) {
         return dir;
     }
-    if (fs.existsSync(dir)) {
-        fs.rmSync(dir, { recursive: true, force: true });
+    if (!isManagedCache) {
+        checkCallerOwnedTargetDir(dir, Boolean(options.force));
     }
-    const res = spawnSync(bwtoolsPath, ['--install', dir], {
-        encoding: 'utf8',
-        windowsHide: true,
+
+    const parent = path.dirname(dir);
+    fs.mkdirSync(parent, { recursive: true });
+    const staging = path.join(parent, `tools.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    try {
+        const res = spawnSync(bwtoolsPath, ['--install', staging], {
+            encoding: 'utf8',
+            windowsHide: true,
+        });
+        if (res.error) throw res.error;
+        if (res.status !== 0) {
+            throw new Error(`bwtools.exe --install failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
+        }
+        return finalizeStagedToolsDir(staging, dir, { isManagedCache, force: Boolean(options.force) });
+    } catch (err) {
+        try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+        throw err;
+    }
+}
+
+function runBwtoolsInstallAsync(bwtoolsPath, staging) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(bwtoolsPath, ['--install', staging], {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            windowsHide: true,
+        });
+        const stderrChunks = [];
+        child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+        child.on('error', reject);
+        child.on('close', (code) => {
+            if (code === 0) {
+                resolve();
+            } else {
+                const msg = Buffer.concat(stderrChunks).toString('utf8').trim();
+                reject(new Error(`bwtools.exe --install failed (exit ${code}): ${msg}`));
+            }
+        });
     });
-    if (res.error) throw res.error;
-    if (res.status !== 0) {
-        throw new Error(`bwtools.exe --install failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
+}
+
+export async function ensureToolsDirAsync(targetDir, options = {}) {
+    const bwtoolsPath = resolveBwtoolsForEnsure(options);
+    const isManagedCache = !targetDir;
+    const dir = isManagedCache ? sdkToolsCacheDir(bwtoolsPath, options) : path.resolve(targetDir);
+
+    if (!options.force && hasAllApplets(dir)) {
+        return dir;
     }
-    return dir;
+    if (!isManagedCache) {
+        checkCallerOwnedTargetDir(dir, Boolean(options.force));
+    }
+
+    const flightKey = `${dir}:${options.force ? 'force' : 'normal'}`;
+    const existing = IN_FLIGHT_TOOLS_EXPANSION.get(flightKey);
+    if (existing) {
+        return existing;
+    }
+
+    const promise = (async () => {
+        const parent = path.dirname(dir);
+        fs.mkdirSync(parent, { recursive: true });
+        const staging = path.join(parent, `tools.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+        try {
+            await runBwtoolsInstallAsync(bwtoolsPath, staging);
+            return finalizeStagedToolsDir(staging, dir, { isManagedCache, force: Boolean(options.force) });
+        } catch (err) {
+            try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+            throw err;
+        }
+    })();
+
+    IN_FLIGHT_TOOLS_EXPANSION.set(flightKey, promise);
+    try {
+        return await promise;
+    } finally {
+        IN_FLIGHT_TOOLS_EXPANSION.delete(flightKey);
+    }
 }
 
 export function createShellEnv(baseEnv = process.env, options = {}) {
-    const env = { ...baseEnv };
+    const platform = options.platform || process.platform;
+    const env = filterEnv(baseEnv, {
+        envPolicy: options.envPolicy || 'inherit',
+        allowEnv: options.allowEnv,
+        extraEnv: options.extraEnv,
+        platform,
+    });
     const includeTools = options.includeTools !== false;
     if (!includeTools) return env;
 
     const toolsDir = options.toolsDir || ensureToolsDir(undefined, options);
-    const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
-    const current = env[pathKey] || '';
-    const entries = current ? current.split(';').filter(Boolean) : [];
-    const normTools = normalizePathEntry(toolsDir).toLowerCase();
-    const exists = entries.some((e) => normalizePathEntry(e).toLowerCase() === normTools);
-    env[pathKey] = exists ? current : (entries.length ? `${entries.join(';')};${toolsDir}` : toolsDir);
+    const pathKey = findPathKey(env, platform);
+    const precedence = options.toolsPrecedence || 'append';
+    env[pathKey] = reorderPathForTools(env[pathKey] || '', toolsDir, precedence, { platform, env });
     return env;
 }
 
@@ -356,8 +560,10 @@ export function install(options = {}) {
     const destBash = path.join(binDir, 'bash.exe');
     const destBwtools = path.join(binDir, 'bwtools.exe');
     const mcpDir = path.join(prefix, 'mcp');
-    const mcpServerSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp.js');
-    const mcpServerDest = path.join(mcpDir, 'server.mjs');
+    const libDir = path.dirname(fileURLToPath(import.meta.url));
+    const mcpServerSrc = path.join(libDir, 'mcp.js');
+    const mcpServerDest = path.join(mcpDir, 'mcp.js');
+    const legacyMcpServerDest = path.join(mcpDir, 'server.mjs');
     const mcpShim = path.join(binDir, 'rawbash-mcp.cmd');
     const scriptsDir = path.join(prefix, 'scripts');
     const installPs1Src = resolveBundledInstallPs1();
@@ -372,10 +578,24 @@ export function install(options = {}) {
 
     let installedMcpShim = null;
     let installedMcpServer = null;
+    const installedMcpFiles = [];
     if (fs.existsSync(mcpServerSrc)) {
         fs.mkdirSync(mcpDir, { recursive: true });
-        fs.copyFileSync(mcpServerSrc, mcpServerDest);
-        fs.writeFileSync(mcpShim, '@echo off\r\nnode "%~dp0..\\mcp\\server.mjs" %*\r\n', 'ascii');
+        for (const relFile of MCP_BUNDLE_FILES) {
+            const srcFile = path.join(libDir, relFile);
+            if (fs.existsSync(srcFile)) {
+                const dstFile = path.join(mcpDir, relFile);
+                fs.copyFileSync(srcFile, dstFile);
+                installedMcpFiles.push(dstFile);
+            }
+        }
+        const mcpPkgJson = path.join(mcpDir, 'package.json');
+        fs.writeFileSync(mcpPkgJson, '{"type":"module"}\n', 'utf8');
+        installedMcpFiles.push(mcpPkgJson);
+        if (fs.existsSync(legacyMcpServerDest)) {
+            try { fs.rmSync(legacyMcpServerDest, { force: true }); } catch {}
+        }
+        fs.writeFileSync(mcpShim, '@echo off\r\nnode "%~dp0..\\mcp\\mcp.js" %*\r\n', 'ascii');
         installedMcpShim = mcpShim;
         installedMcpServer = mcpServerDest;
     }
@@ -436,6 +656,7 @@ export function install(options = {}) {
         toolsDir: expandedTools ? toolsDir : null,
         mcpShim: installedMcpShim,
         mcpServer: installedMcpServer,
+        mcpFiles: installedMcpFiles,
         upgradeShim: installedUpgradeShim,
         upgradeScript: installedUpgradeScript,
         pathEntries: updatePath ? pathEntries : [],
@@ -481,8 +702,7 @@ export function uninstall(options = {}) {
 
     let pathEntries = [binDir, toolsDir];
     let skillFiles = [];
-    let mcpServer = null;
-    let upgradeScript = null;
+    const ownedFiles = new Set();
     if (fs.existsSync(manifestPath)) {
         try {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -492,11 +712,16 @@ export function uninstall(options = {}) {
             if (Array.isArray(manifest.skillFiles)) {
                 skillFiles = manifest.skillFiles;
             }
+            if (Array.isArray(manifest.mcpFiles)) {
+                for (const mf of manifest.mcpFiles) {
+                    if (typeof mf === 'string' && mf) ownedFiles.add(mf);
+                }
+            }
             if (typeof manifest.mcpServer === 'string' && manifest.mcpServer) {
-                mcpServer = manifest.mcpServer;
+                ownedFiles.add(manifest.mcpServer);
             }
             if (typeof manifest.upgradeScript === 'string' && manifest.upgradeScript) {
-                upgradeScript = manifest.upgradeScript;
+                ownedFiles.add(manifest.upgradeScript);
             }
         } catch {
             // Fall back to defaults.
@@ -524,13 +749,16 @@ export function uninstall(options = {}) {
         updateWindowsUserPath({ remove: pathEntries });
     }
 
-    for (const ownedFile of [mcpServer, upgradeScript]) {
+    const parentDirsToCheck = new Set();
+    for (const ownedFile of ownedFiles) {
         if (ownedFile && fs.existsSync(ownedFile)) {
             fs.rmSync(ownedFile, { force: true });
-            const parentDir = path.dirname(ownedFile);
-            if (fs.existsSync(parentDir) && fs.readdirSync(parentDir).length === 0) {
-                fs.rmdirSync(parentDir);
-            }
+            parentDirsToCheck.add(path.dirname(ownedFile));
+        }
+    }
+    for (const parentDir of parentDirsToCheck) {
+        if (fs.existsSync(parentDir) && fs.readdirSync(parentDir).length === 0) {
+            fs.rmdirSync(parentDir);
         }
     }
     const cacheFile = updateCachePath(prefix);

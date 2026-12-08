@@ -10,52 +10,79 @@ export const PLATFORM_PACKAGES = {
     'win32-x64': '@rawbash/win32-x64',
 };
 
-export function resolveBinaries(options = {}) {
-    const fromDir = options.fromDir || process.env.RAWBASH_BIN_DIR || '';
-    if (fromDir) {
-        const resolved = path.resolve(fromDir);
-        const bashPath = path.join(resolved, 'bash.exe');
-        const bwtoolsPath = path.join(resolved, 'bwtools.exe');
-        if (!fs.existsSync(bashPath)) {
-            throw new Error(`bash.exe not found in '${resolved}'`);
-        }
+const ASAR_SEGMENT_RE = /(^|[\\/])([^\\/]+\.asar)(?=[\\/]|$)/g;
+
+export function hasAsarArchiveSegment(filePath) {
+    if (!filePath) return false;
+    ASAR_SEGMENT_RE.lastIndex = 0;
+    return ASAR_SEGMENT_RE.test(String(filePath));
+}
+
+export function resolveUnpackedPath(filePath) {
+    if (!filePath) return filePath;
+    const raw = String(filePath);
+    if (!hasAsarArchiveSegment(raw)) return raw;
+    ASAR_SEGMENT_RE.lastIndex = 0;
+    return raw.replace(ASAR_SEGMENT_RE, '$1$2.unpacked');
+}
+
+function resolveDirBinaries(dirPath, sourceLabel) {
+    const resolved = path.resolve(dirPath);
+    const isAsar = hasAsarArchiveSegment(resolved);
+    const effectiveDir = isAsar ? resolveUnpackedPath(resolved) : resolved;
+    const bashPath = path.join(effectiveDir, 'bash.exe');
+    const bwtoolsPath = path.join(effectiveDir, 'bwtools.exe');
+
+    if (fs.existsSync(bashPath)) {
         return {
-            source: resolved,
+            source: sourceLabel || effectiveDir,
             bashPath,
             bwtoolsPath: fs.existsSync(bwtoolsPath) ? bwtoolsPath : null,
         };
     }
 
+    if (isAsar) {
+        throw new Error(
+            `Found rawbash inside an Electron ASAR archive ('${resolved}'), ` +
+            `but the unpacked binary is missing at '${bashPath}'. ` +
+            `Configure asarUnpack (e.g. "**/node_modules/@rawbash/win32-x64/**") so native executables are unpacked.`
+        );
+    }
+
+    return null;
+}
+
+export function resolveBinaries(options = {}) {
+    const fromDir = options.fromDir || process.env.RAWBASH_BIN_DIR || '';
+    if (fromDir) {
+        const found = resolveDirBinaries(fromDir, null);
+        if (!found) {
+            throw new Error(`bash.exe not found in '${path.resolve(fromDir)}'`);
+        }
+        return found;
+    }
+
     const key = `${process.platform}-${process.arch}`;
     const pkgName = PLATFORM_PACKAGES[key];
     if (pkgName) {
+        let pkgJson = null;
         try {
-            const pkgJson = require.resolve(`${pkgName}/package.json`);
-            const binDir = path.join(path.dirname(pkgJson), 'bin');
-            const bashPath = path.join(binDir, 'bash.exe');
-            const bwtoolsPath = path.join(binDir, 'bwtools.exe');
-            if (fs.existsSync(bashPath)) {
-                return {
-                    source: pkgName,
-                    bashPath,
-                    bwtoolsPath: fs.existsSync(bwtoolsPath) ? bwtoolsPath : null,
-                };
-            }
+            pkgJson = require.resolve(`${pkgName}/package.json`);
         } catch {
-            // Fall through to local repo checkout fallback.
+            // Optional platform package not installed; fall through to local repo checkout.
+        }
+        if (pkgJson) {
+            const binDir = path.join(path.dirname(pkgJson), 'bin');
+            const found = resolveDirBinaries(binDir, pkgName);
+            if (found) return found;
         }
     }
 
     // Fallback when running directly from a source checkout
     const repoOut = path.resolve(pkgRoot, '..', '..', 'out');
-    const localBash = path.join(repoOut, 'bash.exe');
-    const localBwtools = path.join(repoOut, 'bwtools.exe');
-    if (fs.existsSync(localBash)) {
-        return {
-            source: repoOut,
-            bashPath: localBash,
-            bwtoolsPath: fs.existsSync(localBwtools) ? localBwtools : null,
-        };
+    const localFound = resolveDirBinaries(repoOut, repoOut);
+    if (localFound) {
+        return localFound;
     }
 
     if (process.platform !== 'win32') {
@@ -67,15 +94,25 @@ export function resolveBinaries(options = {}) {
     );
 }
 
-export function resolveSkillPath() {
+export function tryResolveSkillPath() {
     const candidates = [
         path.join(pkgRoot, 'skills', 'rawbash', 'SKILL.md'),
         path.resolve(pkgRoot, '..', '..', 'skills', 'rawbash', 'SKILL.md'),
     ];
     for (const candidate of candidates) {
+        const unpacked = resolveUnpackedPath(candidate);
+        if (unpacked !== candidate && fs.existsSync(unpacked)) {
+            return unpacked;
+        }
         if (fs.existsSync(candidate)) {
             return candidate;
         }
     }
+    return null;
+}
+
+export function resolveSkillPath() {
+    const found = tryResolveSkillPath();
+    if (found) return found;
     throw new Error('Bundled skills/rawbash/SKILL.md not found.');
 }
