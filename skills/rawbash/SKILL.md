@@ -68,9 +68,10 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
 7. **Process-tree cleanup (Job Object):**
    - Background jobs (`server &`, `jobs`, `kill -0`, `wait`) work inside a single `rawbash -c` invocation.
    - Because `rawbash` attaches all descendants to a Windows Job Object with `KILL_ON_JOB_CLOSE`, every child process is automatically terminated when `rawbash` exits. Do not expect background daemons to survive after `rawbash` finishes.
-8. **`.bat` / `.cmd` safety boundary:**
+8. **`.bat` / `.cmd` safety boundary & POSIX shebang scripts:**
+   - Bare commands (`npm`, `npx`, global CLIs) prefer sibling Windows `PATHEXT` entries (`.exe`/`.cmd`) over extensionless POSIX shims in the same directory; standalone scripts (`./build.sh`, git hooks) with `#!/bin/sh`, `#!/bin/bash`, or `#!/usr/bin/env <prog>` (single program name, e.g. `bash`, `node`, `python3`) run directly.
    - Batch paths with parentheses (such as `C:\Program Files (x86)\...`) are allowed.
-   - Arguments passed to `.bat`/`.cmd` wrappers cannot contain `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) or control characters (other than horizontal tab `\t`).
+   - Arguments passed to `.bat`/`.cmd` wrappers cannot contain literal `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) or control characters (other than horizontal tab `\t`). Note that Bash-level quoting (`npm test -- --grep "foo bar"`) strips the quotes before spawn and passes cleanly; if you must pass literal quotes or metacharacters to a Node CLI, invoke `node <entry.js> ...` directly.
 9. **Scoped process substitution:**
    - `<(cmd)` and `>(cmd)` are scoped to their enclosing command and backed by per-user Win32 Named Pipes. Do not persist them across commands via `exec 3< <(cmd)`.
 

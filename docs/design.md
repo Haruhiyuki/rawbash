@@ -13,9 +13,11 @@ This document walks through the main pieces of rawbash and the Windows-specific 
 
 Windows passes a program one command-line string instead of an argument array, and each program parses that string itself. rawbash encodes arguments as the exact inverse of the MSVC/UCRT parser — quoting empty arguments, escaping embedded quotes, and doubling backslashes where needed — so the child sees the same `argv` that Bash would have passed on Linux. Executables are resolved to an absolute path up front, and the 32,767-character limit is checked before launch.
 
-Batch files are the awkward case, because `cmd.exe` re-parses its command line and expands `%VAR%`, `^`, `&`, and friends. rawbash runs them through `cmd.exe /d /v:off /s /c` and refuses arguments containing those characters, since there's no reliable way to escape them. Paths with parentheses, like `C:\Program Files (x86)\...`, are fine.
+Batch files are the awkward case, because `cmd.exe` re-parses its command line and expands `%VAR%`, `^`, `&`, and friends. rawbash runs them through `cmd.exe /d /v:off /s /c` and refuses arguments containing those characters with a dedicated diagnostic (exit 126), since there's no reliable way to escape them. Paths with parentheses, like `C:\Program Files (x86)\...`, are fine.
 
-Scripts starting with `#!` are dispatched to the named interpreter directly, without relying on file associations.
+On Windows, bare extensionless command lookups (`npm`, `npx`, `codex`) probe `PATHEXT` (`.COM;.EXE;.BAT;.CMD` by default) before falling back to an extensionless shebang file in the same `PATH` directory, so Windows `.cmd` wrappers beat sibling Git Bash shims while preserving left-to-right `PATH` directory order. Explicit paths without an extension (`./mvnw`, `dir/tool`) try the exact file first and only append `PATHEXT` when that exact file does not exist; names that already carry an extension are never suffixed.
+
+Scripts starting with `#!` are dispatched to the named interpreter directly, without relying on file associations. On Windows, exact POSIX shell shebangs (`/bin/sh`, `/usr/bin/sh`, `/bin/bash`, `/usr/bin/bash`) and `/usr/bin/env` / `/bin/env` with a single bare `sh` or `bash` program name dispatch directly to the running `rawbash` executable (never WSL `System32\bash.exe`); `/usr/bin/env <prog>` and `/bin/env <prog>` with another single bare program name (such as `node` or `python3`) resolve `<prog>` via the active `PATH` and `PATHEXT`. Ordinary commands and arguments are never rewritten.
 
 ## Process trees
 
