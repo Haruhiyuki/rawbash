@@ -224,6 +224,79 @@ static void terminal_cwd(BwShell *sh, BwFd *in, BwFd *out)
     bw_ctx_printf_fd(sh, 2, "\033]9;9;%s\033\\", cwd);
 }
 
+static bool parse_semver3(const char *s, unsigned out[3])
+{
+    if (!s) return false;
+    if (*s == 'v' || *s == 'V') ++s;
+    for (int i = 0; i < 3; ++i) {
+        if (!isdigit((unsigned char)*s)) return false;
+        unsigned long v = 0;
+        while (isdigit((unsigned char)*s)) {
+            if (v > 999999ul) return false;
+            v = v * 10ul + (unsigned long)(*s++ - '0');
+        }
+        out[i] = (unsigned)v;
+        if (i < 2) {
+            if (*s != '.') return false;
+            ++s;
+        }
+    }
+    return *s == '\0' || *s == '"' || *s == '-' || *s == '+';
+}
+
+/* 零网络、零额外 DLL：仅在交互 TTY 启动时读取本地 100 字节缓存提示新版本。 */
+static void maybe_show_update_notice(BwShell *sh, BwConsole *console)
+{
+    BwFd *in = bw_ctx_get_fd(sh, 0), *out = bw_ctx_get_fd(sh, 2);
+    if (!console || !bw_fd_is_tty(in) || !bw_fd_is_tty(out)) return;
+    const char *disable = bw_var_get(sh, "RAWBASH_NO_UPDATE_CHECK");
+    if (disable && (!strcmp(disable, "1") || !strcmp(disable, "true"))) return;
+    const char *ci = bw_var_get(sh, "CI");
+    if (ci && *ci) return;
+    BwStrBuf path = {0};
+    const char *override = bw_var_get(sh, "RAWBASH_UPDATE_FILE");
+    bool have_path = false;
+    if (override && *override) {
+        have_path = bw_sb_append_cstr(&path, override);
+    } else {
+#ifdef _WIN32
+        const char *local_app = bw_var_get(sh, "LOCALAPPDATA");
+        if (local_app && *local_app)
+            have_path = bw_sb_append_cstr(&path, local_app) && bw_sb_append_cstr(&path, "/rawbash/update-check.json");
+#endif
+        if (!have_path) {
+            const char *home = bw_var_get(sh, "HOME");
+            if (home && *home)
+                have_path = bw_sb_append_cstr(&path, home) && bw_sb_append_cstr(&path, "/.rawbash-update");
+        }
+    }
+    if (!have_path) { bw_sb_destroy(&path); return; }
+    BwFd *fd = bw_fd_open_raw(bw_shell_cwd(sh), text(&path), BW_OPEN_READ, NULL);
+    bw_sb_destroy(&path);
+    if (!fd) return;
+    char buf[513];
+    ptrdiff_t n = bw_fd_read(fd, buf, sizeof(buf) - 1, NULL);
+    bw_fd_release(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    const char *key = strstr(buf, "\"latest\"");
+    if (!key) return;
+    const char *colon = strchr(key + 8, ':');
+    if (!colon) return;
+    const char *q = strchr(colon + 1, '"');
+    if (!q) return;
+    unsigned cur[3] = {0}, lat[3] = {0};
+    if (!parse_semver3(RAWBASH_VERSION, cur) || !parse_semver3(q + 1, lat)) return;
+    bool newer = (lat[0] > cur[0]) ||
+                 (lat[0] == cur[0] && lat[1] > cur[1]) ||
+                 (lat[0] == cur[0] && lat[1] == cur[1] && lat[2] > cur[2]);
+    if (newer) {
+        bw_ctx_printf_fd(sh, 2,
+            "rawbash: update available %u.%u.%u -> %u.%u.%u (run 'rawbash-upgrade', 'npx @rawbash/cli upgrade', or 'winget upgrade rawbash')\n",
+            cur[0], cur[1], cur[2], lat[0], lat[1], lat[2]);
+    }
+}
+
 static int interactive(BwShell *sh, BwConsole *console)
 {
     BwCancelToken *cancel=bw_shell_get_cancel_token(sh);
@@ -242,6 +315,7 @@ static int interactive(BwShell *sh, BwConsole *console)
 #endif
     };
     int status=0;
+    maybe_show_update_notice(sh, console);
     for(;;) {
         bw_history_set_limit(history,history_limit(sh,"HISTSIZE",1000));
         bw_reap_background(sh);
