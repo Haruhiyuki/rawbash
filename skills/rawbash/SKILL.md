@@ -45,9 +45,9 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
    - Flags and slash arguments (`/F`, `/c`, `/api/v1`) are passed untouched to external executables.
    - `/dev/null` maps to `NUL` **only** as a redirection target (`>/dev/null 2>&1`).
    - `bwtools` treats `tee /dev/stderr` and `tee /dev/stdout` as file paths. Use Bash redirection `>&2` for stderr and normal stdout for stdout.
-2. **Tool precedence:**
-   - The 36 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
-   - Note: Windows `System32` ships its own `find.exe`, `sort.exe`, and `timeout.exe` earlier in `PATH`; invoke `bwtools find ...`, `bwtools sort ...`, or `bwtools timeout ...` directly whenever you need the POSIX versions.
+2. **Tool precedence (`--tools-first`):**
+   - By default, the 36 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
+   - Windows `System32` ships its own `find.exe`, `sort.exe`, and `timeout.exe` earlier in `PATH`. Pass `rawbash --tools-first -c '...'` (or `--tools=before-system32`, or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) whenever you want POSIX `find`/`sort`/`timeout` to win over `System32` automatically while still keeping user tools ahead of `bwtools`. Alternatively invoke `bwtools find ...`, `bwtools sort ...`, or `bwtools timeout ...`.
    - Every `bwtools` utility supports `--help` and standard exit codes.
 3. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).
@@ -64,8 +64,8 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
 ## Quick Examples
 
 ```bash
-# Strict pipeline + repo search + diff
-rawbash -euo pipefail -c '
+# Strict pipeline + POSIX find/sort precedence over Windows System32
+rawbash --tools-first -euo pipefail -c '
   find src -name "*.ts" | xargs grep -n "TODO" || true
   diff -u <(sort expected.txt) <(sort actual.txt)
 '

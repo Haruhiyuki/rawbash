@@ -39,7 +39,7 @@ irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps
 
 安装程序会把所有文件放到 `%LOCALAPPDATA%\rawbash`，加入用户 `PATH`，并配置好 Agent Skill（见下文）。重新打开终端，输入 `rawbash` 即可。
 
-工具包会追加在 `PATH` 末尾，所以你已经装好的 `git`、`rg`、GNU coreutils 等仍然优先。
+工具包默认追加在 `PATH` 末尾，所以你已经装好的 `git`、`rg`、GNU coreutils 等仍然优先。需要让 POSIX 版 `find`/`sort`/`timeout` 压过 Windows `System32` 同名命令时，加 `--tools-first` 参数（或设 `RAWBASH_TOOLS_PRECEDENCE=before-system32`）即可。
 
 ```powershell
 npx @rawbash/cli upgrade     # 原地升级（也可直接运行 `rawbash-upgrade` 或 `winget upgrade rawbash`）
@@ -71,16 +71,19 @@ npx @rawbash/cli uninstall   # 卸载，并清理 PATH
 
 （未提前安装也可以直接用 `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp"]`。）
 
-如果要在自己的 Agent 框架里调用：
+如果要在自己的 Agent 或 Electron 应用里嵌入 rawbash（详见 [docs/embedding.md](docs/embedding.md)）：
 
 ```ts
-import { spawn } from 'node:child_process';
-import { bashPath, createShellEnv } from '@rawbash/cli';
+import { exec } from '@rawbash/cli';
 
-spawn(bashPath!, ['-c', 'ls -la && git status'], { env: createShellEnv(), stdio: 'inherit' });
+const res = await exec('find src -name "*.ts" | sort', {
+  cwd: 'C:\\Projects\\my-app',
+  toolsPrecedence: 'before-system32',
+  timeoutMs: 30_000,
+});
 ```
 
-`createShellEnv()` 只会把工具包加到子进程的 `PATH` 里，不改动系统环境。
+`exec()` 默认开启环境变量白名单隔离（防止宿主 API Key 泄漏）、原子化 SDK 工具缓存、流式输出回调、`AbortSignal` 取消与 Electron `app.asar.unpacked` 路径解析；同时也导出底层 `bashPath` 与 `createShellEnv()`。
 
 ## Windows 11 实测基准
 

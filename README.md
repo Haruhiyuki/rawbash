@@ -39,7 +39,7 @@ irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps
 
 This installs everything under `%LOCALAPPDATA%\rawbash`, adds it to your user `PATH`, and sets up an agent skill (see below). Open a new terminal and run `rawbash`.
 
-The utilities go at the end of `PATH`, so tools you already have — `git`, `rg`, GNU coreutils — keep taking precedence.
+The utilities go at the end of `PATH`, so tools you already have — `git`, `rg`, GNU coreutils — keep taking precedence. Pass `--tools-first` (or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) when you want POSIX `find`, `sort`, and `timeout` to win over Windows `System32`.
 
 ```powershell
 npx @rawbash/cli upgrade     # upgrade in place (or run `rawbash-upgrade` / `winget upgrade rawbash`)
@@ -71,16 +71,19 @@ The installer writes a short `SKILL.md` to `~/.agents/skills/rawbash/`, plus `.c
 
 (Without prior install, use `"command": "npx", "args": ["-y", "@rawbash/cli", "mcp"]`.)
 
-To embed rawbash in your own harness:
+To embed rawbash in your own Agent or Electron app (see [docs/embedding.md](docs/embedding.md)):
 
 ```ts
-import { spawn } from 'node:child_process';
-import { bashPath, createShellEnv } from '@rawbash/cli';
+import { exec } from '@rawbash/cli';
 
-spawn(bashPath!, ['-c', 'ls -la && git status'], { env: createShellEnv(), stdio: 'inherit' });
+const res = await exec('find src -name "*.ts" | sort', {
+  cwd: 'C:\\Projects\\my-app',
+  toolsPrecedence: 'before-system32',
+  timeoutMs: 30_000,
+});
 ```
 
-`createShellEnv()` puts the utilities on the child process's `PATH` without touching the system environment.
+`exec()` runs with `allowlist` env isolation by default (protecting host API keys), atomic SDK tool caching, streaming callbacks, `AbortSignal` cancellation, and Electron `app.asar.unpacked` support. Low-level `bashPath` and `createShellEnv()` are also exported.
 
 ## Benchmarks (Windows 11)
 
@@ -153,7 +156,7 @@ src/
   runtime/     Execution, variables, file descriptors, pipelines, jobs
   builtins/    Bash builtins
   lineedit/    Line editor, history, completion
-tools/bwtools/ The 28 utilities
+tools/bwtools/ The 36 utilities
 packages/      npm packages (@rawbash/cli, @rawbash/win32-x64)
 scripts/       PowerShell installer
 skills/        Agent skill

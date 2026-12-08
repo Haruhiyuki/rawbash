@@ -7,7 +7,7 @@ This document walks through the main pieces of rawbash and the Windows-specific 
 - Match GNU Bash 5.2 behavior. The differential test suite compares output against real Bash under `LC_ALL=C.UTF-8`.
 - Run on Windows 10 1809 and later.
 - Depend only on system DLLs: `KERNEL32`, `ADVAPI32`, and the UCRT. In practice this also means no `_Thread_local` (MinGW would pull in `libwinpthread`) and no third-party libraries.
-- Keep the shell and the utilities separate. `bash.exe` doesn't embed any external commands and never modifies `PATH` on its own.
+- Keep the shell and the utilities separate. `bash.exe` doesn't embed any external commands and leaves `PATH` untouched by default (`PATH` reordering only runs when explicitly opted in via `--tools-first` / `--tools=...` or `RAWBASH_TOOLS_PRECEDENCE`).
 
 ## Starting processes
 
