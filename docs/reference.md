@@ -67,14 +67,15 @@ Other `bwtools` options:
 
 ```text
 npx @rawbash/cli install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [--no-tools] [--no-path] [--no-skill]
+npx @rawbash/cli upgrade   [--prefix <dir>] [--from <dir>] [--version <vX.Y.Z|latest>] [--check] [--force]
 npx @rawbash/cli uninstall [--prefix <dir>] [--no-path]
-npx @rawbash/cli doctor    [--prefix <dir>]
+npx @rawbash/cli doctor    [--prefix <dir>] [--offline]
 npx @rawbash/cli mcp       [--cwd <dir>] [--from <dir>]
 npx @rawbash/cli path      [--from <dir>]
 npx @rawbash/cli skill-path
 ```
 
-The default location is `%LOCALAPPDATA%\rawbash`.
+The default location is `%LOCALAPPDATA%\rawbash`. Installed users can also run `rawbash-upgrade` (with `--check` or `--force`) directly, or `winget upgrade rawbash` if installed via WinGet. Set `RAWBASH_NO_UPDATE_CHECK=1` to silence interactive update hints.
 
 ### PowerShell
 
@@ -83,7 +84,7 @@ The default location is `%LOCALAPPDATA%\rawbash`.
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 
 # From a checkout, with options
-.\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir>] [-NoTools] [-NoPath] [-NoSkill] [-Uninstall]
+.\scripts\install.ps1 [-FromDir <dir>] [-Prefix <dir>] [-Version latest|vX.Y.Z] [-SkillDir <dir>] [-NoTools] [-NoPath] [-NoSkill] [-Upgrade] [-CheckUpdate] [-Force] [-Uninstall]
 ```
 
 ### Node.js API

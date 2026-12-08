@@ -4,6 +4,16 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveBinaries, resolveSkillPath } from './platform.js';
+import {
+    DEFAULT_REPO,
+    checkForUpdate,
+    compareSemver,
+    downloadAndVerifyReleaseZip,
+    fetchRelease,
+    normalizeVersion,
+    updateCachePath,
+    writeUpdateCache,
+} from './update.js';
 
 export const BWTOOLS_APPLETS = [
     'awk', 'base64', 'basename', 'cat', 'cp', 'cut', 'date', 'diff', 'dirname', 'env',
@@ -200,6 +210,128 @@ export function createShellEnv(baseEnv = process.env, options = {}) {
     return env;
 }
 
+function cleanupOldFiles(dir) {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir)) {
+        if (entry.endsWith('.old')) {
+            try {
+                fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+            } catch {
+                // Still held by an open process; will be cleaned on a future run.
+            }
+        }
+    }
+}
+
+function replaceFileSafe(src, dst) {
+    try {
+        fs.copyFileSync(src, dst);
+        return;
+    } catch (err) {
+        if (!['EBUSY', 'EPERM', 'EACCES'].includes(err.code) || !fs.existsSync(dst)) {
+            throw err;
+        }
+    }
+    const backup = `${dst}.${process.pid}.old`;
+    try {
+        if (fs.existsSync(backup)) fs.rmSync(backup, { force: true });
+    } catch {}
+    fs.renameSync(dst, backup);
+    fs.copyFileSync(src, dst);
+    try {
+        fs.rmSync(backup, { force: true });
+    } catch {
+        // Running process still holds the renamed image; Windows frees it on exit.
+    }
+}
+
+function replaceLinkSafe(target, linkPath) {
+    try {
+        if (fs.existsSync(linkPath)) fs.rmSync(linkPath, { force: true });
+    } catch (err) {
+        if (['EBUSY', 'EPERM', 'EACCES'].includes(err.code)) {
+            const backup = `${linkPath}.${process.pid}.old`;
+            fs.renameSync(linkPath, backup);
+        } else {
+            throw err;
+        }
+    }
+    try {
+        fs.linkSync(target, linkPath);
+    } catch {
+        replaceFileSafe(target, linkPath);
+    }
+}
+
+function probeRawbashVersion(exePath) {
+    if (!exePath || !fs.existsSync(exePath)) return null;
+    const res = spawnSync(exePath, ['--version'], { encoding: 'utf8', windowsHide: true });
+    if (res.status !== 0) return null;
+    const out = `${res.stdout || ''} ${res.stderr || ''}`;
+    const m = out.match(/rawbash\s+(\d+\.\d+\.\d+)/i);
+    return m ? m[1] : null;
+}
+
+export function getInstalledVersion(options = {}) {
+    const prefix = path.resolve(options.prefix || defaultPrefix());
+    const rawbashExe = path.join(prefix, 'bin', 'rawbash.exe');
+    const probed = probeRawbashVersion(rawbashExe);
+    if (probed) return probed;
+    const manifestPath = path.join(prefix, 'install-manifest.json');
+    if (fs.existsSync(manifestPath)) {
+        try {
+            const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            if (m && typeof m.version === 'string') return normalizeVersion(m.version);
+        } catch {}
+    }
+    return null;
+}
+
+function resolveBundledInstallPs1() {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+        path.resolve(here, '..', 'scripts', 'install.ps1'),
+        path.resolve(here, '..', '..', '..', 'scripts', 'install.ps1'),
+    ];
+    for (const c of candidates) {
+        if (fs.existsSync(c)) return c;
+    }
+    return null;
+}
+
+function expandToolsSafely(bwtoolsExe, toolsDir) {
+    const parent = path.dirname(toolsDir);
+    cleanupOldFiles(parent);
+    const staging = `${toolsDir}.${process.pid}.new`;
+    if (fs.existsSync(staging)) fs.rmSync(staging, { recursive: true, force: true });
+    const res = spawnSync(bwtoolsExe, ['--install', staging], {
+        encoding: 'utf8',
+        windowsHide: true,
+    });
+    if (res.error) throw res.error;
+    if (res.status !== 0) {
+        try { fs.rmSync(staging, { recursive: true, force: true }); } catch {}
+        throw new Error(`bwtools.exe --install failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
+    }
+    let backup = null;
+    if (fs.existsSync(toolsDir)) {
+        backup = `${toolsDir}.${process.pid}.old`;
+        try { if (fs.existsSync(backup)) fs.rmSync(backup, { recursive: true, force: true }); } catch {}
+        fs.renameSync(toolsDir, backup);
+    }
+    try {
+        fs.renameSync(staging, toolsDir);
+    } catch (err) {
+        if (backup && fs.existsSync(backup) && !fs.existsSync(toolsDir)) {
+            try { fs.renameSync(backup, toolsDir); } catch {}
+        }
+        throw err;
+    }
+    if (backup) {
+        try { fs.rmSync(backup, { recursive: true, force: true }); } catch {}
+    }
+}
+
 export function install(options = {}) {
     if (process.platform !== 'win32') {
         throw new Error('rawbash install is only supported on Windows.');
@@ -219,6 +351,7 @@ export function install(options = {}) {
     }
 
     fs.mkdirSync(binDir, { recursive: true });
+    cleanupOldFiles(binDir);
     const destRawbash = path.join(binDir, 'rawbash.exe');
     const destBash = path.join(binDir, 'bash.exe');
     const destBwtools = path.join(binDir, 'bwtools.exe');
@@ -226,16 +359,17 @@ export function install(options = {}) {
     const mcpServerSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), 'mcp.js');
     const mcpServerDest = path.join(mcpDir, 'server.mjs');
     const mcpShim = path.join(binDir, 'rawbash-mcp.cmd');
-    fs.copyFileSync(srcBash, destRawbash);
-    if (fs.existsSync(destBash)) fs.rmSync(destBash, { force: true });
-    try {
-        fs.linkSync(destRawbash, destBash);
-    } catch {
-        fs.copyFileSync(destRawbash, destBash);
-    }
+    const scriptsDir = path.join(prefix, 'scripts');
+    const installPs1Src = resolveBundledInstallPs1();
+    const installPs1Dest = path.join(scriptsDir, 'install.ps1');
+    const upgradeShim = path.join(binDir, 'rawbash-upgrade.cmd');
+
+    replaceFileSafe(srcBash, destRawbash);
+    replaceLinkSafe(destRawbash, destBash);
     if (srcBwtools) {
-        fs.copyFileSync(srcBwtools, destBwtools);
+        replaceFileSafe(srcBwtools, destBwtools);
     }
+
     let installedMcpShim = null;
     let installedMcpServer = null;
     if (fs.existsSync(mcpServerSrc)) {
@@ -246,19 +380,23 @@ export function install(options = {}) {
         installedMcpServer = mcpServerDest;
     }
 
+    let installedUpgradeShim = null;
+    let installedUpgradeScript = null;
+    if (installPs1Src) {
+        fs.mkdirSync(scriptsDir, { recursive: true });
+        fs.copyFileSync(installPs1Src, installPs1Dest);
+        fs.writeFileSync(
+            upgradeShim,
+            '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0..\\scripts\\install.ps1" -Upgrade %*\r\n',
+            'ascii'
+        );
+        installedUpgradeShim = upgradeShim;
+        installedUpgradeScript = installPs1Dest;
+    }
+
     let expandedTools = false;
     if (installTools) {
-        if (fs.existsSync(toolsDir)) {
-            fs.rmSync(toolsDir, { recursive: true, force: true });
-        }
-        const res = spawnSync(destBwtools, ['--install', toolsDir], {
-            encoding: 'utf8',
-            windowsHide: true,
-        });
-        if (res.error) throw res.error;
-        if (res.status !== 0) {
-            throw new Error(`bwtools.exe --install failed (exit ${res.status}): ${(res.stderr || '').trim()}`);
-        }
+        expandToolsSafely(destBwtools, toolsDir);
         expandedTools = true;
     }
 
@@ -287,21 +425,28 @@ export function install(options = {}) {
         }
     }
 
+    const installedVersion = probeRawbashVersion(destRawbash);
     const systemRoot = process.env.SystemRoot || 'C:\\Windows';
     const wslBashShadows = fs.existsSync(path.join(systemRoot, 'System32', 'bash.exe'));
     const manifest = {
         schema: 1,
+        version: installedVersion,
         prefix,
         binDir,
         toolsDir: expandedTools ? toolsDir : null,
         mcpShim: installedMcpShim,
         mcpServer: installedMcpServer,
+        upgradeShim: installedUpgradeShim,
+        upgradeScript: installedUpgradeScript,
         pathEntries: updatePath ? pathEntries : [],
         skillFiles,
         wslBashShadows,
         installedAt: new Date().toISOString(),
     };
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    if (installedVersion) {
+        writeUpdateCache(prefix, installedVersion, 'install');
+    }
 
     // Post-install self-check
     const checkBash = spawnSync(destRawbash, ['-c', 'echo ok'], { encoding: 'utf8', windowsHide: true });
@@ -337,6 +482,7 @@ export function uninstall(options = {}) {
     let pathEntries = [binDir, toolsDir];
     let skillFiles = [];
     let mcpServer = null;
+    let upgradeScript = null;
     if (fs.existsSync(manifestPath)) {
         try {
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -348,6 +494,9 @@ export function uninstall(options = {}) {
             }
             if (typeof manifest.mcpServer === 'string' && manifest.mcpServer) {
                 mcpServer = manifest.mcpServer;
+            }
+            if (typeof manifest.upgradeScript === 'string' && manifest.upgradeScript) {
+                upgradeScript = manifest.upgradeScript;
             }
         } catch {
             // Fall back to defaults.
@@ -375,13 +524,20 @@ export function uninstall(options = {}) {
         updateWindowsUserPath({ remove: pathEntries });
     }
 
-    if (mcpServer && fs.existsSync(mcpServer)) {
-        fs.rmSync(mcpServer, { force: true });
-        const mcpDir = path.dirname(mcpServer);
-        if (fs.existsSync(mcpDir) && fs.readdirSync(mcpDir).length === 0) {
-            fs.rmdirSync(mcpDir);
+    for (const ownedFile of [mcpServer, upgradeScript]) {
+        if (ownedFile && fs.existsSync(ownedFile)) {
+            fs.rmSync(ownedFile, { force: true });
+            const parentDir = path.dirname(ownedFile);
+            if (fs.existsSync(parentDir) && fs.readdirSync(parentDir).length === 0) {
+                fs.rmdirSync(parentDir);
+            }
         }
     }
+    const cacheFile = updateCachePath(prefix);
+    if (cacheFile && fs.existsSync(cacheFile) && path.dirname(cacheFile).toLowerCase() === prefix.toLowerCase()) {
+        fs.rmSync(cacheFile, { force: true });
+    }
+    cleanupOldFiles(prefix);
     for (const dir of [toolsDir, binDir]) {
         if (fs.existsSync(dir)) {
             fs.rmSync(dir, { recursive: true, force: true });
@@ -447,5 +603,110 @@ export function doctor(options = {}) {
         detail: installedSkills.length > 0 ? installedSkills.join(', ') : `not installed (expected ${path.join(targets[0], 'SKILL.md')})`,
     });
 
-    return { ok: checks.every((c) => c.ok), prefix, checks };
+    return { ok: checks.every((c) => c.ok), prefix, version: getInstalledVersion({ prefix }), checks };
+}
+
+export async function upgrade(options = {}) {
+    const prefix = path.resolve(options.prefix || defaultPrefix());
+    const repo = options.repo || DEFAULT_REPO;
+    const current = getInstalledVersion({ prefix });
+    const manifestPath = path.join(prefix, 'install-manifest.json');
+    let prevManifest = null;
+    if (fs.existsSync(manifestPath)) {
+        try {
+            prevManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        } catch {}
+    }
+
+    if (options.checkOnly) {
+        const res = await checkForUpdate({
+            prefix,
+            currentVersion: current,
+            repo,
+            timeoutMs: options.timeoutMs || 4000,
+            writeCache: true,
+        });
+        return { checkedOnly: true, prefix, ...res };
+    }
+
+    if (process.platform !== 'win32') {
+        throw new Error('rawbash upgrade is only supported on Windows.');
+    }
+
+    const installOpts = {
+        prefix,
+        installTools: options.installTools !== undefined ? options.installTools : (prevManifest ? prevManifest.toolsDir !== null : true),
+        updatePath: options.updatePath !== undefined ? options.updatePath : (prevManifest ? (prevManifest.pathEntries || []).length > 0 : true),
+        installSkill: options.installSkill !== undefined ? options.installSkill : (prevManifest ? (prevManifest.skillFiles || []).length > 0 : true),
+        homeDir: options.homeDir,
+        extraSkillDirs: options.extraSkillDirs,
+    };
+
+    if (options.fromDir) {
+        const manifest = install({ ...installOpts, fromDir: options.fromDir });
+        return {
+            upgraded: true,
+            upToDate: false,
+            previousVersion: current,
+            version: manifest.version,
+            source: path.resolve(options.fromDir),
+            manifest,
+        };
+    }
+
+    const targetSpec = options.version || 'latest';
+    const release = await fetchRelease({ repo, version: targetSpec, timeoutMs: options.timeoutMs || 6000 });
+    writeUpdateCache(prefix, release.version, 'github');
+
+    if (!options.force && current && compareSemver(release.version, current) <= 0) {
+        return {
+            upgraded: false,
+            upToDate: true,
+            previousVersion: current,
+            version: current,
+            latest: release.version,
+            url: release.htmlUrl,
+        };
+    }
+
+    // Reuse bundled @rawbash/win32-x64 binaries when they already match target version.
+    try {
+        const bundled = resolveBinaries();
+        const bundledVer = probeRawbashVersion(bundled.bashPath);
+        if (bundledVer && compareSemver(bundledVer, release.version) >= 0 && targetSpec === 'latest') {
+            const manifest = install({ ...installOpts, fromDir: path.dirname(bundled.bashPath) });
+            return {
+                upgraded: true,
+                upToDate: false,
+                previousVersion: current,
+                version: manifest.version,
+                source: bundled.source,
+                manifest,
+            };
+        }
+    } catch {
+        // Fall through to GitHub Release download.
+    }
+
+    const tempStage = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-upgrade-'));
+    try {
+        const { zipPath, sha256 } = await downloadAndVerifyReleaseZip(release, tempStage);
+        const extractDir = path.join(tempStage, 'extracted');
+        runPowerShell(
+            'Expand-Archive -LiteralPath $env:RB_ZIP -DestinationPath $env:RB_OUT -Force',
+            { RB_ZIP: zipPath, RB_OUT: extractDir }
+        );
+        const manifest = install({ ...installOpts, fromDir: extractDir });
+        return {
+            upgraded: true,
+            upToDate: false,
+            previousVersion: current,
+            version: manifest.version,
+            sha256,
+            source: release.htmlUrl,
+            manifest,
+        };
+    } finally {
+        try { fs.rmSync(tempStage, { recursive: true, force: true }); } catch {}
+    }
 }

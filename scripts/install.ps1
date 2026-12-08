@@ -1,15 +1,18 @@
 <#
 .SYNOPSIS
-  One-command installer / uninstaller for rawbash on Windows.
+  One-command installer / upgrader / uninstaller for rawbash on Windows.
   Installs rawbash.exe (+ bash.exe) and bwtools.exe, expands the 36 bwtools
-  utilities, configures User PATH (bin first, tools last), and installs the
-  global Agent Skill (SKILL.md).
+  utilities, configures User PATH (bin first, tools last), installs the
+  rawbash-upgrade shortcut, and installs the global Agent Skill (SKILL.md).
 
 .EXAMPLE
   irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
 
 .EXAMPLE
-  .\scripts\install.ps1 -FromDir .\out
+  .\scripts\install.ps1 -Upgrade
+
+.EXAMPLE
+  .\scripts\install.ps1 -CheckUpdate
 
 .EXAMPLE
   .\scripts\install.ps1 -Uninstall
@@ -24,17 +27,138 @@ param(
     [switch]$NoTools,
     [switch]$NoPath,
     [switch]$NoSkill,
-    [switch]$Uninstall
+    [switch]$Upgrade,
+    [switch]$CheckUpdate,
+    [switch]$Force,
+    [switch]$Uninstall,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ExtraArgs = @()
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Allow POSIX-style flags when invoked via `rawbash-upgrade --check|--force|--version <v>`.
+for ($i = 0; $i -lt $ExtraArgs.Count; $i++) {
+    $a = $ExtraArgs[$i]
+    switch ($a) {
+        '--check' { $CheckUpdate = $true }
+        '--force' { $Force = $true }
+        '--version' {
+            if ($i + 1 -ge $ExtraArgs.Count) { throw 'Missing value after --version' }
+            $i++
+            $Version = $ExtraArgs[$i]
+        }
+        '--prefix' {
+            if ($i + 1 -ge $ExtraArgs.Count) { throw 'Missing value after --prefix' }
+            $i++
+            $Prefix = $ExtraArgs[$i]
+        }
+        '--from' {
+            if ($i + 1 -ge $ExtraArgs.Count) { throw 'Missing value after --from' }
+            $i++
+            $FromDir = $ExtraArgs[$i]
+        }
+        '-h' { $showHelp = $true }
+        '--help' { $showHelp = $true }
+        default { throw "rawbash-upgrade: unknown option '$a'" }
+    }
+}
+if (Get-Variable -Name showHelp -ErrorAction SilentlyContinue) {
+    Write-Host 'Usage: rawbash-upgrade [--check] [--force] [--version <vX.Y.Z|latest>] [--prefix <dir>]'
+    return
+}
 
 function Normalize-PathEntry([string]$p) {
     if ([string]::IsNullOrWhiteSpace($p)) { return '' }
     $trimmed = $p.Trim()
     if ($trimmed.Length -gt 3) { $trimmed = $trimmed.TrimEnd('\', '/') }
     return $trimmed
+}
+
+function Parse-Semver([string]$raw) {
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    if ($raw.Trim() -match '^v?(\d+)\.(\d+)\.(\d+)') {
+        return [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+    }
+    return $null
+}
+
+function Get-InstalledVersion([string]$BinDir, [string]$ManifestPath) {
+    $exe = Join-Path $BinDir 'rawbash.exe'
+    if (Test-Path -LiteralPath $exe) {
+        try {
+            $out = (& $exe --version 2>&1 | Out-String)
+            if ($LASTEXITCODE -eq 0 -and $out -match 'rawbash\s+(\d+\.\d+\.\d+)') {
+                return $Matches[1]
+            }
+        } catch { }
+    }
+    if (Test-Path -LiteralPath $ManifestPath) {
+        try {
+            $m = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+            if ($m.PSObject.Properties['version'] -and $m.version) {
+                $v = Parse-Semver ([string]$m.version)
+                if ($v) { return $v.ToString() }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Write-UpdateCache([string]$RootDir, [string]$LatestVersion, [string]$Source = 'github') {
+    $v = Parse-Semver $LatestVersion
+    if (-not $v) { return }
+    try {
+        New-Item -ItemType Directory -Force -Path $RootDir | Out-Null
+        $cachePath = Join-Path $RootDir 'update-check.json'
+        $epoch = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $obj = [ordered]@{
+            latest    = $v.ToString()
+            checkedAt = $epoch
+            source    = $Source
+        }
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($cachePath, ($obj | ConvertTo-Json -Compress) + "`n", $utf8NoBom)
+    } catch { }
+}
+
+function Cleanup-OldItems([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir)) { return }
+    foreach ($item in (Get-ChildItem -LiteralPath $Dir -Filter '*.old' -Force -ErrorAction SilentlyContinue)) {
+        try { Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop } catch { }
+    }
+}
+
+function Copy-FileSafe([string]$Src, [string]$Dst) {
+    try {
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop
+        return
+    } catch {
+        if (-not (Test-Path -LiteralPath $Dst)) { throw }
+    }
+    $backup = "$Dst.$PID.old"
+    if (Test-Path -LiteralPath $backup) {
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    }
+    Move-Item -LiteralPath $Dst -Destination $backup -Force
+    Copy-Item -LiteralPath $Src -Destination $Dst -Force
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+}
+
+function Link-FileSafe([string]$Target, [string]$LinkPath) {
+    if (Test-Path -LiteralPath $LinkPath) {
+        try {
+            Remove-Item -LiteralPath $LinkPath -Force -ErrorAction Stop
+        } catch {
+            Move-Item -LiteralPath $LinkPath -Destination "$LinkPath.$PID.old" -Force
+        }
+    }
+    try {
+        New-Item -ItemType HardLink -Path $LinkPath -Target $Target | Out-Null
+    } catch {
+        Copy-FileSafe $Target $LinkPath
+    }
 }
 
 function Broadcast-EnvChange {
@@ -50,9 +174,7 @@ public static extern System.IntPtr SendMessageTimeoutW(
         $res = [System.UIntPtr]::Zero
         [void][BashWinNative.User32]::SendMessageTimeoutW(
             [System.IntPtr]0xffff, 0x001A, [System.UIntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$res)
-    } catch {
-        # Best-effort broadcast; new terminals will still read HKCU:\Environment.
-    }
+    } catch { }
 }
 
 function Update-UserPath {
@@ -116,10 +238,8 @@ function Get-GlobalSkillTargets([string[]]$ExtraDirs) {
         if ($norm -and $seen.Add($norm)) { $targets.Add($norm) }
     }
 
-    # Universal cross-agent global skill directory (agentskills.io / npx skills / Codex / Antigravity)
     & $addTarget (Join-Path $homeDir '.agents\skills\rawbash')
 
-    # Auto-detect installed agent homes without creating unused top-level dotdirs
     $candidates = @(
         @{ Parent = '.claude';              Rel = '.claude\skills\rawbash' },
         @{ Parent = '.codex';               Rel = '.codex\skills\rawbash' },
@@ -168,23 +288,30 @@ function Resolve-SkillContent([string]$SourceDir) {
 $Prefix = [System.IO.Path]::GetFullPath($Prefix)
 $binDir = Join-Path $Prefix 'bin'
 $toolsDir = Join-Path $Prefix 'tools'
+$scriptsDir = Join-Path $Prefix 'scripts'
 $manifestPath = Join-Path $Prefix 'install-manifest.json'
+$updateCachePath = Join-Path $Prefix 'update-check.json'
 
 if ($Uninstall) {
     Write-Host "Uninstalling rawbash from $Prefix ..."
     $pathRemovals = @($binDir, $toolsDir)
     $skillFiles = @()
+    $ownedFiles = New-Object 'System.Collections.Generic.List[string]'
     if (Test-Path -LiteralPath $manifestPath) {
         try {
             $m = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
             if ($m.pathEntries) { $pathRemovals = @($m.pathEntries) }
             if ($m.skillFiles) { $skillFiles = @($m.skillFiles) }
+            if ($m.PSObject.Properties['mcpServer'] -and $m.mcpServer) { $ownedFiles.Add([string]$m.mcpServer) }
+            if ($m.PSObject.Properties['upgradeScript'] -and $m.upgradeScript) { $ownedFiles.Add([string]$m.upgradeScript) }
         } catch { }
     } else {
         foreach ($d in (Get-GlobalSkillTargets $SkillDir)) {
             $sf = Join-Path $d 'SKILL.md'
             if (Test-Path -LiteralPath $sf) { $skillFiles += $sf }
         }
+        $defaultScript = Join-Path $scriptsDir 'install.ps1'
+        if (Test-Path -LiteralPath $defaultScript) { $ownedFiles.Add($defaultScript) }
     }
 
     foreach ($sf in $skillFiles) {
@@ -203,6 +330,19 @@ if ($Uninstall) {
         Write-Host '  Cleaned User PATH entries'
     }
 
+    foreach ($of in $ownedFiles) {
+        if (Test-Path -LiteralPath $of) {
+            Remove-Item -LiteralPath $of -Force
+            $parent = Split-Path -Parent $of
+            if ((Test-Path -LiteralPath $parent) -and @(Get-ChildItem -LiteralPath $parent -Force).Count -eq 0) {
+                Remove-Item -LiteralPath $parent -Force
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $updateCachePath) {
+        Remove-Item -LiteralPath $updateCachePath -Force
+    }
+    Cleanup-OldItems $Prefix
     foreach ($dir in @($toolsDir, $binDir)) {
         if (Test-Path -LiteralPath $dir) {
             Remove-Item -LiteralPath $dir -Recurse -Force
@@ -216,6 +356,35 @@ if ($Uninstall) {
     }
     Write-Host 'rawbash uninstalled cleanly.'
     return
+}
+
+$previousVersion = Get-InstalledVersion $binDir $manifestPath
+
+if ($CheckUpdate) {
+    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    $release = Invoke-RestMethod -Headers @{ 'User-Agent' = 'rawbash-installer' } -Uri $apiUrl
+    $latestVer = Parse-Semver ([string]$release.tag_name)
+    if (-not $latestVer) { throw "Could not parse release tag '$($release.tag_name)'" }
+    Write-UpdateCache $Prefix $latestVer.ToString() 'github'
+    $curVer = Parse-Semver $previousVersion
+    if ($curVer -and $latestVer -gt $curVer) {
+        Write-Host "Update available: v$($curVer.ToString()) -> v$($latestVer.ToString())" -ForegroundColor Yellow
+        Write-Host "Run 'rawbash-upgrade', 'npx @rawbash/cli upgrade', or 'winget upgrade rawbash'."
+    } else {
+        $label = if ($curVer) { "v$($curVer.ToString())" } else { "latest v$($latestVer.ToString())" }
+        Write-Host "rawbash is up to date ($label)." -ForegroundColor Green
+    }
+    return
+}
+
+# Preserve previous install options during -Upgrade when flags were not explicitly set.
+if ($Upgrade -and (Test-Path -LiteralPath $manifestPath)) {
+    try {
+        $prevManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        if (-not $PSBoundParameters.ContainsKey('NoTools') -and $null -eq $prevManifest.toolsDir) { $NoTools = $true }
+        if (-not $PSBoundParameters.ContainsKey('NoPath') -and @($prevManifest.pathEntries).Count -eq 0) { $NoPath = $true }
+        if (-not $PSBoundParameters.ContainsKey('NoSkill') -and @($prevManifest.skillFiles).Count -eq 0) { $NoSkill = $true }
+    } catch { }
 }
 
 $arch = $env:PROCESSOR_ARCHITECTURE
@@ -238,10 +407,23 @@ try {
         $apiUrl = if ($Version -eq 'latest') {
             "https://api.github.com/repos/$Repo/releases/latest"
         } else {
-            "https://api.github.com/repos/$Repo/releases/tags/$Version"
+            $tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
+            "https://api.github.com/repos/$Repo/releases/tags/$tag"
         }
         Write-Host "Fetching release metadata from $Repo ($Version)..."
         $release = Invoke-RestMethod -Headers @{ 'User-Agent' = 'rawbash-installer' } -Uri $apiUrl
+        $targetVer = Parse-Semver ([string]$release.tag_name)
+        if ($targetVer) {
+            Write-UpdateCache $Prefix $targetVer.ToString() 'github'
+        }
+        if ($Upgrade -and -not $Force -and $targetVer) {
+            $curVer = Parse-Semver $previousVersion
+            if ($curVer -and $targetVer -le $curVer) {
+                Write-Host "rawbash is already up to date (v$($curVer.ToString())). Pass --force to reinstall." -ForegroundColor Green
+                return
+            }
+        }
+
         $zipAsset = $release.assets | Where-Object { $_.name -match 'win32-x64\.zip$' } | Select-Object -First 1
         if (-not $zipAsset) {
             throw "No win32-x64.zip asset found in release '$($release.tag_name)'."
@@ -276,27 +458,63 @@ try {
     if (-not $NoTools -and -not (Test-Path -LiteralPath $srcBwtools)) { throw "Missing bwtools.exe in $srcDir" }
 
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    Cleanup-OldItems $binDir
+    Cleanup-OldItems $Prefix
     $destRawbash = Join-Path $binDir 'rawbash.exe'
     $destBash = Join-Path $binDir 'bash.exe'
-    Copy-Item -LiteralPath $srcBash -Destination $destRawbash -Force
-    if (Test-Path -LiteralPath $destBash) { Remove-Item -LiteralPath $destBash -Force }
-    try {
-        New-Item -ItemType HardLink -Path $destBash -Target $destRawbash | Out-Null
-    } catch {
-        Copy-Item -LiteralPath $destRawbash -Destination $destBash -Force
-    }
+    $destBwtools = Join-Path $binDir 'bwtools.exe'
+    Copy-FileSafe $srcBash $destRawbash
+    Link-FileSafe $destRawbash $destBash
     if (Test-Path -LiteralPath $srcBwtools) {
-        Copy-Item -LiteralPath $srcBwtools -Destination (Join-Path $binDir 'bwtools.exe') -Force
+        Copy-FileSafe $srcBwtools $destBwtools
+    }
+
+    # Install local rawbash-upgrade shortcut (self-copy if run from a file, else skip gracefully).
+    $installedUpgradeScript = $null
+    $installedUpgradeShim = $null
+    $selfScript = $MyInvocation.MyCommand.Path
+    $destScript = Join-Path $scriptsDir 'install.ps1'
+    if ($selfScript -and (Test-Path -LiteralPath $selfScript)) {
+        New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
+        if ([System.IO.Path]::GetFullPath($selfScript) -ine [System.IO.Path]::GetFullPath($destScript)) {
+            Copy-Item -LiteralPath $selfScript -Destination $destScript -Force
+        }
+        $installedUpgradeScript = $destScript
+    } elseif (Test-Path -LiteralPath $destScript) {
+        $installedUpgradeScript = $destScript
+    }
+    if ($installedUpgradeScript) {
+        $upgradeShim = Join-Path $binDir 'rawbash-upgrade.cmd'
+        $shimBody = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0..\scripts\install.ps1`" -Upgrade %*`r`n"
+        [System.IO.File]::WriteAllText($upgradeShim, $shimBody, [System.Text.Encoding]::ASCII)
+        $installedUpgradeShim = $upgradeShim
     }
 
     $installedTools = $false
     if (-not $NoTools) {
-        if (Test-Path -LiteralPath $toolsDir) {
-            Remove-Item -LiteralPath $toolsDir -Recurse -Force
-        }
-        & (Join-Path $binDir 'bwtools.exe') --install $toolsDir
+        $stagingTools = "$toolsDir.$PID.new"
+        if (Test-Path -LiteralPath $stagingTools) { Remove-Item -LiteralPath $stagingTools -Recurse -Force }
+        & $destBwtools --install $stagingTools
         if ($LASTEXITCODE -ne 0) {
+            Remove-Item -LiteralPath $stagingTools -Recurse -Force -ErrorAction SilentlyContinue
             throw "bwtools.exe --install failed with exit code $LASTEXITCODE"
+        }
+        $backupTools = $null
+        if (Test-Path -LiteralPath $toolsDir) {
+            $backupTools = "$toolsDir.$PID.old"
+            if (Test-Path -LiteralPath $backupTools) { Remove-Item -LiteralPath $backupTools -Recurse -Force -ErrorAction SilentlyContinue }
+            Move-Item -LiteralPath $toolsDir -Destination $backupTools -Force
+        }
+        try {
+            Move-Item -LiteralPath $stagingTools -Destination $toolsDir -Force
+        } catch {
+            if ($backupTools -and (Test-Path -LiteralPath $backupTools) -and -not (Test-Path -LiteralPath $toolsDir)) {
+                Move-Item -LiteralPath $backupTools -Destination $toolsDir -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        if ($backupTools) {
+            Remove-Item -LiteralPath $backupTools -Recurse -Force -ErrorAction SilentlyContinue
         }
         $installedTools = $true
     }
@@ -320,17 +538,32 @@ try {
         }
     }
 
+    $installedVersion = Get-InstalledVersion $binDir $manifestPath
+    $prevMcpServer = $null
+    if (Test-Path -LiteralPath $manifestPath) {
+        try {
+            $pm = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+            if ($pm.PSObject.Properties['mcpServer'] -and $pm.mcpServer) { $prevMcpServer = [string]$pm.mcpServer }
+        } catch { }
+    }
     $manifest = [ordered]@{
-        schema      = 1
-        prefix      = $Prefix
-        binDir      = $binDir
-        toolsDir    = if ($installedTools) { $toolsDir } else { $null }
-        pathEntries = if ($NoPath) { @() } else { $pathEntries }
-        skillFiles  = @($installedSkills.ToArray())
-        installedAt = (Get-Date).ToUniversalTime().ToString('o')
+        schema        = 1
+        version       = $installedVersion
+        prefix        = $Prefix
+        binDir        = $binDir
+        toolsDir      = if ($installedTools) { $toolsDir } else { $null }
+        mcpServer     = $prevMcpServer
+        upgradeShim   = $installedUpgradeShim
+        upgradeScript = $installedUpgradeScript
+        pathEntries   = if ($NoPath) { @() } else { $pathEntries }
+        skillFiles    = @($installedSkills.ToArray())
+        installedAt   = (Get-Date).ToUniversalTime().ToString('o')
     }
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 4), $utf8NoBom)
+    if ($installedVersion) {
+        Write-UpdateCache $Prefix $installedVersion 'install'
+    }
 
     # Post-install verification
     $verifyOut = & $destRawbash -c 'echo ok'
@@ -351,19 +584,27 @@ try {
     }
 
     Write-Host ''
-    Write-Host 'rawbash installed successfully!' -ForegroundColor Green
-    Write-Host "  Shell : $destRawbash (+ bash.exe)"
+    if ($Upgrade) {
+        $fromLabel = if ($previousVersion) { "v$previousVersion -> " } else { '' }
+        Write-Host "rawbash upgraded successfully (${fromLabel}v$installedVersion)!" -ForegroundColor Green
+    } else {
+        Write-Host "rawbash v$installedVersion installed successfully!" -ForegroundColor Green
+    }
+    Write-Host "  Shell   : $destRawbash (+ bash.exe)"
     if ($installedTools) {
-        Write-Host "  Tools : $toolsDir (36 POSIX-style utilities, appended to User PATH)"
+        Write-Host "  Tools   : $toolsDir (36 POSIX-style utilities, appended to User PATH)"
+    }
+    if ($installedUpgradeShim) {
+        Write-Host "  Upgrade : $installedUpgradeShim (run ``rawbash-upgrade`` anytime)"
     }
     if (-not $NoPath) {
-        Write-Host '  PATH  : Updated HKCU:\Environment\Path (open a new terminal to use `rawbash` and `ls`)'
+        Write-Host '  PATH    : Updated HKCU:\Environment\Path (open a new terminal to use `rawbash` and `ls`)'
     }
     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\bash.exe')) {
-        Write-Host '  Note  : System32\bash.exe (WSL) takes precedence over User PATH for `bash`; run `rawbash` directly.'
+        Write-Host '  Note    : System32\bash.exe (WSL) takes precedence over User PATH for `bash`; run `rawbash` directly.'
     }
     foreach ($sf in $installedSkills) {
-        Write-Host "  Skill : $sf"
+        Write-Host "  Skill   : $sf"
     }
 } finally {
     if ($tempStage -and (Test-Path -LiteralPath $tempStage)) {

@@ -37,11 +37,15 @@ jobs:
       - name: Resolve version
         id: meta
         shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_GITHUB_TOKEN }}
         run: |
           $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
           $ver = $tag -replace '^v', ''
+          $hasWinget = if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) { 'false' } else { 'true' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
+          "has_winget_token=$hasWinget" >> $env:GITHUB_OUTPUT
 
       - name: Build & test Windows x86_64 Release
         shell: msys2 {0}
@@ -77,6 +81,8 @@ jobs:
           $skill1  = Join-Path $env:RUNNER_TEMP 'rb-smoke-ps1-skill'
           & .\scripts\install.ps1 -FromDir .\out -Prefix $prefix1 -SkillDir $skill1 -NoPath
           if (-not (Test-Path (Join-Path $skill1 'rawbash\SKILL.md'))) { throw 'Missing skill from install.ps1' }
+          if (-not (Test-Path (Join-Path $prefix1 'bin\rawbash-upgrade.cmd'))) { throw 'Missing rawbash-upgrade.cmd from install.ps1' }
+          & .\scripts\install.ps1 -FromDir .\out -Prefix $prefix1 -SkillDir $skill1 -NoPath -Upgrade -Force
           & .\scripts\install.ps1 -Prefix $prefix1 -SkillDir $skill1 -NoPath -Uninstall
 
           node .\scripts\stage-npm.mjs --bin-dir .\out --version '${{ steps.meta.outputs.version }}'
@@ -84,9 +90,13 @@ jobs:
           $skill2  = Join-Path $env:RUNNER_TEMP 'rb-smoke-npm-skill'
           node .\packages\rawbash\bin\rawbash.js install --from .\out --prefix $prefix2 --skill-dir $skill2 --no-path
           if (-not (Test-Path (Join-Path $skill2 'rawbash\SKILL.md'))) { throw 'Missing skill from npm CLI' }
+          if (-not (Test-Path (Join-Path $prefix2 'bin\rawbash-upgrade.cmd'))) { throw 'Missing rawbash-upgrade.cmd from npm CLI' }
+          node .\packages\rawbash\bin\rawbash.js upgrade --from .\out --prefix $prefix2 --force
+          node .\packages\rawbash\bin\rawbash.js doctor --prefix $prefix2 --offline --skill-dir $skill2
           node .\packages\rawbash\bin\rawbash.js uninstall --prefix $prefix2 --no-path
 
       - name: Package release archive and SHA256SUMS
+        id: pkg
         shell: pwsh
         run: |
           $tag = '${{ steps.meta.outputs.tag }}'
@@ -97,6 +107,18 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
           "$hash  rawbash-$tag-win32-x64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Generate and validate winget manifests
+        shell: pwsh
+        run: |
+          $ver = '${{ steps.meta.outputs.version }}'
+          $out = "dist/winget/manifests/h/Haruhiyuki/rawbash/$ver"
+          node .\scripts\generate-winget-manifests.mjs --version $ver --sha256 '${{ steps.pkg.outputs.sha256 }}' --out $out
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest $out
+            if ($LASTEXITCODE -ne 0) { throw "winget validate failed: $LASTEXITCODE" }
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -120,3 +142,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm publish ./packages/rawbash --access public
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Submit winget-pkgs update PR (when WINGET_GITHUB_TOKEN is configured)
+        if: steps.meta.outputs.has_winget_token == 'true'
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: Haruhiyuki.rawbash
+          installers-regex: 'win32-x64\.zip$'
+          token: ${{ secrets.WINGET_GITHUB_TOKEN }}

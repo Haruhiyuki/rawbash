@@ -79,5 +79,32 @@ export interface McpServerOptions {
     cwd?: string;
 }
 
+export interface UpgradeOptions {
+    prefix?: string;
+    version?: string;
+    fromDir?: string;
+    checkOnly?: boolean;
+    force?: boolean;
+    repo?: string;
+    timeoutMs?: number;
+    installTools?: boolean;
+    updatePath?: boolean;
+    installSkill?: boolean;
+    homeDir?: string;
+    extraSkillDirs?: string[];
+}
+
+export interface UpdateCheckResult {
+    ok: boolean;
+    current: string | null;
+    latest: string | null;
+    updateAvailable: boolean;
+    url: string | null;
+    error: string | null;
+}
+
+export declare function getInstalledVersion(options?: { prefix?: string }): string | null;
+export declare function checkForUpdate(options?: { prefix?: string; currentVersion?: string | null; repo?: string; timeoutMs?: number; writeCache?: boolean }): Promise<UpdateCheckResult>;
+export declare function upgrade(options?: UpgradeOptions): Promise<Record<string, unknown>>;
 export declare function startMcpServer(options?: McpServerOptions): unknown;
 export declare function doctor(options?: { prefix?: string; homeDir?: string; extraSkillDirs?: string[] }): DoctorResult;

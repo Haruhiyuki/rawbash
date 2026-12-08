@@ -5,12 +5,49 @@ import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const SERVER_INFO = { name: 'rawbash', version: '0.2.1' };
+const SERVER_INFO = { name: 'rawbash', version: '0.2.2' };
 const DEFAULT_PROTOCOL = '2024-11-05';
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 const MAX_OUTPUT_BYTES = 512 * 1024;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
+const UPDATE_CHECK_INTERVAL_SEC = 86_400;
+
+function maybeRefreshUpdateCache() {
+    if (process.env.CI || process.env.RAWBASH_NO_UPDATE_CHECK === '1' || process.env.RAWBASH_NO_UPDATE_CHECK === 'true') {
+        return;
+    }
+    const cacheFile = process.env.RAWBASH_UPDATE_FILE
+        ? path.resolve(process.env.RAWBASH_UPDATE_FILE)
+        : (process.platform === 'win32'
+            ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'rawbash', 'update-check.json')
+            : path.join(os.homedir(), '.rawbash-update'));
+    const nowSec = Math.floor(Date.now() / 1000);
+    try {
+        if (fs.existsSync(cacheFile)) {
+            const prev = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+            if (prev && typeof prev.checkedAt === 'number' && nowSec - prev.checkedAt < UPDATE_CHECK_INTERVAL_SEC) {
+                return;
+            }
+        }
+    } catch {
+        // Ignore malformed cache and refresh below.
+    }
+    fetch('https://api.github.com/repos/Haruhiyuki/rawbash/releases/latest', {
+        headers: { 'User-Agent': 'rawbash-mcp', Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(2500),
+    })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+            const m = data && typeof data.tag_name === 'string' && data.tag_name.match(/^v?(\d+\.\d+\.\d+)/i);
+            if (!m) return;
+            fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+            fs.writeFileSync(cacheFile, `${JSON.stringify({ latest: m[1], checkedAt: nowSec, source: 'github' })}\n`, 'utf8');
+        })
+        .catch(() => {
+            // Best-effort offline-safe check.
+        });
+}
 
 const TOOL_SCHEMA = {
     name: 'bash',
@@ -265,6 +302,7 @@ export function startMcpServer(options = {}) {
     const defaultCwd = options.cwd ? path.resolve(options.cwd) : null;
     const activeCalls = new Map();
     const cancelledIds = new Set();
+    maybeRefreshUpdateCache();
 
     const rl = readline.createInterface({
         input: process.stdin,

@@ -24,10 +24,14 @@ rawbash -euo pipefail -c 'find src -name "*.c" | xargs grep -n main'
 ## 安装
 
 ```powershell
+# 使用 WinGet（安装 rawbash 与 bwtools）
+winget install rawbash
+
+# 或使用 npm（同时展开 36 个独立工具、rawbash-mcp、rawbash-upgrade 与 Agent Skill）
 npx @rawbash/cli install
 ```
 
-没有 Node.js 的话：
+没有 Node.js 或 WinGet 的话：
 
 ```powershell
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
@@ -38,9 +42,12 @@ irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps
 工具包会追加在 `PATH` 末尾，所以你已经装好的 `git`、`rg`、GNU coreutils 等仍然优先。
 
 ```powershell
-npx @rawbash/cli doctor      # 检查安装状态
+npx @rawbash/cli upgrade     # 原地升级（也可直接运行 `rawbash-upgrade` 或 `winget upgrade rawbash`）
+npx @rawbash/cli doctor      # 检查安装状态与新版本
 npx @rawbash/cli uninstall   # 卸载，并清理 PATH
 ```
+
+交互终端启动时会读取本地缓存给出新版本提示（`bash.exe` 自身零网络请求、不影响启动速度；设置 `RAWBASH_NO_UPDATE_CHECK=1` 可关闭提示）。
 
 不想安装的话，也可以从 [Releases](https://github.com/Haruhiyuki/rawbash/releases) 下载压缩包，解压后直接运行 `bash.exe`。
 

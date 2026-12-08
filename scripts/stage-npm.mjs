@@ -35,6 +35,7 @@ copyRequired(path.join(binDir, 'bwtools.exe'), path.join(win64PkgDir, 'bin', 'bw
 copyRequired(path.join(root, 'LICENSE'), path.join(win64PkgDir, 'LICENSE'));
 
 copyRequired(path.join(root, 'skills', 'rawbash', 'SKILL.md'), path.join(mainPkgDir, 'skills', 'rawbash', 'SKILL.md'));
+copyRequired(path.join(root, 'scripts', 'install.ps1'), path.join(mainPkgDir, 'scripts', 'install.ps1'));
 copyRequired(path.join(root, 'LICENSE'), path.join(mainPkgDir, 'LICENSE'));
 copyRequired(path.join(root, 'README.md'), path.join(mainPkgDir, 'README.md'));
 

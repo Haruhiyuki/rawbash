@@ -24,10 +24,14 @@ It was built with coding agents and automation in mind, and works just as well a
 ## Install
 
 ```powershell
+# With WinGet (installs rawbash + bwtools)
+winget install rawbash
+
+# Or with npm (also expands 36 standalone tools, rawbash-mcp, rawbash-upgrade & Agent Skill)
 npx @rawbash/cli install
 ```
 
-Or, without Node.js:
+Or, without Node.js or WinGet:
 
 ```powershell
 irm https://raw.githubusercontent.com/Haruhiyuki/rawbash/main/scripts/install.ps1 | iex
@@ -38,9 +42,12 @@ This installs everything under `%LOCALAPPDATA%\rawbash`, adds it to your user `P
 The utilities go at the end of `PATH`, so tools you already have — `git`, `rg`, GNU coreutils — keep taking precedence.
 
 ```powershell
-npx @rawbash/cli doctor      # check the installation
+npx @rawbash/cli upgrade     # upgrade in place (or run `rawbash-upgrade` / `winget upgrade rawbash`)
+npx @rawbash/cli doctor      # check installation and updates
 npx @rawbash/cli uninstall   # remove it, including PATH entries
 ```
+
+Interactive sessions show a one-line update notice when a newer release is cached (zero network overhead inside `bash.exe`; set `RAWBASH_NO_UPDATE_CHECK=1` to disable).
 
 If you'd rather not install anything, grab the zip from [Releases](https://github.com/Haruhiyuki/rawbash/releases) and run `bash.exe` from wherever you unpack it.
 
