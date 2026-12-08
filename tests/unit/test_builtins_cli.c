@@ -1,5 +1,6 @@
 #include "builtins/bw_builtins.h"
 #include <stdio.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -52,6 +53,131 @@ static void cli(BwShell *sh,const char *const *argv,size_t argc,const char *inpu
     if(res.status!=code||strcmp(buf.data?buf.data:"",expected)) fprintf(stderr,"CLI 实际: [%s] %d, 期望: [%s] %d\n",buf.data?buf.data:"",res.status,expected,code);
     CHECK(res.status==code);CHECK(n==0);CHECK(!strcmp(buf.data?buf.data:"",expected));bw_sb_destroy(&buf);
 }
+static void cli_env(BwShell *sh, const char *name, const char *value)
+{
+    CHECK(bw_var_set(sh, name, value) && bw_var_set_attr(sh, name, BW_VAR_EXPORT, true));
+}
+
+static void tools_cli(const char *exe)
+{
+    BwShell *sh = bw_shell_create();
+    CHECK(sh);
+    BwStrBuf temp = {0}, full = {0}, dir = {0}, original = {0}, before = {0}, prepend = {0};
+    BwStrBuf duplicate = {0}, staged_exe = {0}, invalid_dir = {0}, tail = {0};
+#ifdef _WIN32
+    const char sep = ';';
+    const char *sysdir = "\"%sYsTeMrOoT%/sYsTeM32/\"";
+    const char *other_sysdir = "%WINDIR%\\System32";
+#else
+    const char sep = ':';
+    const char *sysdir = "/synthetic/system32/";
+    const char *other_sysdir = "/synthetic/system32";
+    cli_env(sh, "RAWBASH_TEST_SYSDIR", other_sysdir);
+#endif
+    CHECK(bw_pal_mktemp(bw_shell_cwd(sh), "rawbash-cli-tools-XXXXXX", true, &temp, NULL));
+    CHECK(bw_pal_resolve_path(bw_shell_cwd(sh), temp.data, &full));
+    CHECK(bw_pal_mkdir(full.data, "tools space", NULL));
+    CHECK(bw_pal_resolve_path(full.data, "tools space", &dir));
+    cli_env(sh, "RAWBASH_TOOLS_DIR", dir.data);
+    CHECK(bw_var_unset(sh, "RAWBASH_TOOLS_PRECEDENCE"));
+#ifdef _WIN32
+    CHECK(bw_sb_push_char(&duplicate, '"'));
+    for (size_t j = 0; j < dir.len; ++j) {
+        char ch = dir.data[j];
+        CHECK(bw_sb_push_char(&duplicate, ch == '\\' ? '/' : (char)toupper((unsigned char)ch)));
+    }
+    CHECK(bw_sb_append_cstr(&duplicate, "/\""));
+#else
+    CHECK(bw_sb_appendf(&duplicate, "%s/", dir.data));
+#endif
+    /* 包含首尾空项、连续空项、重复工具项与第二个系统目录。 */
+    CHECK(bw_sb_appendf(&original, "%cuser%c%c%s%c%s%c%s%c%s%c", sep, sep, sep,
+                        duplicate.data, sep, sysdir, sep, dir.data, sep, other_sysdir, sep));
+    CHECK(bw_sb_appendf(&before, "%cuser%c%c%s%c%s%c%s%c", sep, sep, sep,
+                        dir.data, sep, sysdir, sep, other_sysdir, sep));
+    CHECK(bw_sb_appendf(&prepend, "%s%c%cuser%c%c%s%c%s%c", dir.data, sep, sep, sep, sep,
+                        sysdir, sep, other_sysdir, sep));
+    cli_env(sh, "PATH", original.data);
+    const char *script = "printf '%s' \"${PATH-unset}\"";
+    const char *plain[] = {exe, "-c", script};
+    const char *first[] = {exe, "--tools-first", "-c", script};
+    const char *long_first[] = {exe, "--tools=before-system32", "-c", script};
+    const char *front[] = {exe, "--tools=prepend", "-c", script};
+    const char *off[] = {exe, "--tools=off", "-c", script};
+    const char *invalid[] = {exe, "--tools=bogus", "-c", "echo BAD"};
+    const char *stop[] = {exe, "-c", "--", "printf '%s' \"$1\"", "name", "--tools=bogus"};
+    cli(sh, plain, 3, NULL, original.data, 0);
+    cli(sh, first, 4, NULL, before.data, 0);
+    cli(sh, long_first, 4, NULL, before.data, 0);
+    cli(sh, front, 4, NULL, prepend.data, 0);
+    cli_env(sh, "RAWBASH_TOOLS_PRECEDENCE", "prepend");
+    cli(sh, plain, 3, NULL, prepend.data, 0);
+    cli(sh, off, 4, NULL, original.data, 0);
+    cli(sh, first, 4, NULL, before.data, 0);
+    cli(sh, invalid, 4, NULL, "", 2);
+    cli(sh, stop, 6, NULL, "--tools=bogus", 0);
+    cli_env(sh, "RAWBASH_TOOLS_PRECEDENCE", "before-system32");
+    cli(sh, plain, 3, NULL, before.data, 0);
+    cli_env(sh, "RAWBASH_TOOLS_PRECEDENCE", "off");
+    cli(sh, plain, 3, NULL, original.data, 0);
+    /* 第二种系统目录拼写也能独立匹配。 */
+    cli_env(sh, "PATH", other_sysdir);
+    CHECK(bw_sb_appendf(&tail, "%s%c%s", dir.data, sep, other_sysdir));
+    cli(sh, first, 4, NULL, tail.data, 0);
+#ifndef _WIN32
+    /* 主机未设置测试专用系统目录时不得假定任何目录是 System32。 */
+    CHECK(bw_var_unset(sh, "RAWBASH_TEST_SYSDIR"));
+    bw_sb_clear(&tail);
+    CHECK(bw_sb_appendf(&tail, "%s%c%s", other_sysdir, sep, dir.data));
+    cli(sh, first, 4, NULL, tail.data, 0);
+    cli_env(sh, "RAWBASH_TEST_SYSDIR", other_sysdir);
+#endif
+    bw_sb_clear(&tail);
+
+    /* 无匹配系统目录时追加，保留最后一个空项。 */
+    BwStrBuf no_sys = {0};
+    CHECK(bw_sb_appendf(&no_sys, "user%c", sep));
+    cli_env(sh, "PATH", no_sys.data);
+    CHECK(bw_sb_appendf(&tail, "%s%c%s", no_sys.data, sep, dir.data));
+    cli(sh, first, 4, NULL, tail.data, 0);
+    cli_env(sh, "PATH", "");
+    cli(sh, front, 4, NULL, "", 0);
+    cli(sh, first, 4, NULL, "", 0);
+    CHECK(bw_var_unset(sh, "PATH"));
+    cli(sh, front, 4, NULL, "unset", 0);
+    cli(sh, first, 4, NULL, "unset", 0);
+
+    /* 模拟发行目录，验证无效覆盖目录时回退与缺失目录时的无副作用。 */
+    CHECK(bw_pal_mkdir(full.data, "bin", NULL));
+#ifdef _WIN32
+    CHECK(bw_pal_resolve_path(full.data, "bin/bash.exe", &staged_exe));
+#else
+    CHECK(bw_pal_resolve_path(full.data, "bin/bash", &staged_exe));
+#endif
+    CHECK(bw_pal_hardlink_or_copy(exe, staged_exe.data, NULL, NULL));
+    cli_env(sh, "PATH", "user");
+    cli_env(sh, "RAWBASH_TOOLS_DIR", staged_exe.data); /* 文件不是有效目录。 */
+    const char *staged[] = {staged_exe.data, "--tools=prepend", "-c", script};
+    cli(sh, staged, 4, NULL, "user", 0);
+    CHECK(bw_pal_mkdir(full.data, "tools", NULL));
+    CHECK(bw_pal_resolve_path(full.data, "tools", &invalid_dir));
+    bw_sb_clear(&tail);
+    CHECK(bw_sb_appendf(&tail, "%s%cuser", invalid_dir.data, sep));
+    cli(sh, staged, 4, NULL, tail.data, 0);
+    CHECK(bw_var_unset(sh, "RAWBASH_TOOLS_DIR"));
+    cli(sh, staged, 4, NULL, tail.data, 0);
+    CHECK(bw_pal_unlink(full.data, staged_exe.data, false, NULL));
+    CHECK(bw_pal_rmdir(full.data, "bin", NULL));
+    CHECK(bw_pal_rmdir(full.data, "tools", NULL));
+    CHECK(bw_pal_rmdir(full.data, dir.data, NULL));
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh), full.data, NULL));
+    bw_sb_destroy(&temp); bw_sb_destroy(&full); bw_sb_destroy(&dir); bw_sb_destroy(&original);
+    bw_sb_destroy(&before); bw_sb_destroy(&prepend); bw_sb_destroy(&duplicate);
+    bw_sb_destroy(&staged_exe); bw_sb_destroy(&invalid_dir); bw_sb_destroy(&tail);
+    bw_sb_destroy(&no_sys);
+    bw_shell_destroy(sh);
+}
+
 static void history_rc(const char *home,const char *content)
 {
     BwFd *fd=bw_fd_open_raw(home,".bashrc",BW_OPEN_WRITE_TRUNC,NULL);
@@ -108,6 +234,7 @@ static void history_cli(const char *exe)
 int main(int argc,char **argv)
 {
     CHECK(argc==3);
+    tools_cli(argv[1]);
     history_cli(argv[1]);
     BwShell *sh=bw_shell_create();CHECK(sh);
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);

@@ -7,6 +7,7 @@
 #include <string.h>
 #ifdef _WIN32
 #include <wchar.h>
+#include <windows.h>
 #endif
 static const char *text(const BwStrBuf *s) {return s->data?s->data:"";}
 static bool read_all(BwFd *fd,BwStrBuf *src)
@@ -396,12 +397,185 @@ static BwExecResult startup(BwShell *sh,bool login,bool norc,bool noprofile)
     }
     return r;
 }
+typedef enum {
+    TOOLS_UNSPECIFIED, TOOLS_OFF, TOOLS_PREPEND, TOOLS_BEFORE_SYSTEM32
+} ToolsPrecedence;
+
+static ToolsPrecedence tools_mode(const char *value)
+{
+    if (!value) return TOOLS_UNSPECIFIED;
+    if (!strcmp(value, "off")) return TOOLS_OFF;
+    if (!strcmp(value, "prepend")) return TOOLS_PREPEND;
+    if (!strcmp(value, "before-system32")) return TOOLS_BEFORE_SYSTEM32;
+    return TOOLS_UNSPECIFIED;
+}
+
+static bool path_slash(char c)
+{
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+/* 只规范化比较视图，保留 PATH 中其他项的原始拼写和空项。 */
+static BwSlice path_entry(const char *p, size_t n)
+{
+#ifdef _WIN32
+    if (n >= 2 && p[0] == '"' && p[n-1] == '"') { ++p; n -= 2; }
+#endif
+    while (n > 1 && path_slash(p[n-1])) {
+#ifdef _WIN32
+        if (n == 3 && p[1] == ':') break;
+#endif
+        --n;
+    }
+    return (BwSlice){p, n};
+}
+
+static bool path_entry_matches(const char *p, size_t n, const char *other)
+{
+    if (!other || !*other || !n) return false;
+    BwSlice a = path_entry(p, n), b = path_entry(other, strlen(other));
+#ifdef _WIN32
+    uint16_t *wa = NULL, *wb = NULL;
+    size_t na = 0, nb = 0;
+    bool equal = false;
+    if (a.len && b.len && bw_utf8_to_utf16(a.data, a.len, &wa, &na) &&
+        bw_utf8_to_utf16(b.data, b.len, &wb, &nb)) {
+        for (size_t i = 0; i < na; ++i) if (wa[i] == '/') wa[i] = '\\';
+        for (size_t i = 0; i < nb; ++i) if (wb[i] == '/') wb[i] = '\\';
+        equal = CompareStringOrdinal((const wchar_t *)wa, -1, (const wchar_t *)wb, -1, TRUE) == CSTR_EQUAL;
+    }
+    free(wa);
+    free(wb);
+    return equal;
+#else
+    return a.len == b.len && !memcmp(a.data, b.data, a.len);
+#endif
+}
+
+#ifdef _WIN32
+typedef struct {
+    const char *systemroot;
+    const char *windir;
+} ToolsSystemRoot;
+
+static bool tools_root_var(const char *name, const BwVar *var, void *ud)
+{
+    ToolsSystemRoot *root = ud;
+    size_t n = strlen(name);
+    if (n == 10 && comp_fs_prefix_matches(name, "SystemRoot", n))
+        root->systemroot = bw_var_value(var);
+    else if (n == 6 && comp_fs_prefix_matches(name, "WINDIR", n))
+        root->windir = bw_var_value(var);
+    return true;
+}
+#endif
+
+static bool tools_is_system_dir(const char *entry, size_t n, const char *sysdir)
+{
+#ifdef _WIN32
+    if (path_entry_matches(entry, n, "%SystemRoot%\\System32") ||
+        path_entry_matches(entry, n, "%WINDIR%\\System32")) return true;
+#endif
+    return path_entry_matches(entry, n, sysdir);
+}
+
+static bool tools_directory(BwShell *sh, BwStrBuf *dir)
+{
+    const char *cwd = bw_shell_cwd(sh);
+    const char *override = bw_var_get(sh, "RAWBASH_TOOLS_DIR");
+    BwStat st = {0};
+    if (override && *override && bw_pal_stat(cwd, override, true, &st) && st.is_dir)
+        return bw_pal_resolve_path(cwd, override, dir);
+
+    BwStrBuf exe = {0};
+    bool ok = false;
+    if (bw_pal_self_exe(&exe)) {
+        size_t n = exe.len;
+        while (n && !path_slash(exe.data[n-1])) --n;
+        if (n) {
+            exe.len = n;
+            exe.data[n] = '\0';
+            ok = bw_sb_append_cstr(&exe, "../tools") &&
+                bw_pal_resolve_path(cwd, exe.data, dir) &&
+                bw_pal_stat(cwd, dir->data, true, &st) && st.is_dir;
+        }
+    }
+    bw_sb_destroy(&exe);
+    return ok;
+}
+
+static bool append_path_entry(BwStrBuf *path, bool *emitted, char sep, const char *p, size_t n)
+{
+    if ((*emitted && !bw_sb_push_char(path, sep)) || !bw_sb_append(path, p, n)) return false;
+    *emitted = true;
+    return true;
+}
+
+static void apply_tools_precedence(BwShell *sh, ToolsPrecedence mode)
+{
+    if (mode != TOOLS_PREPEND && mode != TOOLS_BEFORE_SYSTEM32) return;
+    const char *path = bw_var_get(sh, "PATH");
+    if (!path || !*path) return;
+    BwStrBuf dir = {0}, sys = {0}, result = {0};
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    if (!tools_directory(sh, &dir) || strchr(dir.data, sep)) goto done;
+    const char *sysdir = NULL;
+    if (mode == TOOLS_BEFORE_SYSTEM32) {
+#ifdef _WIN32
+        ToolsSystemRoot root = {0};
+        bw_var_iter(sh, tools_root_var, &root);
+        const char *base = root.systemroot && *root.systemroot ? root.systemroot :
+            root.windir && *root.windir ? root.windir : "C:\\Windows";
+        BwSlice normalized = path_entry(base, strlen(base));
+        if (!bw_sb_append(&sys, normalized.data, normalized.len) ||
+            ((!sys.len || !path_slash(sys.data[sys.len-1])) && !bw_sb_push_char(&sys, '\\')) ||
+            !bw_sb_append_cstr(&sys, "System32")) goto done;
+        sysdir = sys.data;
+#else
+        sysdir = bw_var_get(sh, "RAWBASH_TEST_SYSDIR");
+#endif
+    }
+    bool emitted = false, inserted = false;
+    if (mode == TOOLS_PREPEND) {
+        if (!append_path_entry(&result, &emitted, sep, dir.data, dir.len)) goto done;
+        inserted = true;
+    }
+    for (const char *p = path;;) {
+        const char *end = strchr(p, sep);
+        size_t n = end ? (size_t)(end-p) : strlen(p);
+        if (!path_entry_matches(p, n, dir.data)) {
+            if (!inserted && tools_is_system_dir(p, n, sysdir)) {
+                if (!append_path_entry(&result, &emitted, sep, dir.data, dir.len)) goto done;
+                inserted = true;
+            }
+            if (!append_path_entry(&result, &emitted, sep, p, n)) goto done;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    if (!inserted && !append_path_entry(&result, &emitted, sep, dir.data, dir.len)) goto done;
+    (void)bw_var_set(sh, "PATH", result.data);
+done:
+    bw_sb_destroy(&dir);
+    bw_sb_destroy(&sys);
+    bw_sb_destroy(&result);
+}
+
 static int bw_main_utf8(int argc,char **argv)
 {
     BwShell *sh=bw_shell_create();if(!sh) return 1;
     BwConsole *console=bw_console_init(bw_shell_get_cancel_token(sh));
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
     const char *cmd=NULL,*file=NULL;bool stdin_mode=false,login=false,norc=false,noprofile=false;int i=1,status=0;
+    ToolsPrecedence precedence = TOOLS_UNSPECIFIED;
     for(;i<argc;++i) {
         const char *p=argv[i];
         if(!strcmp(p,"--")) {++i;break;}
@@ -414,8 +588,19 @@ static int bw_main_utf8(int argc,char **argv)
                 "Options:\n"
                 "\t-e -u -x -f -C -i -s -l -o option +o option\n"
                 "\t--login --norc --noprofile --version --help --\n"
+                "\t--tools-first --tools=MODE (before-system32, prepend, off)\n"
                 "Type `help' to see available shell builtins.\n");
             goto done;
+        }
+        if (!strcmp(p, "--tools-first")) { precedence = TOOLS_BEFORE_SYSTEM32; continue; }
+        if (!strncmp(p, "--tools=", 8)) {
+            precedence = tools_mode(p + 8);
+            if (precedence == TOOLS_UNSPECIFIED) {
+                bw_ctx_printf_fd(sh, 2, "bash: invalid --tools mode: %s\n", p + 8);
+                status = 2;
+                goto done;
+            }
+            continue;
         }
         if(!strcmp(p,"--login")) {login=true;continue;}
         if(!strcmp(p,"--norc")) {norc=true;continue;}
@@ -443,6 +628,9 @@ static int bw_main_utf8(int argc,char **argv)
     } else if(!stdin_mode&&i<argc) file=argv[i++];
     const char *arg0=file?file:cmd&&i<argc?argv[i++]:argv[0];
     bw_shell_set_args(sh,arg0,(const char *const *)(argv+i),(size_t)(argc-i));
+    if (precedence == TOOLS_UNSPECIFIED)
+        precedence = tools_mode(bw_var_get(sh, "RAWBASH_TOOLS_PRECEDENCE"));
+    apply_tools_precedence(sh, precedence);
     bool interactive_loop=!cmd&&!file&&(bw_shell_opts(sh)->interactive||
         (bw_fd_is_tty(bw_ctx_get_fd(sh,0))&&bw_fd_is_tty(bw_ctx_get_fd(sh,2))));
     if(interactive_loop) bw_shell_opts(sh)->interactive=true;

@@ -107,13 +107,17 @@ static wchar_t *append_quoted(wchar_t *out, const wchar_t *arg)
     return out;
 }
 
-static wchar_t *make_command(const wchar_t *script)
+static wchar_t *make_command(const wchar_t *script, const wchar_t *option)
 {
-    size_t len = wcslen(bash_path) + (script ? wcslen(script) : 0);
+    size_t len = wcslen(bash_path) + (script ? wcslen(script) : 0) + (option ? wcslen(option) : 0);
     if (len > 16000) return NULL;
     wchar_t *command = calloc(2 * len + 16, sizeof(*command));
     if (!command) return NULL;
     wchar_t *end = append_quoted(command, bash_path);
+    if (option) {
+        *end++ = L' ';
+        end = append_quoted(end, option);
+    }
     if (script) {
         memcpy(end, L" -c ", 4 * sizeof(*end));
         append_quoted(end + 4, script);
@@ -130,7 +134,7 @@ static HANDLE open_capture(const wchar_t *name, SECURITY_ATTRIBUTES *sa)
 }
 
 /* 仅为本次启动创建可继承标准流，明确限制继承清单。 */
-static HANDLE start_shell(const wchar_t *script)
+static HANDLE start_shell(const wchar_t *script, const wchar_t *option)
 {
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     HANDLE handles[3] = {
@@ -143,7 +147,7 @@ static HANDLE start_shell(const wchar_t *script)
     PROCESS_INFORMATION pi = {0};
     SIZE_T size = 0;
     int initialized = 0;
-    wchar_t *command = make_command(script);
+    wchar_t *command = make_command(script, option);
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = handles[0];
@@ -185,16 +189,21 @@ static int wait_shell(HANDLE process, DWORD limit, DWORD *status)
     return GetExitCodeProcess(process, status) != FALSE;
 }
 
-static int run_shell(const wchar_t *script, DWORD limit, Result *r)
+static int run_shell_option(const wchar_t *script, const wchar_t *option, DWORD limit, Result *r)
 {
     memset(r, 0, sizeof(*r));
-    HANDLE process = start_shell(script);
+    HANDLE process = start_shell(script, option);
     if (!process) return 0;
     int ok = wait_shell(process, limit, &r->status);
     close_handle(process);
     int out_ok = read_bytes(L"stdout.bin", &r->out);
     int err_ok = read_bytes(L"stderr.bin", &r->err);
     return ok && out_ok && err_ok;
+}
+
+static int run_shell(const wchar_t *script, DWORD limit, Result *r)
+{
+    return run_shell_option(script, NULL, limit, r);
 }
 
 static int expect(const char *name, const wchar_t *script, DWORD code,
@@ -313,7 +322,7 @@ static void test_job(void)
     wchar_t path[MAX_PATH];
     if (!path_for(path, L"grandchild.pid")) { report("Job PID 路径", 0); return; }
     DeleteFileW(path);
-    HANDLE shell = start_shell(L"\"$BW_TEST_PROBE\" --spawn-grandchild 30000 grandchild.pid");
+    HANDLE shell = start_shell(L"\"$BW_TEST_PROBE\" --spawn-grandchild 30000 grandchild.pid", NULL);
     if (!shell) { report("Job 启动", 0); return; }
     HANDLE grandchild = NULL;
     ULONGLONG deadline = GetTickCount64() + 5000;
@@ -455,7 +464,7 @@ static void test_conpty(void)
     SIZE_T size = 0;
     int initialized = 0, lock_init = 0, ok = 0, prompt_seen = 0;
     DWORD status = 1;
-    wchar_t *command = make_command(NULL);
+    wchar_t *command = make_command(NULL, NULL);
     if (!command || !CreatePipe(&input_read, &input_write, NULL, 0) ||
         !CreatePipe(&output_read, &output_write, NULL, 0)) goto done;
     COORD dimensions = {100, 30};
@@ -546,6 +555,89 @@ done:
     report("ConPTY 无参数交互及独立输出标记", ok);
 }
 
+/* 本测试仅修改单线程测试驱动的环境，完成后恢复原值。 */
+static int save_env(const wchar_t *name, wchar_t **value)
+{
+    *value = NULL;
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(name, NULL, 0);
+    if (!n && GetLastError() == ERROR_ENVVAR_NOT_FOUND) return 1;
+    if (!n) n = 1;
+    *value = calloc(n, sizeof(**value));
+    if (!*value) return 0;
+    if (GetEnvironmentVariableW(name, *value, n) >= n) {
+        free(*value);
+        *value = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+static int expect_tool_paths(const wchar_t *option, const wchar_t *dir)
+{
+    Result r = {0};
+    wchar_t expected_wide[3 * MAX_PATH + 64] = {0};
+    char expected[12 * MAX_PATH + 256] = {0};
+    int n = swprintf(expected_wide, COUNT(expected_wide),
+                     L"%ls\\find.exe\n%ls\\sort.exe\n%ls\\timeout.exe\n", dir, dir, dir);
+    int ok = n > 0 &&
+        WideCharToMultiByte(CP_UTF8, 0, expected_wide, -1, expected, (int)COUNT(expected), NULL, NULL) > 0 &&
+        run_shell_option(L"PATHEXT=.exe; type -P find; type -P sort; type -P timeout", option, 5000, &r) &&
+        r.status == 0 && same(&r.out, expected) && same(&r.err, "");
+    if (!ok) show_result("工具优先级", &r);
+    return ok;
+}
+
+static void test_tools_precedence(void)
+{
+    const wchar_t *names[] = {L"PATH", L"RAWBASH_TOOLS_DIR", L"RAWBASH_TOOLS_PRECEDENCE"};
+    wchar_t *saved[COUNT(names)] = {0};
+    size_t saved_count = 0;
+    wchar_t tools[MAX_PATH] = {0}, sysdir[MAX_PATH] = {0}, path[2 * MAX_PATH + 2] = {0};
+    Result r = {0};
+    for (; saved_count < COUNT(names); ++saved_count)
+        if (!save_env(names[saved_count], &saved[saved_count])) break;
+    UINT n = GetSystemDirectoryW(sysdir, (UINT)COUNT(sysdir));
+    int ok = saved_count == COUNT(names) && path_for(tools, L"tools") &&
+        n > 0 && n < COUNT(sysdir) &&
+        swprintf(path, COUNT(path), L"%ls;%ls", sysdir, tools) > 0 &&
+        (!saved[2] || SetEnvironmentVariableW(L"RAWBASH_TOOLS_PRECEDENCE", NULL)) &&
+        run_shell(L"\"$BW_TEST_TOOLS\" --install tools", 10000, &r) &&
+        r.status == 0 && r.err.length == 0 &&
+        SetEnvironmentVariableW(L"RAWBASH_TOOLS_DIR", tools) &&
+        SetEnvironmentVariableW(L"PATH", path);
+    if (report("bwtools 工具优先级测试环境", ok)) {
+        report("默认不调整 Windows 工具优先级", expect_tool_paths(NULL, sysdir));
+        report("--tools-first 优先解析三个 POSIX 工具", expect_tool_paths(L"--tools-first", tools));
+        report("--tools=before-system32 优先解析三个 POSIX 工具",
+               expect_tool_paths(L"--tools=before-system32", tools));
+        report("--tools=off 恢复 Windows 工具优先级",
+               SetEnvironmentVariableW(L"RAWBASH_TOOLS_PRECEDENCE", L"before-system32") &&
+               expect_tool_paths(L"--tools=off", sysdir));
+        report("环境变量启用工具优先级", expect_tool_paths(NULL, tools));
+        /* command -p 始终只查默认系统路径，不受 PATH 重排影响。 */
+        wchar_t expected_wide[MAX_PATH + 16] = {0};
+        char expected[4 * MAX_PATH + 64] = {0};
+        ok = swprintf(expected_wide, COUNT(expected_wide), L"%ls\\find.exe\n", sysdir) > 0 &&
+            WideCharToMultiByte(CP_UTF8, 0, expected_wide, -1, expected, (int)COUNT(expected), NULL, NULL) > 0 &&
+            run_shell_option(L"PATHEXT=.exe; PATH=''; command -p -v find; unset PATH; command -p -v find",
+                             L"--tools-first", 5000, &r) &&
+            r.status == 0 && r.err.length == 0 && r.out.length == 2 * strlen(expected) &&
+            !memcmp(r.out.bytes, expected, strlen(expected)) &&
+            !memcmp(r.out.bytes + strlen(expected), expected, strlen(expected));
+        if (!ok) show_result("command -p 默认路径", &r);
+        report("command -p 默认路径隔离", ok);
+        ok = run_shell_option(L"echo BAD", L"--tools=bogus", 5000, &r) &&
+            r.status == 2 && same(&r.out, "") && same(&r.err, "bash: invalid --tools mode: bogus\n");
+        if (!ok) show_result("无效工具优先级", &r);
+        report("拒绝无效工具优先级选项", ok);
+    }
+    for (size_t i = 0; i < saved_count; ++i) {
+        SetEnvironmentVariableW(names[i], saved[i]);
+        free(saved[i]);
+    }
+}
+
 static void test_bwtools(void)
 {
     expect("bwtools 注册表", L"\"$BW_TEST_TOOLS\" --list", 0,
@@ -605,6 +697,7 @@ static void test_bwtools(void)
          r.status != 0 && r.err.length != 0 && path_for(path, L"bad") &&
          GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES;
     report("bwtools 未知选项无副作用", ok);
+    test_tools_precedence();
     const wchar_t *entries[] = {
         L"awk.exe", L"base64.exe", L"basename.exe", L"cat.exe", L"cp.exe", L"cut.exe",
         L"date.exe", L"diff.exe", L"dirname.exe", L"env.exe", L"find.exe", L"grep.exe",
@@ -617,7 +710,10 @@ static void test_bwtools(void)
         wchar_t name[MAX_PATH];
         if (swprintf(name, COUNT(name), L"工具 bin\\%ls", entries[i]) > 0 && path_for(path, name))
             DeleteFileW(path);
+        if (swprintf(name, COUNT(name), L"tools\\%ls", entries[i]) > 0 && path_for(path, name))
+            DeleteFileW(path);
     }
+    if (path_for(path, L"tools")) RemoveDirectoryW(path);
     if (path_for(path, L"工具 bin")) RemoveDirectoryW(path);
     if (path_for(path, L"工具 空格\\sub")) RemoveDirectoryW(path);
     if (path_for(path, L"工具 空格")) RemoveDirectoryW(path);
