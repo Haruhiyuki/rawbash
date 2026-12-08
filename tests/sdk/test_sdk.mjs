@@ -18,8 +18,11 @@ import {
     tryResolveSkillPath,
 } from '../../packages/rawbash/index.js';
 
-const HOST_BASH = process.env.TEST_BASH_PATH || '/bin/bash';
-const BUILT_BASH = path.resolve(process.env.BUILT_BASH_PATH || 'build-host/src/bash');
+const HOST_BASH = process.env.TEST_BASH_PATH || (process.platform === 'win32' ? path.resolve('build/src/bash.exe') : '/bin/bash');
+const BUILT_BASH = path.resolve(
+    process.env.BUILT_BASH_PATH || (process.platform === 'win32' ? 'build/src/bash.exe' : 'build-host/src/bash')
+);
+const NODE_BIN_POSIX = process.execPath.replace(/\\/g, '/');
 let passed = 0;
 
 async function test(name, fn) {
@@ -221,10 +224,10 @@ await test('exec: real exit 124 and exit 130 are NOT misclassified as timeout/ca
 });
 
 await test('exec: timeout kills process tree and sets exitCode=null, timedOut=true', async () => {
-    const res = await exec('sleep 10', {
+    const res = await exec(`"${NODE_BIN_POSIX}" -e "setTimeout(() => {}, 10000)"`, {
         bashPath: HOST_BASH,
         includeTools: false,
-        timeoutMs: 150,
+        timeoutMs: 250,
     });
     assert.equal(res.timedOut, true);
     assert.equal(res.cancelled, false);
@@ -236,7 +239,7 @@ await test('exec: already-aborted AbortSignal returns cancelled without spawning
     const tmpMarker = path.join(os.tmpdir(), `rawbash-aborted-${process.pid}-${Date.now()}`);
     const ac = new AbortController();
     ac.abort();
-    const res = await exec(`touch "${tmpMarker}"`, {
+    const res = await exec(`printf x > "${tmpMarker.replace(/\\/g, '/')}"`, {
         bashPath: HOST_BASH,
         includeTools: false,
         signal: ac.signal,
@@ -249,8 +252,8 @@ await test('exec: already-aborted AbortSignal returns cancelled without spawning
 
 await test('exec: AbortSignal cancels running process tree and waits for close', async () => {
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 150);
-    const res = await exec('sleep 10', {
+    setTimeout(() => ac.abort(), 250);
+    const res = await exec(`"${NODE_BIN_POSIX}" -e "setTimeout(() => {}, 10000)"`, {
         bashPath: HOST_BASH,
         includeTools: false,
         signal: ac.signal,
@@ -263,19 +266,22 @@ await test('exec: AbortSignal cancels running process tree and waits for close',
 
 await test('exec: shared maxOutputBytes budget applies to buffered output and streaming callbacks', async () => {
     let streamedBytes = 0;
-    const res = await exec('head -c 4096 /dev/zero | tr "\\0" "A"; head -c 4096 /dev/zero | tr "\\0" "B" >&2', {
-        bashPath: HOST_BASH,
-        includeTools: false,
-        maxOutputBytes: 1024,
-        onStdout: (chunk) => {
-            assert.ok(Buffer.isBuffer(chunk));
-            streamedBytes += chunk.length;
-        },
-        onStderr: (chunk) => {
-            assert.ok(Buffer.isBuffer(chunk));
-            streamedBytes += chunk.length;
-        },
-    });
+    const res = await exec(
+        `"${NODE_BIN_POSIX}" -e "process.stdout.write('A'.repeat(4096)); process.stderr.write('B'.repeat(4096))"`,
+        {
+            bashPath: HOST_BASH,
+            includeTools: false,
+            maxOutputBytes: 1024,
+            onStdout: (chunk) => {
+                assert.ok(Buffer.isBuffer(chunk));
+                streamedBytes += chunk.length;
+            },
+            onStderr: (chunk) => {
+                assert.ok(Buffer.isBuffer(chunk));
+                streamedBytes += chunk.length;
+            },
+        }
+    );
     assert.equal(res.exitCode, 0);
     assert.equal(res.truncated, true);
     const totalBuffered = Buffer.byteLength(res.stdout) + Buffer.byteLength(res.stderr);
@@ -299,32 +305,39 @@ await test('exec: nonexistent cwd rejects cleanly', async () => {
 
 await test('exec: relative explicit bashPath is pinned before switching cwd', async () => {
     if (!fs.existsSync(BUILT_BASH)) return;
-    const relBash = `./${path.relative(process.cwd(), BUILT_BASH)}`;
+    const relBash = `.${path.sep}${path.relative(process.cwd(), BUILT_BASH)}`;
     const res = await exec('pwd', {
         bashPath: relBash,
         includeTools: false,
         cwd: os.tmpdir(),
     });
     assert.equal(res.exitCode, 0);
-    assert.equal(fs.realpathSync(res.stdout.trim()), fs.realpathSync(os.tmpdir()));
+    assert.equal(
+        fs.realpathSync(res.stdout.trim()).toLowerCase(),
+        fs.realpathSync(os.tmpdir()).toLowerCase()
+    );
 });
 
 await test('exec: inherited RAWBASH_TOOLS_PRECEDENCE does not override SDK toolsPrecedence', async () => {
     if (!fs.existsSync(BUILT_BASH)) return;
+    const fakePath = process.platform === 'win32'
+        ? 'C:\\Windows\\System32;C:\\Other'
+        : '/usr/bin:/bin';
+    const fakeTools = process.platform === 'win32' ? os.tmpdir() : '/bin';
     const res = await exec('printf "%s" "$PATH"', {
         bashPath: BUILT_BASH,
         includeTools: false,
         envPolicy: 'inherit',
         baseEnv: {
             ...process.env,
-            PATH: '/usr/bin:/bin',
+            PATH: fakePath,
             RAWBASH_TOOLS_PRECEDENCE: 'prepend',
-            RAWBASH_TOOLS_DIR: '/bin',
+            RAWBASH_TOOLS_DIR: fakeTools,
         },
         toolsPrecedence: 'before-system32',
     });
     assert.equal(res.exitCode, 0);
-    assert.equal(res.stdout, '/usr/bin:/bin');
+    assert.equal(res.stdout, fakePath);
 });
 
 await test('exec: bwtools expansion failure rejects instead of silently running command', async () => {
@@ -347,21 +360,28 @@ await test('rawbash CLI: relative RAWBASH_TOOLS_DIR is pinned to startup cwd bef
     try {
         const relTools = path.join(tmp, 'mytools');
         fs.mkdirSync(relTools);
-        const res = await exec('cd /tmp && printf "%s" "$PATH"', {
+        const targetDir = os.tmpdir().replace(/\\/g, '/');
+        const initialPath = process.platform === 'win32'
+            ? 'C:\\Windows\\System32;C:\\Other'
+            : '/usr/bin:/bin';
+        const res = await exec(`cd "${targetDir}" && printf "%s" "$PATH"`, {
             bashPath: BUILT_BASH,
             includeTools: false,
             cwd: tmp,
             envPolicy: 'inherit',
             env: {
-                PATH: '/usr/bin:/bin',
+                PATH: initialPath,
                 RAWBASH_TOOLS_PRECEDENCE: 'prepend',
                 RAWBASH_TOOLS_DIR: 'mytools',
             },
         });
         assert.equal(res.exitCode, 0);
-        const firstEntry = res.stdout.split(':')[0];
+        const firstEntry = res.stdout.split(path.delimiter)[0];
         assert.equal(path.isAbsolute(firstEntry), true);
-        assert.equal(fs.realpathSync(firstEntry), fs.realpathSync(relTools));
+        assert.equal(
+            fs.realpathSync(firstEntry).toLowerCase(),
+            fs.realpathSync(relTools).toLowerCase()
+        );
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -409,7 +429,12 @@ await test('MCP server: initialize, tools/call, unknown cancel ignored, and conc
     // Unknown cancel ID must be ignored without blocking future reuse of same ID or crashing.
     send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 999 } });
 
-    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'bash', arguments: { command: 'sleep 5' } } });
+    send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'bash', arguments: { command: `"${NODE_BIN_POSIX}" -e "setTimeout(() => {}, 5000)"` } },
+    });
     send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bash', arguments: { command: 'echo second' } } });
 
     const r3 = await waitFor(3);

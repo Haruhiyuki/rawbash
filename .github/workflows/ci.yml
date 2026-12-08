@@ -42,7 +42,11 @@ jobs:
       - name: 测试
         run: ctest --test-dir build --output-on-failure
       - name: SDK 与 MCP 测试
-        run: BUILT_BASH_PATH="$PWD/build/src/bash" node tests/sdk/test_sdk.mjs
+        shell: pwsh
+        run: |
+          $env:TEST_BASH_PATH = (Resolve-Path 'build\src\bash.exe').Path
+          $env:BUILT_BASH_PATH = $env:TEST_BASH_PATH
+          node tests/sdk/test_sdk.mjs
       - name: 检查正式产物 DLL 依赖
         shell: pwsh
         run: |
