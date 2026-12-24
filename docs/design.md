@@ -17,7 +17,7 @@ Batch files are the awkward case, because `cmd.exe` re-parses its command line a
 
 On Windows, bare extensionless command lookups (`npm`, `npx`, `codex`) probe `PATHEXT` (`.COM;.EXE;.BAT;.CMD` by default) before falling back to an extensionless shebang file in the same `PATH` directory, so Windows `.cmd` wrappers beat sibling Git Bash shims while preserving left-to-right `PATH` directory order. Explicit paths without an extension (`./mvnw`, `dir/tool`) try the exact file first and only append `PATHEXT` when that exact file does not exist; names that already carry an extension are never suffixed.
 
-Scripts starting with `#!` are dispatched to the named interpreter directly, without relying on file associations. On Windows, exact POSIX shell shebangs (`/bin/sh`, `/usr/bin/sh`, `/bin/bash`, `/usr/bin/bash`) and `/usr/bin/env` / `/bin/env` with a single bare `sh` or `bash` program name dispatch directly to the running `rawbash` executable (never WSL `System32\bash.exe`); `/usr/bin/env <prog>` and `/bin/env <prog>` with another single bare program name (such as `node` or `python3`) resolve `<prog>` via the active `PATH` and `PATHEXT`. Ordinary commands and arguments are never rewritten.
+Scripts starting with `#!` (strictly at byte 0; a leading UTF-8 BOM is not treated as a shebang) are dispatched to the named interpreter directly, without relying on file associations. On Windows, exact POSIX shell shebangs (`/bin/sh`, `/usr/bin/sh`, `/bin/bash`, `/usr/bin/bash`) and `/usr/bin/env` / `/bin/env` with a single bare `sh` or `bash` program name dispatch directly to the running `rawbash` executable (never WSL `System32\bash.exe`); `/usr/bin/env <prog>` and `/bin/env <prog>` with another single bare program name (such as `node` or `python3`) resolve `<prog>` via the active `PATH` and `PATHEXT`. Ordinary commands and arguments are never rewritten.
 
 ## Process trees
 
@@ -61,7 +61,7 @@ The current directory is tracked per shell context rather than through `SetCurre
 
 Variable names are case-sensitive inside the shell, as in Bash. On startup, Windows' `Path` is imported as `PATH`, and `HOME` and `TMPDIR` are filled in from `USERPROFILE` and `TEMP`/`TMP` if unset; `bwtools mktemp` honors `TMPDIR` before falling back to `GetTempPathW()`. When building a child's environment block, rawbash removes case-insensitive duplicates and preserves Windows' hidden `=...` entries (such as `=C:` and `=ExitCode`).
 
-All I/O is binary. `\r` is preserved unless you enable `shopt -s igncr`.
+All I/O is binary. `\r` is preserved unless you enable `shopt -s igncr`. At top-level script boundaries (`-s` / non-interactive stdin stream start, script files, `source`/`.`, startup profile/rc files, and `-c`), rawbash strips a single leading UTF-8 BOM (`EF BB BF`) once so scripts piped from Windows PowerShell 5.1 or saved with BOM by Windows editors run cleanly, while `eval`, command substitutions, heredocs, `read`, and ordinary data streams stay byte-transparent.
 
 ## The utilities
 

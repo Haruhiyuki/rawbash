@@ -18,7 +18,13 @@ If a rawbash MCP `bash` tool is connected, send Bash scripts to it directly and 
 
 ## Invoking from Windows PowerShell 5.1
 
-Set both encodings in each PowerShell process before invoking rawbash. PowerShell decodes native stdout using `[Console]::OutputEncoding` and encodes piped stdin using `$OutputEncoding` (ASCII by default in 5.1).
+Prefer this invocation order on Windows:
+1. **Connected rawbash MCP `bash` tool** (zero PowerShell quoting layer; configure with `npx @rawbash/cli mcp --tools-first`).
+2. **PowerShell single-quoted here-string piped to `rawbash -s`** — use this whenever the script contains double quotes, spaces in arguments, regex alternation (`|`), `$` expansions, or multiple lines. PowerShell 5.1 strips/mangles inner double quotes when passing arguments to native `.exe` processes via `-c` (e.g. `rawbash -c 'grep -E "a|b" f'` becomes `grep -E a|b f` and breaks).
+3. **`rawbash -c '...'`** — only for simple commands with no nested double quotes (e.g. `rawbash -c 'git status --short'`).
+4. **Script file** (`rawbash path/to/script.sh`) — when the script itself needs an independent `stdin`.
+
+Set both encodings in each PowerShell process before invoking rawbash so UTF-8 stdout/stdin are not downgraded to the OEM/ASCII codepage. `rawbash` automatically strips a single leading UTF-8 BOM (`EF BB BF`) at top-level script boundaries (`-s`/stdin, script files, `source`/`.`, startup files, and `-c`), so PowerShell 5.1 pipelines run cleanly even if the host emits a BOM (ordinary data streams, `read`, heredocs, `eval`, and `#!` shebang detection remain byte-transparent):
 
 ```powershell
 [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -34,9 +40,7 @@ printf '%s\n' "$name"
 '@ | rawbash -euo pipefail -s
 ```
 
-Use `-c` for simple commands and a single-quoted string or here-string piped to `-s` for Bash scripts containing nested quotes or `$` expansions. This bypasses PowerShell 5.1's native argument quoting. rawbash parses CRLF script input directly, so no newline conversion or `igncr` is needed.
-
-For scripts that need stdin for data, use a script file. Keep binary pipelines and redirections inside rawbash. When reading UTF-8 files in PowerShell 5.1, use `Get-Content -LiteralPath $path -Encoding UTF8`.
+`rawbash` parses CRLF script input directly, so no newline conversion or `igncr` is needed for the script text itself. When using `rawbash -s`, avoid running a fileless `grep` or bare `read` unexpectedly (they read from the same stdin stream). Keep binary pipelines and redirections inside rawbash. When reading UTF-8 files in PowerShell 5.1, use `Get-Content -LiteralPath $path -Encoding UTF8`.
 
 ## Critical Rules (Unlike Git Bash / MSYS2)
 
@@ -74,40 +78,40 @@ For scripts that need stdin for data, use a script file. Keep binary pipelines a
    - Arguments passed to `.bat`/`.cmd` wrappers cannot contain literal `cmd.exe` metacharacters (`" % ! ^ & | < > ( )`) or control characters (other than horizontal tab `\t`). Note that Bash-level quoting (`npm test -- --grep "foo bar"`) strips the quotes before spawn and passes cleanly; if you must pass literal quotes or metacharacters to a Node CLI, invoke `node <entry.js> ...` directly.
 9. **Scoped process substitution:**
    - `<(cmd)` and `>(cmd)` are scoped to their enclosing command and backed by per-user Win32 Named Pipes. Do not persist them across commands via `exec 3< <(cmd)`.
+10. **Searching codebases with `bwtools grep`:**
+   - `bwtools grep` detects binary files (NUL bytes) by default and prints `grep: <path>: binary file matches` to stderr instead of dumping raw binary bytes. Use `-I` (skip binary files), `-a` (force text), `--exclude-dir=.git`, `--include='*.rs'`, `-A`/`-B`/`-C`, `-f`, and `-s` as in GNU grep. Exit status `1` means no matches (not an error); `2` means an error.
+   - If `shopt -s nullglob` is enabled, an unmatched glob disappears — guard `grep` with an array check (`files=(src/*.rs); ((${#files[@]})) && grep -n -e pat -- "${files[@]}"`) or prefer `grep -rnI --include='*.rs' -e pat src`, otherwise a fileless `grep` will read from `stdin`.
 
 ## Quick Examples
 
+Run directly inside the rawbash MCP `bash` tool, or pipe from PowerShell 5.1 with `@' ... '@ | rawbash --tools-first -euo pipefail -s`:
+
 ```bash
+# Recursive code search skipping binaries and build/VCS dirs
+bwtools grep -rnI -E --exclude-dir=.git --exclude-dir=target --include='*.rs' -C 2 -e 'foo|bar' crates || true
+
 # Strict pipeline + POSIX find/sort precedence over Windows System32
-rawbash --tools-first -euo pipefail -c '
-  find src -name "*.ts" | xargs grep -n "TODO" || true
-  diff -u <(sort expected.txt) <(sort actual.txt)
-'
+find src -name "*.ts" | xargs grep -n "TODO" || true
+diff -u <(sort expected.txt) <(sort actual.txt)
 
 # Safe temp workspace + redirection FD aliases + PATH update
-rawbash --tools-first -euo pipefail -c '
-  d=$(mktemp -d) || exit 1
-  cleanup() { rm -rf -- "$d"; }
-  trap cleanup EXIT
-  printf "hello\n" > "$d/out.txt"
-  diff -u - "$d/out.txt" </dev/null || true
-  echo "diagnostic" >/dev/stderr
-  export PATH="$PWD/bin${PATH:+;$PATH}"
-'
+d=$(mktemp -d) || exit 1
+cleanup() { rm -rf -- "$d"; }
+trap cleanup EXIT
+printf "hello\n" > "$d/out.txt"
+diff -u - "$d/out.txt" </dev/null || true
+echo "diagnostic" >/dev/stderr
+export PATH="$PWD/bin${PATH:+;$PATH}"
 
 # Capturing Windows native tool output cleanly
-rawbash -euo pipefail -c '
-  shopt -s igncr
-  py="$(where python | head -n 1)"
-  echo "python=$py"
-'
+shopt -s igncr
+py="$(where python | head -n 1)"
+echo "python=$py"
 
 # Scoped background server test (auto-cleaned on exit)
-rawbash -euo pipefail -c '
-  python -m http.server 18080 >/dev/null 2>&1 &
-  pid=$!
-  trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
-  sleep 0.5
-  curl -fsS http://127.0.0.1:18080/ >/dev/null
-'
+python -m http.server 18080 >/dev/null 2>&1 &
+pid=$!
+trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+sleep 0.5
+curl -fsS http://127.0.0.1:18080/ >/dev/null
 ```
