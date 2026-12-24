@@ -1,4 +1,7 @@
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#else
 #define _POSIX_C_SOURCE 200809L
 #include <unistd.h>
 #include <sys/stat.h>
@@ -140,12 +143,77 @@ static void grep_tests(const char *cwd)
 #ifndef _WIN32
     CHECK(tool_grep,0,"","tree/a.txt:needle\n","-r","needle","tree");
     CHECK(tool_grep,1,"","","-r","needle","tree/loop");
+    CHECK(tool_grep,0,"","tree/a.txt:needle\n","-R","needle","tree");
+    assert_file(cwd,".error","grep: tree/loop: recursive directory loop\n");
 #endif
+    CHECK(tool_grep,0,"*a\nx\n","*a\n","^*a");
+    CHECK(tool_grep,0,"*a\nx\n","*a\n","xq\\|*a");
+    CHECK(tool_grep,0,"a$b^c\n","a$b^c\n","a$b^c");
+    CHECK(tool_grep,0,"z\n","z\n","a\\|");
+    CHECK(tool_grep,2,"","","a\\");
+    CHECK(tool_grep,2,"","","[z-a]");
+    CHECK(tool_grep,2,"","","[[:bogus:]]");
+    CHECK(tool_grep,0,"a\nb\nc\n","a\nb\n","-e","a\nb");
+    CHECK(tool_grep,0,"foo\nbar\n","foo\nbar\n","-e","foo\n");
+    CHECK(tool_grep,0,"needle\r\n","needle\n","-f","-","tree/a.txt");
+    CHECK(tool_grep,1,"","","--file=tree/b.bin","tree/a.txt");
+    CHECK(tool_grep,0,"","needle\n","-vf","tree/b.bin","tree/a.txt");
+    CHECK(tool_grep,2,"a\nb\0c","","-f","-");
+    CHECK(tool_grep,0,"","tree/a.txt:needle\n","-r","--exclude-dir=skip","--exclude=*","--include=*.txt","needle","tree");
+    CHECK(tool_grep,1,"","","-r","--include=*.txt","--exclude=a.*","needle","tree");
+    CHECK(tool_grep,0,"","needle\n","--include=tree/a.txt","needle","tree/a.txt");
+    CHECK(tool_grep,1,"","","--exclude=tree/a.txt","needle","tree/a.txt");
+    CHECK(tool_grep,1,"","","-m0","needle","missing");
+    CHECK(tool_grep,2,"","","-m0","[");
+    CHECK(tool_grep,0,"a\0b\n","","b");
+    CHECK(tool_grep,1,"a\0b\n","","-Iv","z");
+    CHECK(tool_grep,0,"a\0b\n","a\0b\n","-Ia","b");
+    CHECK(tool_grep,0,"a\0b\n","1\n","--count","b");
+    CHECK(tool_grep,0,"1\n2\n3\n","1\n2\n","-A0","-C1","2");
+    CHECK(tool_grep,0,"abc\n","1:abc\n","--line-number","--ignore-case","--regexp=ABC","--color=auto");
+    CHECK(tool_grep,2,"","","--color=always","a");
+    CHECK(tool_grep,2,"","","a",".output");
+    CHECK(tool_grep,1,"","","-q","a",".output");
+    CHECK(tool_grep,0,"","","-q","needle","missing","tree/a.txt");
+    /* 跨 1 MiB 二进制分块边界：不漏跨界字面量、不在人工边界误命中 ^/$、-c 不重复计数。 */
+    size_t split_size=2u*1024u*1024u+64u;
+    char *split_bin=malloc(split_size);
+    assert(split_bin);
+    memset(split_bin,'x',split_size);
+    split_bin[0]=0;
+    memcpy(split_bin+1024u*1024u-2u,"SPLIT",5);
+    file_write(cwd,"split.bin",split_bin,split_size);
+    CHECK(tool_grep,0,"","","SPLIT","split.bin");
+    assert_file(cwd,".error","grep: split.bin: binary file matches\n");
+    CHECK(tool_grep,0,"","1\n","-c","x","split.bin");
+    CHECK(tool_grep,1,"","","^LIT","split.bin");
+    CHECK(tool_grep,1,"","","SP$","split.bin");
+    free(split_bin);
+    assert(bw_pal_unlink(cwd,"split.bin",false,NULL));
+    size_t large_size=33u*1024u*1024u;
+    char *large=malloc(large_size);
+    assert(large);
+    memset(large,'x',large_size);
+    large[0]=0;
+    memcpy(large+large_size-6,"needle",6);
+    file_write(cwd,"large.bin",large,large_size);
+    CHECK(tool_grep,0,"","","needle","large.bin");
+    assert_file(cwd,".error","grep: large.bin: binary file matches\n");
+    CHECK(tool_grep,1,"","large.bin\n","-IL","needle","large.bin");
+    memcpy(large,"needle",6);
+    large[large_size-1]=0;
+    file_write(cwd,"large.bin",large,large_size);
+    free(large);
+    CHECK(tool_grep,0,"","","needle","large.bin");
+    assert_file(cwd,".error","grep: large.bin: binary file matches\n");
+    CHECK(tool_grep,1,"","","-Iv","missing","large.bin");
+    assert(bw_pal_unlink(cwd,"large.bin",false,NULL));
     BwStrBuf longline={0};
     for (size_t j=0;j<1500;++j) assert(bw_sb_push_char(&longline,'a'));
     char *a[]={"-E","a+"};
-    BwStrBuf out=run(cwd,tool_grep,2,longline.data,longline.len,2,a);
-    assert(!out.len); bw_sb_destroy(&out); bw_sb_destroy(&longline);
+    BwStrBuf out=run(cwd,tool_grep,0,longline.data,longline.len,2,a);
+    assert(out.len==longline.len+1 && !memcmp(out.data,longline.data,longline.len) && out.data[longline.len]=='\n');
+    bw_sb_destroy(&out); bw_sb_destroy(&longline);
 }
 static void find_tests(const char *cwd,char *self)
 {
@@ -311,6 +379,9 @@ static void special_path_tests(const char *cwd)
 #endif
 int main(int argc,char **argv)
 {
+#ifdef _WIN32
+    assert(_setmode(_fileno(stdout),_O_BINARY)!=-1);
+#endif
     if (argc>1 && !strcmp(argv[1],"--probe")) {
         for (int i=2;i<argc;++i) printf("[%s]",argv[i]);
         puts(""); return 0;

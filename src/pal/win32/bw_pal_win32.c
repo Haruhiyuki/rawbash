@@ -672,9 +672,10 @@ static bool access_file(const wchar_t *p, DWORD access, DWORD flags)
     if (!valid_handle(h)) return false;
     CloseHandle(h); return true;
 }
-bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
+static bool query_stat(const char *cwd, const char *path, bool follow, BwStat *out, BwFileId *id)
 {
     memset(out, 0, sizeof(*out));
+    if (id) *id = (BwFileId){0};
     bool for_read = false;
     if (path && procsub_path_dir(path, &for_read)) {
         if (!procsub_lookup(path, &for_read)) {
@@ -714,24 +715,36 @@ bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
             uint64_t diff = epoch - ft;
             out->mtime_sec = -(int64_t)((diff + 9999999ULL) / 10000000ULL);
         }
-        out->readable = access_file(p, GENERIC_READ, flags);
-        out->writable = !(a & FILE_ATTRIBUTE_READONLY) && access_file(p, GENERIC_WRITE, flags);
-        out->executable = out->is_dir ? access_file(p, FILE_TRAVERSE, flags) :
-            out->is_regular && ((ext_is(path, ".exe") || ext_is(path, ".com")) ?
-            access_file(p, FILE_EXECUTE, flags) : out->readable && (ext_is(path, ".cmd") || ext_is(path, ".bat")));
-        if (!out->executable && out->is_regular && out->readable) {
-            HANDLE read = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                NULL, OPEN_EXISTING, flags, NULL);
-            if (valid_handle(read)) {
-                char start[2]; DWORD got;
-                out->executable = ReadFile(read, start, sizeof(start), &got, NULL) &&
-                    got == sizeof(start) && start[0] == '#' && start[1] == '!';
-                CloseHandle(read);
+        if (id) *id = (BwFileId){info.dwVolumeSerialNumber,
+            ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow};
+        else {
+            out->readable = access_file(p, GENERIC_READ, flags);
+            out->writable = !(a & FILE_ATTRIBUTE_READONLY) && access_file(p, GENERIC_WRITE, flags);
+            out->executable = out->is_dir ? access_file(p, FILE_TRAVERSE, flags) :
+                out->is_regular && ((ext_is(path, ".exe") || ext_is(path, ".com")) ?
+                access_file(p, FILE_EXECUTE, flags) : out->readable && (ext_is(path, ".cmd") || ext_is(path, ".bat")));
+            if (!out->executable && out->is_regular && out->readable) {
+                HANDLE read = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, flags, NULL);
+                if (valid_handle(read)) {
+                    char start[2]; DWORD got;
+                    out->executable = ReadFile(read, start, sizeof(start), &got, NULL) &&
+                        got == sizeof(start) && start[0] == '#' && start[1] == '!';
+                    CloseHandle(read);
+                }
             }
         }
     }
     if (valid_handle(h)) CloseHandle(h);
     free(p); return ok;
+}
+bool bw_pal_walk_stat(const char *cwd, const char *path, bool follow, BwStat *out, BwFileId *id)
+{
+    return query_stat(cwd,path,follow,out,id);
+}
+bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
+{
+    return query_stat(cwd,path,follow,out,NULL);
 }
 bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err)
 {

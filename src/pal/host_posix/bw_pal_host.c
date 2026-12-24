@@ -554,9 +554,10 @@ BwThread *bw_thread_spawn(BwThreadFn fn, void *arg)
 }
 void bw_thread_join(BwThread *t) { if (t) { pthread_join(t->thread, NULL); free(t); } }
 
-bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
+static bool query_stat(const char *cwd, const char *path, bool follow, BwStat *out, BwFileId *id)
 {
     memset(out, 0, sizeof(*out));
+    if (id) *id = (BwFileId){0};
     BwStrBuf p; bw_sb_init(&p);
     if (!bw_pal_resolve_path(cwd, path, &p)) return false;
     struct stat s; int rc = follow ? stat(p.data, &s) : lstat(p.data, &s);
@@ -564,10 +565,21 @@ bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
         out->exists = true; out->is_dir = S_ISDIR(s.st_mode); out->is_regular = S_ISREG(s.st_mode);
         out->is_symlink = S_ISLNK(s.st_mode); out->size = (uint64_t)s.st_size;
         out->mtime_sec = (int64_t)s.st_mtime;
-        out->readable = access(p.data, R_OK) == 0; out->writable = access(p.data, W_OK) == 0;
-        out->executable = access(p.data, X_OK) == 0;
+        if (id) *id = (BwFileId){(uint64_t)s.st_dev, (uint64_t)s.st_ino};
+        else {
+            out->readable = access(p.data, R_OK) == 0; out->writable = access(p.data, W_OK) == 0;
+            out->executable = access(p.data, X_OK) == 0;
+        }
     }
     bw_sb_destroy(&p); return rc == 0;
+}
+bool bw_pal_walk_stat(const char *cwd, const char *path, bool follow, BwStat *out, BwFileId *id)
+{
+    return query_stat(cwd,path,follow,out,id);
+}
+bool bw_pal_stat(const char *cwd, const char *path, bool follow, BwStat *out)
+{
+    return query_stat(cwd,path,follow,out,NULL);
 }
 bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err)
 {

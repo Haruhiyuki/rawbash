@@ -245,8 +245,20 @@ int main(int argc, char **argv)
     char regex_line[1500]; memset(regex_line,'a',sizeof(regex_line));
     write_file("regex-limit",regex_line,sizeof(regex_line));
     write_file("regex-hit","a\n",2);
-    assert(CALL("grep","-Eq","a+","regex-limit","regex-hit")==2);
-    assert(CALL("grep","-Eq","a+","regex-hit","regex-limit")==2);
+    assert(CALL("grep","-Eq","a+","regex-limit","regex-hit")==0);
+    assert(CALL("grep","-Eq","a+","regex-hit","regex-limit")==0);
+    assert(CALL("grep","-q","a","absent","regex-hit")==0 && err.len && !out.len);
+    EXPECT("","grep","-q","a","regex-hit","absent");
+    assert(CALL("grep","-s","a","absent")==2 && !err.len);
+    assert(CALL("grep","a","output")==2 && strstr(err.data,"also the output"));
+    assert(CALL("grep","-q","a","output")==1 && !err.len && !out.len);
+    assert(CALL("grep","a\\+[z-a]","regex-hit")==2 && strstr(err.data,"invalid range") &&
+           strstr(err.data,"a\\+[z-a]") && !strstr(err.data,"Try "));
+    write_file("regex-hit","a\0b\n",4);
+    assert(CALL("grep","a","regex-hit")==0 && !out.len &&
+           !strcmp(err.data,"grep: regex-hit: binary file matches\n"));
+    EXPECT("a\0b\n","grep","-a","a","regex-hit");
+    assert(CALL("grep","-Iv","zzz","regex-hit")==1 && !out.len && !err.len);
     remove_file("regex-limit"); remove_file("regex-hit");
     EXPECT(binary, "cat");
     EXPECT(binary, "cat", "--", "中文 文件");

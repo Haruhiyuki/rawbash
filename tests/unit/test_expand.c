@@ -116,6 +116,69 @@ static void regex(void) {
     assert(bw_regex_ere_match("(",1,"",0,false,g,4,&n)==BW_REGEX_ERR_SYNTAX);
     const char *bad="^(a|aa)*b$";
     assert(bw_regex_ere_match(bad,strlen(bad),"aaaaaaaaaaaaaaaaaaaaaaaaaaaa",28,false,g,4,&n)==BW_REGEX_ERR_LIMIT);
+    assert(bw_regex_ere_match(bad,strlen(bad),"aaaaaaaaaaaaaaaaaaaaaaaaaaaa",28,false,g,1,&n)==BW_REGEX_NOMATCH);
+    const char *patterns[]={"(a?)*","(a*)*","(|a)*","(a|)","(^$)","(a|aa)*b$","(ab|a)b?",
+                            "(a{1,3})b","([a-z]+)","(a.*x|b)","(a|ab)+","(^a|b$)"};
+    const char *texts[]={"","a","ba","ab","aaa","b","xab","abab","abba","abx"};
+    for(size_t i=0;i<sizeof(patterns)/sizeof(*patterns);++i) {
+        for(size_t j=0;j<sizeof(texts)/sizeof(*texts);++j) {
+            const char *pat=patterns[i],*s=texts[j];
+            for(size_t off=0;off<=strlen(s);++off) {
+                BwRegexGroup fast;
+                BwRegexStatus st=bw_regex_ere_match_from(pat,strlen(pat),s,strlen(s),off,false,g,4,NULL);
+                assert(st<=BW_REGEX_NOMATCH);
+                assert(bw_regex_ere_match_from(pat,strlen(pat),s,strlen(s),off,false,&fast,1,NULL)==st);
+                assert(fast.matched==g[0].matched && fast.start==g[0].start && fast.end==g[0].end);
+            }
+        }
+    }
+    char longline[102400];
+    memset(longline,'x',sizeof(longline));
+    memcpy(longline+sizeof(longline)-6,"needle",6);
+    assert(bw_regex_ere_match("needle",6,longline,sizeof(longline),false,g,1,NULL)==BW_REGEX_MATCH);
+    assert(g[0].start==sizeof(longline)-6);
+    assert(bw_regex_ere_match("a|b|c|d",7,longline,15000,false,g,1,NULL)==BW_REGEX_NOMATCH);
+    assert(bw_regex_ere_match(longline,5000,longline,5000,false,g,1,NULL)==BW_REGEX_MATCH);
+    assert(bw_regex_ere_match("x\0A",3,"xx\0a",4,true,g,1,NULL)==BW_REGEX_MATCH && g[0].start==1);
+    BwRegexError error;
+    const char *bomb="(a{32767}){32767}";
+    assert(!bw_regex_compile(bomb,strlen(bomb),0,&error) && error==BW_RX_COMPILE_LIMIT);
+    /* 大扇出 SPLIT 与多分支汇聚，防止 NFA pending/out 越界。 */
+    const char *fanout="(a?){25}|(b?){25}|a|a|a|a|a|a|a|a|a|a";
+    assert(bw_regex_ere_match(fanout,strlen(fanout),"aaaaaaaaaaaaaaaaaaaaaaaaa",25,false,g,1,NULL)==BW_REGEX_MATCH);
+    /* 流式布尔匹配器在逐字节切分下与整串执行完全等价（含字面量、NFA、-w、-x、^/$、UTF-8）。 */
+    const struct { const char *pat; unsigned flags; const char *text; } stream_cases[]={
+        {"needle",BW_RX_FIXED,"xxneedle yy"},
+        {"needle",BW_RX_FIXED|BW_RX_WORD,"xneedle needle!"},
+        {"needle",BW_RX_FIXED|BW_RX_WORD,"xneedle"},
+        {"aa",BW_RX_FIXED|BW_RX_WORD,"aaa"},
+        {"exact",BW_RX_FIXED|BW_RX_LINE,"exact"},
+        {"exact",BW_RX_FIXED|BW_RX_LINE,"exact!"},
+        {"",BW_RX_FIXED|BW_RX_WORD,"a"},
+        {"",BW_RX_FIXED|BW_RX_WORD,"a "},
+        {"^foo.*bar$",0,"foo中bar"},
+        {"^foo.*bar$",0,"xfoo中bar"},
+        {"foo|foo-bar",BW_RX_WORD,"foo-barx foo-bar"},
+        {"中.文",0,"a中x文b"}
+    };
+    BwRegexScratch scratch={0};
+    for(size_t i=0;i<sizeof(stream_cases)/sizeof(*stream_cases);++i) {
+        BwRegex *rx=bw_regex_compile(stream_cases[i].pat,strlen(stream_cases[i].pat),stream_cases[i].flags,&error);
+        assert(rx);
+        const char *tx=stream_cases[i].text;
+        size_t tlen=strlen(tx);
+        BwRegexStatus expect=bw_regex_exec(rx,&scratch,tx,tlen,0,NULL,0,NULL);
+        BwRegexStream *st=bw_regex_stream_new(rx);
+        assert(st);
+        BwRegexStatus got=BW_REGEX_NOMATCH;
+        for(size_t j=0;j<tlen;++j)
+            got=bw_regex_stream_feed(st,tx+j,1,false);
+        got=bw_regex_stream_feed(st,"",0,true);
+        assert(got==expect);
+        bw_regex_stream_free(st);
+        bw_regex_free(rx);
+    }
+    bw_regex_scratch_destroy(&scratch);
     assert(bw_regex_ere_match("^b$",3,"ab",2,false,g,4,&n)==BW_REGEX_NOMATCH);
     assert(bw_regex_ere_match_from("^a|z",4,"aaz",3,1,false,g,4,&n)==BW_REGEX_MATCH);
     assert(g[0].start==2 && g[0].end==3);

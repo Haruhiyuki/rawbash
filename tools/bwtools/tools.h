@@ -12,6 +12,7 @@ typedef struct {
     bool failed, output_failed;
 } Tool;
 
+bool bwtools_bre(const char *s, BwStrBuf *out);
 void diagnostic(Tool *t, const char *path, const char *message, int error);
 bool emit(Tool *t, const void *data, size_t len);
 bool say(Tool *t, const char *s);

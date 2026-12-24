@@ -1,16 +1,12 @@
 #include "tools.h"
 #include "expand/bw_regex.h"
 #include "expand/bw_glob.h"
-#include "expand/bw_pattern_internal.h"
 #include "base/bw_utf8.h"
 #include <ctype.h>
 
 #define FILE_LIMIT (32u*1024u*1024u)
 #define LINE_LIMIT 100000u
 #define LCS_LIMIT 12000000u
-bool bwtools_bre(const char *s,BwStrBuf *out);
-BwRegexStatus bwtools_regex_at(const char *pat,const char *s,size_t n,size_t off,bool nc,BwRegexGroup *g,size_t cap);
-
 typedef struct { BwStrBuf bytes; BwSlice *lines; size_t n; bool binary; } Text;
 static void text_free(Text *x) { bw_sb_destroy(&x->bytes); free(x->lines); }
 static bool text_read(Tool *t,const char *path,Text *x)
@@ -58,22 +54,33 @@ static bool parse_num(const char **s,size_t *n)
 static bool full_num(const char *s,size_t *n) { return parse_num(&s,n) && !*s; }
 
 typedef enum { SA_NONE,SA_NUM,SA_LAST,SA_RE } AddrKind;
-typedef struct { AddrKind kind; size_t num; BwStrBuf re; } Address;
+typedef struct { AddrKind kind; size_t num; BwStrBuf re; BwRegex *rx; } Address;
 typedef struct {
     Address a,b;
     bool neg, active, ended, global,nc,print;
     char op;
     size_t nth, jump;
     BwStrBuf pat,rep;
+    BwRegex *rx;
+    size_t refs;
 } SedCmd;
-typedef struct { SedCmd *cmd; size_t n,cap; bool ere, quiet, stop; const BwStrBuf *last_re; bool last_nc; } Sed;
+typedef struct {
+    SedCmd *cmd;
+    size_t n,cap;
+    bool ere,quiet,stop;
+    const BwRegex *last_re;
+    BwRegexScratch scratch;
+    Tool *tool;
+} Sed;
 static void sed_free(Sed *s)
 {
     for (size_t i=0;i<s->n;++i) {
         SedCmd *c=&s->cmd[i];
+        bw_regex_free(c->a.rx); bw_regex_free(c->b.rx); bw_regex_free(c->rx);
         bw_sb_destroy(&c->a.re); bw_sb_destroy(&c->b.re);
         bw_sb_destroy(&c->pat); bw_sb_destroy(&c->rep);
     }
+    bw_regex_scratch_destroy(&s->scratch);
     free(s->cmd);
 }
 static bool field(const char **p,char delim,bool keep_delim_escape,BwStrBuf *b)
@@ -94,15 +101,21 @@ static bool regex_field(Sed *s,const char **p,char delim,BwStrBuf *b)
     bool meta=strchr(".*[^$",delim)!=NULL || (s->ere && strchr("(){}+?|",delim)!=NULL);
     return field(p,delim,meta,b);
 }
-static bool compile_re(Sed *s,BwStrBuf *b)
+static bool compile_re(Sed *s,BwStrBuf *b,bool nc,BwRegex **rx)
 {
     if (!b->len) return true;
-    if (!s->ere) {
-        BwStrBuf translated={0};
-        if (!bwtools_bre(b->data,&translated)) { bw_sb_destroy(&translated); return false; }
-        bw_sb_destroy(b); *b=translated;
+    BwStrBuf translated={0};
+    if (!s->ere && !bwtools_bre(b->data,&translated)) {
+        bw_sb_destroy(&translated);
+        diagnostic(s->tool,NULL,"memory exhausted",ENOMEM);
+        return false;
     }
-    return bw_regex_ere_match(b->data,b->len,"",0,false,NULL,0,NULL)<BW_REGEX_ERR_SYNTAX;
+    const BwStrBuf *pattern=s->ere?b:&translated;
+    BwRegexError error;
+    *rx=bw_regex_compile(pattern->data,pattern->len,nc?BW_RX_ICASE:0,&error);
+    bw_sb_destroy(&translated);
+    if (!*rx) diagnostic(s->tool,b->data,bw_regex_message(error),0);
+    return *rx!=NULL;
 }
 static void spaces(const char **p) { while (**p==' ' || **p=='\t' || **p=='\r') ++*p; }
 static bool address(Sed *s,const char **p,Address *a)
@@ -116,7 +129,7 @@ static bool address(Sed *s,const char **p,Address *a)
         char d=*(*p)++;
         if (d=='\\') { if (!**p || **p=='\n') return false; d=*(*p)++; }
         a->kind=SA_RE;
-        return regex_field(s,p,d,&a->re) && compile_re(s,&a->re);
+        return regex_field(s,p,d,&a->re) && compile_re(s,&a->re,false,&a->rx);
     }
     return true;
 }
@@ -132,28 +145,13 @@ static SedCmd *sed_new(Sed *s)
     SedCmd *c=&s->cmd[s->n++];
     memset(c,0,sizeof(*c)); return c;
 }
-static size_t groups(const char *p)
+static bool replacement_valid(SedCmd *c)
 {
-    size_t n=0,len=strlen(p);
-    for (size_t i=0;i<len;++i) {
-        if (p[i]=='\\' && p[i+1]) { ++i; continue; }
-        if (p[i]=='[') {
-            bool matched;
-            size_t k=bw_class_match(p+i,len-i,0,false,false,&matched);
-            if (k) { i+=k-1; continue; }
-        }
-        if (p[i]=='(') ++n;
-    }
-    return n;
-}
-static bool replacement_valid(SedCmd *c, const BwStrBuf *pattern)
-{
-    size_t ng=pattern->len ? groups(pattern->data) : 9;
     for (const char *p=c->rep.data;*p;++p) if (*p=='\\') {
         if (!*++p) return false;
-        if (*p>='1' && *p<='9' && (size_t)(*p-'0')>ng) return false;
+        if (*p>='1' && *p<='9' && (size_t)(*p-'0')>c->refs) c->refs=(size_t)(*p-'0');
     }
-    return true;
+    return !c->rx || c->refs<=bw_regex_groups(c->rx);
 }
 static bool compile_block(Sed *s,const char **p,unsigned depth)
 {
@@ -187,7 +185,6 @@ static bool compile_block(Sed *s,const char **p,unsigned depth)
             if (!(c->op=='s'?regex_field(s,p,d,&c->pat):field(p,d,false,&c->pat)) ||
                 !field(p,d,c->op=='s' && d=='&',&c->rep)) return false;
             if (c->op=='s') {
-                if (!compile_re(s,&c->pat) || !replacement_valid(c,&c->pat)) return false;
                 while (**p && **p!=';' && **p!='\n' && **p!='}' && **p!=' ' && **p!='\t') {
                     char f=**p;
                     if (f=='g' && !c->global) { c->global=true; ++*p; }
@@ -197,6 +194,7 @@ static bool compile_block(Sed *s,const char **p,unsigned depth)
                         if (!parse_num(p,&c->nth) || !c->nth) return false;
                     } else return false;
                 }
+                if (!compile_re(s,&c->pat,c->nc,&c->rx) || !replacement_valid(c)) return false;
             } else if (c->pat.len!=c->rep.len) return false;
         } else if (strchr("aic",c->op)) {
             spaces(p);
@@ -213,18 +211,19 @@ static bool compile_block(Sed *s,const char **p,unsigned depth)
     }
 }
 /* 只记录实际执行过的模式，而非解析顺序。 */
-static const BwStrBuf *effective_re(Tool *t, Sed *s, const BwStrBuf *p, bool nc)
+static const BwRegex *effective_re(Tool *t, Sed *s, const BwRegex *p)
 {
-    if (p->len) { s->last_re=p; s->last_nc=nc; }
+    if (p) s->last_re=p;
     if (!s->last_re) diagnostic(t,NULL,"no previous regular expression",0);
     return s->last_re;
 }
-static bool rx_test(Tool *t,Sed *s,const BwStrBuf *p,const BwStrBuf *line)
+static bool rx_test(Tool *t,Sed *s,const BwRegex *p,const BwStrBuf *line)
 {
-    p=effective_re(t,s,p,false);
+    p=effective_re(t,s,p);
     if (!p) return false;
-    BwRegexStatus st=bw_regex_ere_match(p->data,p->len,line->data,line->len,s->last_nc,NULL,0,NULL);
-    if (st>=BW_REGEX_ERR_SYNTAX) diagnostic(t,NULL,"invalid regular expression or match limit exceeded",0);
+    BwRegexError error;
+    BwRegexStatus st=bw_regex_exec(p,&s->scratch,line->data,line->len,0,NULL,0,&error);
+    if (st>=BW_REGEX_ERR_SYNTAX) diagnostic(t,NULL,bw_regex_message(error),0);
     return st==BW_REGEX_MATCH;
 }
 static bool addr_test(Tool *t,Sed *s,Address *a,const BwStrBuf *line,size_t n,bool last)
@@ -233,7 +232,7 @@ static bool addr_test(Tool *t,Sed *s,Address *a,const BwStrBuf *line,size_t n,bo
         case SA_NONE: return true;
         case SA_NUM: return a->num==n;
         case SA_LAST: return last;
-        case SA_RE: return rx_test(t,s,&a->re,line);
+        case SA_RE: return rx_test(t,s,a->rx,line);
     }
     return false;
 }
@@ -276,8 +275,8 @@ static bool append_replacement(BwStrBuf *b,SedCmd *c,const BwStrBuf *line,BwRege
 }
 static bool substitute(Tool *t,Sed *s,SedCmd *c,BwStrBuf *line,bool *changed)
 {
-    const BwStrBuf *pattern=effective_re(t,s,&c->pat,c->nc);
-    if (!pattern || !replacement_valid(c,pattern)) {
+    const BwRegex *pattern=effective_re(t,s,c->rx);
+    if (!pattern || c->refs>bw_regex_groups(pattern)) {
         if (!t->failed) diagnostic(t,NULL,"invalid reference in substitution",0);
         return false;
     }
@@ -287,9 +286,10 @@ static bool substitute(Tool *t,Sed *s,SedCmd *c,BwStrBuf *line,bool *changed)
     *changed=false;
     while (off<=line->len) {
         BwRegexGroup g[10];
-        BwRegexStatus st=bwtools_regex_at(pattern->data,line->data,line->len,off,s->last_nc,g,10);
+        BwRegexError error;
+        BwRegexStatus st=bw_regex_exec(pattern,&s->scratch,line->data,line->len,off,g,c->refs+1,&error);
         if (st==BW_REGEX_NOMATCH) break;
-        if (st!=BW_REGEX_MATCH) { diagnostic(t,NULL,"invalid regular expression or match limit exceeded",0); ok=false; break; }
+        if (st!=BW_REGEX_MATCH) { diagnostic(t,NULL,bw_regex_message(error),0); ok=false; break; }
         size_t start=g[0].start,end=g[0].end;
         bool valid=start!=end || start!=previous_end;
         if (valid) {
@@ -415,7 +415,7 @@ done:
 }
 int tool_sed(Tool *t,int argc,char **argv)
 {
-    Sed s={0}; BwStrBuf script={0};
+    Sed s={.tool=t}; BwStrBuf script={0};
     bool options=true, has_script=false;
     const char *suffix=NULL;
     int files=0;
@@ -460,7 +460,7 @@ int tool_sed(Tool *t,int argc,char **argv)
         }
     }
     goto done;
-syntax: diagnostic(t,NULL,"invalid option, command or script syntax",0);
+syntax: if (!t->failed) diagnostic(t,NULL,"invalid option, command or script syntax",0);
 done: sed_free(&s); bw_sb_destroy(&script); return t->failed?1:0;
 }
 

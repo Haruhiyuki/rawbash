@@ -179,6 +179,8 @@ static int dispatch(int argc, char **argv)
         if (i >= 0) {
             t.name = applets[i].name;
             result = applets[i].fn(&t, argc - skip, argv + skip);
+            /* grep -q succeeds on a hit even after an earlier input error. */
+            if (applets[i].fn == tool_grep && !result) t.failed = false;
         } else if (argc == 2 && !strcmp(argv[1], "--help")) {
             say(&t, "Usage: bwtools COMMAND [ARGS] | --list | --version | --install DIR\n"
                     "  COMMAND --help  display command usage\n"

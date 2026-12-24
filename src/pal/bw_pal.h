@@ -85,6 +85,9 @@ typedef struct {
     uint64_t size;
     int64_t mtime_sec;
 } BwStat;
+typedef struct { uint64_t device,index; } BwFileId;
+/* Type and identity only. No permission or executable probes. */
+bool bw_pal_walk_stat(const char *cwd, const char *path, bool follow, BwStat *out, BwFileId *id);
 bool bw_pal_stat(const char *cwd, const char *path, bool follow_symlink, BwStat *out);
 bool bw_pal_mkdir(const char *cwd, const char *path, int *out_err);
 bool bw_pal_unlink(const char *cwd, const char *path, bool force_readonly, int *out_err);

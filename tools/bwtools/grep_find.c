@@ -22,173 +22,153 @@ static bool number(const char *s, size_t *n)
 /* 两个搜索源文件共享 BRE 编译及偏移匹配，避免语义分叉。 */
 bool bwtools_bre(const char *s, BwStrBuf *out)
 {
-    size_t len = strlen(s);
-    for (size_t i = 0; i < len; ++i) {
-        char c = s[i];
-        if (c == '[') {
-            bool matched;
-            size_t k = bw_class_match(s+i,len-i,0,false,false,&matched);
-            if (k) {
-                if (!bw_sb_append(out,s+i,k)) return false;
-                i += k-1;
-                continue;
-            }
-        }
-        if (c == '\\' && s[i+1]) {
-            c = s[++i];
-            if (c >= '1' && c <= '9') return false;
-            if (!strchr("(){}+?|", c))
-                if (!bw_sb_push_char(out, '\\')) return false;
-        } else if (strchr("(){}+?|", c)) {
-            if (!bw_sb_push_char(out, '\\')) return false;
-        }
-        if (!bw_sb_push_char(out, c)) return false;
-    }
-    return bw_sb_reserve(out, 0);
-}
-
-static bool offset_pattern(const char *pat,size_t off,BwStrBuf *out)
-{
-    if (!off) return bw_sb_append_cstr(out,pat);
-    size_t len=strlen(pat);
+    size_t len=strlen(s);
+    bool branch=true, initial=true;
     for (size_t i=0;i<len;++i) {
-        char c=pat[i];
+        char c=s[i];
         if (c=='[') {
-            bool matched;
-            size_t k=bw_class_match(pat+i,len-i,0,false,false,&matched);
-            if (k) {
-                if (!bw_sb_append(out,pat+i,k)) return false;
-                i+=k-1; continue;
-            }
-        }
-        if (c=='\\' && pat[i+1]) {
-            if (!bw_sb_push_char(out,c)) return false;
-            c=pat[++i];
-        } else if (c=='^') {
-            /* 非首位置不允许行首锚点成立；不增加捕获组。 */
-            if (!bw_sb_append_cstr(out,"$^.")) return false;
+            bool ignored;
+            size_t k=bw_class_match(s+i,len-i,0,false,false,&ignored);
+            if (!k) return bw_sb_append(out,s+i,len-i);
+            if (!bw_sb_append(out,s+i,k)) return false;
+            i+=k-1;
+            branch=initial=false;
             continue;
         }
+        bool anchor=branch && c=='^';
+        bool end=!s[i+1] || (s[i+1]=='\\' && (s[i+2]=='|' || s[i+2]==')'));
+        bool restart=false;
+        if (c=='\\' && s[i+1]) {
+            c=s[++i];
+            restart=c=='(' || c=='|';
+            if (!strchr("(){}+?|",c) && !bw_sb_push_char(out,'\\')) return false;
+        } else if (strchr("(){}+?|",c) || (c=='*' && initial) ||
+                   (c=='^' && !branch) || (c=='$' && !end)) {
+            if (!bw_sb_push_char(out,'\\')) return false;
+        }
         if (!bw_sb_push_char(out,c)) return false;
+        branch=restart;
+        initial=restart || anchor;
     }
     return bw_sb_reserve(out,0);
 }
 
-BwRegexStatus bwtools_regex_at(const char *pat,const char *s,size_t n,
-                              size_t off,bool nc,BwRegexGroup *g,size_t cap)
-{
-    BwStrBuf adjusted={0};
-    if (off) {
-        if (!offset_pattern(pat,off,&adjusted)) {
-            bw_sb_destroy(&adjusted); return BW_REGEX_ERR_LIMIT;
-        }
-        pat=adjusted.data;
-    }
-    BwRegexStatus st=bw_regex_ere_match(pat,strlen(pat),s+off,n-off,nc,g,cap,NULL);
-    if (st==BW_REGEX_MATCH)
-        for (size_t i=0;i<cap;++i) if (g[i].matched) { g[i].start+=off; g[i].end+=off; }
-    bw_sb_destroy(&adjusted);
-    return st;
-}
-
-/* 最长匹配右侧不是词边界时，尝试同一起点的较短合法分支。 */
-static BwRegexStatus word_end(const char *pat,const char *text,size_t n,size_t off,
-                              bool nc,BwRegexGroup *m)
-{
-    BwStrBuf adjusted={0};
-    BwRegexStatus st=BW_REGEX_ERR_LIMIT;
-    if (bw_sb_append_cstr(&adjusted,"^(") && offset_pattern(pat,off,&adjusted) &&
-        bw_sb_append_cstr(&adjusted,")($|[^[:alnum:]_])")) {
-        BwRegexGroup g[2];
-        st=bw_regex_ere_match(adjusted.data,adjusted.len,text+off,n-off,nc,g,2,NULL);
-        if (st==BW_REGEX_MATCH) {
-            *m=g[1]; m->start+=off; m->end+=off;
-        }
-    }
-    bw_sb_destroy(&adjusted); return st;
-}
-
+typedef enum { GREP_BINARY, GREP_SKIP, GREP_TEXT } BinaryMode;
 typedef struct {
     BwFd *fd;
     unsigned char buf[8192];
-    size_t pos, len;
+    size_t pos,len;
+    BinaryMode mode;
+    bool binary,silent,oversize;
 } Reader;
 
-static int next_line(Tool *t, Reader *r, const char *path, BwStrBuf *line)
+static int next_line(Tool *t, Reader *r, const char *path, BwStrBuf *line, bool *more)
 {
     bw_sb_clear(line);
+    if (more) *more=false;
     for (;;) {
-        if (r->pos == r->len) {
-            ptrdiff_t n = read_input(t, r->fd, path, r->buf, sizeof(r->buf));
-            if (n <= 0) return n < 0 ? -1 : line->len != 0;
-            r->pos = 0; r->len = (size_t)n;
+        if (r->pos==r->len) {
+            ptrdiff_t got=bw_fd_read(r->fd,r->buf,sizeof(r->buf),NULL);
+            if (got<0) {
+                if (r->silent) t->failed=true;
+                else diagnostic(t,path,"read error",0);
+                return -1;
+            }
+            if (!got) {
+                if (r->oversize && !r->binary) goto too_long;
+                r->oversize=false;
+                return line->len!=0;
+            }
+            r->pos=0; r->len=(size_t)got;
+            if (r->mode!=GREP_TEXT && memchr(r->buf,0,r->len)) {
+                r->binary=true;
+                if (r->mode==GREP_SKIP) return 0;
+            }
         }
-        unsigned char *p = r->buf + r->pos;
-        unsigned char *end = memchr(p, '\n', r->len-r->pos);
-        size_t n = end ? (size_t)(end-p)+1 : r->len-r->pos;
-        if (n > DATA_LIMIT-line->len || !bw_sb_append(line,p,n)) {
-            diagnostic(t,path,"line exceeds memory limit",0); return -1;
+        unsigned char *p=r->buf+r->pos;
+        size_t n=r->len-r->pos;
+        unsigned char *end=NULL;
+        if (r->binary) {
+            for (size_t i=0;i<n;++i)
+                if (!p[i] || p[i]=='\n') { end=p+i; break; }
+        } else end=memchr(p,'\n',n);
+        if (end) n=(size_t)(end-p)+1;
+        if (n>DATA_LIMIT-line->len) {
+            if (r->mode==GREP_TEXT) goto too_long;
+            /* An oversized record may still turn out to be binary. Stream chunks
+             * until a NUL, newline or EOF determines the record boundary. */
+            r->oversize=true;
+            if (more) *more=true;
+            return 1;
         }
-        r->pos += n;
-        if (end) return 1;
+        if (end && r->oversize && !r->binary) goto too_long;
+        if (!bw_sb_append(line,p,n)) {
+            diagnostic(t,path,"memory exhausted",ENOMEM); return -1;
+        }
+        r->pos+=n;
+        if (end) {
+            r->oversize=false;
+            return 1;
+        }
+        if (more && (r->binary || r->oversize) && line->len>=1024u*1024u) {
+            *more=true;
+            return 1;
+        }
     }
+too_long:
+    diagnostic(t,path,"line exceeds memory limit",0); return -1;
 }
 
+typedef struct { const char *value; char kind; } Argument;
+typedef struct { BwRegex *rx; char *raw; } Pattern;
 typedef struct {
     bool ere, fixed, nc, invert, line_no, count, list, unlist, quiet, only, word, whole;
-    bool recursive, follow, matched, context, context_output;
+    bool recursive, follow, matched, context, context_output, silent;
     int prefix;
+    BinaryMode mode;
     size_t max, before, after;
-    BwStrList pats;
+    Argument *rules;
+    size_t rule_count;
+    Pattern *patterns;
+    size_t count_patterns,capacity;
+    BwRegexScratch scratch;
+    BwFileId ancestors[64];
 } Grep;
 
-static bool word_byte(unsigned char c) { return isalnum(c) || c == '_' || c >= 128; }
-
-static int grep_match(Tool *t, Grep *g, const char *s, size_t n, size_t off, BwRegexGroup *best)
+static bool stopped(const Tool *t,const Grep *g)
 {
-    bool found = false;
-    for (size_t p = 0; p < g->pats.count; ++p) {
-        const char *pat = g->pats.items[p];
-        size_t start = off, pn = strlen(pat);
-        while (start <= n) {
-            BwRegexGroup m = {0};
-            if (g->fixed) {
-                for (size_t j = start; pn <= n-j; ++j) {
-                    size_t k = 0;
-                    for (; k < pn; ++k) {
-                        unsigned char a = (unsigned char)pat[k], b = (unsigned char)s[j+k];
-                        if (g->nc ? tolower(a)!=tolower(b) : a!=b) break;
-                    }
-                    if (k == pn) { m = (BwRegexGroup){j,j+pn,true}; break; }
-                    if (j == n) break;
-                }
-                if (!m.matched) break;
-            } else {
-                BwRegexStatus st=bwtools_regex_at(pat,s,n,start,g->nc,&m,1);
-                if (st==BW_REGEX_NOMATCH) break;
-                if (st!=BW_REGEX_MATCH) { diagnostic(t,pat,"invalid regular expression or match limit exceeded",0); return -1; }
-                if (g->word && !g->whole && (!m.start || !word_byte((unsigned char)s[m.start-1])) &&
-                    m.end<n && word_byte((unsigned char)s[m.end])) {
-                    BwRegexGroup shorter={0};
-                    st=word_end(pat,s,n,m.start,g->nc,&shorter);
-                    if (st==BW_REGEX_MATCH) m=shorter;
-                    else if (st!=BW_REGEX_NOMATCH) { diagnostic(t,pat,"word match limit exceeded",0); return -1; }
-                }
-            }
-            if (m.start>=start && (!g->whole || (m.start==0 && m.end==n)) &&
-                (!g->word || ((!m.start || !word_byte((unsigned char)s[m.start-1])) &&
-                              (m.end==n || !word_byte((unsigned char)s[m.end]))))) {
-                if (!found || m.start < best->start || (m.start==best->start && m.end>best->end)) *best=m;
-                found=true; break;
-            }
-            if (g->whole || m.start==n) break;
-            uint32_t cp;
-            size_t pos=m.start<start?start:m.start;
-            if (pos==n) break;
-            start=pos+bw_utf8_decode(s+pos,n-pos,&cp);
-        }
+    return t->output_failed || (g->quiet && g->matched);
+}
+
+static int grep_match(Tool *t,Grep *g,const char *s,size_t n,size_t off,BwRegexGroup *best)
+{
+    bool found=false;
+    for (size_t i=0;i<g->count_patterns;++i) {
+        Pattern *p=&g->patterns[i];
+        BwRegexError error;
+        BwRegexGroup m={0};
+        BwRegexStatus st=bw_regex_exec(p->rx,&g->scratch,s,n,off,best?&m:NULL,1,&error);
+        if (st==BW_REGEX_NOMATCH) continue;
+        if (st!=BW_REGEX_MATCH) { diagnostic(t,p->raw,bw_regex_message(error),0); return -1; }
+        if (!best) return 1;
+        if (!found || m.start<best->start || (m.start==best->start && m.end>best->end)) *best=m;
+        found=true;
     }
     return found;
+}
+
+static void notice(Tool *t,const char *path,const char *message)
+{
+    BwStrBuf b={0};
+    if (bw_sb_appendf(&b,"grep: %s: %s\n",path,message)) {
+        size_t off=0;
+        while (off<b.len) {
+            ptrdiff_t n=bw_fd_write(t->err,b.data+off,b.len-off,NULL);
+            if (n<=0) break;
+            off+=(size_t)n;
+        }
+    }
+    bw_sb_destroy(&b);
 }
 
 static void grep_output(Tool *t, Grep *g, const char *path, bool pref,
@@ -205,67 +185,149 @@ static void grep_output(Tool *t, Grep *g, const char *path, bool pref,
 
 static void grep_file(Tool *t, Grep *g, const char *path, bool prefix)
 {
-    BwFd *fd=input(t,path);
-    if (!fd) return;
-    Reader r={.fd=fd};
+    BwFd *fd;
+    if (!strcmp(path,"-")) { fd=bw_fd_retain(t->in); path="(standard input)"; }
+    else fd=bw_fd_open_raw(t->cwd,path,BW_OPEN_READ,NULL);
+    if (!fd) {
+        if (g->silent) t->failed=true;
+        else diagnostic(t,path,"cannot open",0);
+        return;
+    }
+    if (!g->quiet && bw_fd_same_file(fd,t->out)) {
+        diagnostic(t,path,"input file is also the output",0);
+        bw_fd_release(fd); return;
+    }
+    Reader r={.fd=fd,.mode=g->mode,.silent=g->silent};
     BwStrBuf line={0};
-    size_t before = g->only || g->quiet || g->list || g->unlist || g->count ? 0 : g->before;
-    size_t after = before || !(g->only || g->quiet || g->list || g->unlist || g->count) ? g->after : 0;
+    bool context=!(g->only || g->quiet || g->list || g->unlist || g->count);
+    size_t before=context?g->before:0,after=context?g->after:0;
     BwStrBuf *ring=before ? calloc(before,sizeof(*ring)) : NULL;
+    BwRegexStream **streams=NULL;
     size_t no=0, hits=0, last=0, until=0, ring_bytes=0;
+    bool streaming=false, stream_matched=false;
     int read_status=0;
     if (before && !ring) { diagnostic(t,path,"memory exhausted",ENOMEM); goto done; }
-    while (!t->output_failed && (hits<g->max || no<until) && (read_status=next_line(t,&r,path,&line))>0) {
-        ++no;
+    for (;;) {
+        if (t->output_failed || !(hits<g->max || no<until)) break;
+        bool more=false;
+        read_status=next_line(t,&r,path,&line,&more);
+        if (read_status<=0) {
+            if (read_status==0 && streaming && !(r.binary && g->mode==GREP_SKIP)) {
+                /* EOF closed an in-flight streamed record with 0 trailing bytes. */
+                for (size_t i=0;i<g->count_patterns && !stream_matched;++i)
+                    if (bw_regex_stream_feed(streams[i],"",0,true)==BW_REGEX_MATCH) stream_matched=true;
+                streaming=false;
+                bool selected=hits<g->max && (stream_matched!=g->invert);
+                if (selected) {
+                    ++hits;
+                    if (!g->quiet && !g->list && !g->unlist && !g->count && r.binary)
+                        notice(t,path,"binary file matches");
+                }
+            }
+            break;
+        }
         size_t n=line.len;
-        if (n && line.data[n-1]=='\n') --n;
-        BwRegexGroup m={0};
-        int found=hits<g->max ? grep_match(t,g,line.data,n,0,&m) : 0;
-        if (found<0) { read_status=-1; break; }
-        bool selected=hits<g->max && ((found!=0)!=g->invert);
-        if (selected) {
-            ++hits; g->matched=true;
-            if (g->list || g->unlist) break;
-            if (g->quiet) continue;
-            if (g->count) continue;
-            if (g->only) {
-                if (!g->invert) {
-                    while (found>0) {
-                        if (m.end>m.start) grep_output(t,g,path,prefix,no,true,line.data+m.start,m.end-m.start);
-                        size_t off=m.end;
-                        if (m.start==m.end) {
-                            if (off==n) break;
-                            uint32_t cp; off+=bw_utf8_decode(line.data+off,n-off,&cp);
-                        }
-                        if (off>n) break;
-                        found=grep_match(t,g,line.data,n,off,&m);
+        if (!more && n && (line.data[n-1]=='\n' || (r.binary && !line.data[n-1]))) --n;
+        if ((r.binary || r.oversize) && ring) {
+            for (size_t i=0;i<before;++i) bw_sb_destroy(&ring[i]);
+            free(ring); ring=NULL; before=0;
+        }
+        if (r.binary || r.oversize) until=0;
+        int found=0;
+        if (streaming || more) {
+            if (!streaming) {
+                if (!streams && g->count_patterns) {
+                    streams=calloc(g->count_patterns,sizeof(*streams));
+                    if (!streams) { diagnostic(t,path,"memory exhausted",ENOMEM); read_status=-1; break; }
+                    for (size_t i=0;i<g->count_patterns;++i) {
+                        streams[i]=bw_regex_stream_new(g->patterns[i].rx);
+                        if (!streams[i]) { diagnostic(t,path,"memory exhausted",ENOMEM); read_status=-1; break; }
                     }
+                    if (read_status<0) break;
+                }
+                for (size_t i=0;i<g->count_patterns;++i) bw_regex_stream_reset(streams[i]);
+                streaming=true;
+                stream_matched=false;
+            }
+            for (size_t i=0;i<g->count_patterns && !stream_matched;++i)
+                if (bw_regex_stream_feed(streams[i],line.data,n,!more)==BW_REGEX_MATCH)
+                    stream_matched=true;
+            if (more) {
+                if (r.binary && stream_matched && !g->invert && !g->count) {
+                    ++hits;
+                    streaming=false;
+                    if (!g->quiet && !g->list && !g->unlist) notice(t,path,"binary file matches");
+                    break;
                 }
                 continue;
             }
-            size_t first=no>before ? no-before : 1;
-            if (g->context && ((!last && g->context_output) || (last && first>last+1))) say(t,"--\n");
-            if (g->context) g->context_output=true;
-            if (first<=last) first=last+1;
-            for (size_t k=first;k<no;++k) {
-                BwStrBuf *b=&ring[(k-1)%before];
-                grep_output(t,g,path,prefix,k,false,b->data,b->len);
+            streaming=false;
+            found=stream_matched?1:0;
+        } else {
+            ++no;
+            BwRegexGroup m={0};
+            found=hits<g->max ? grep_match(t,g,line.data,n,0,g->only && !g->invert && !r.binary?&m:NULL) : 0;
+            if (found<0) { read_status=-1; break; }
+            bool selected=hits<g->max && ((found!=0)!=g->invert);
+            if (selected) {
+                ++hits;
+                if (g->quiet || g->list || g->unlist) break;
+                if (g->count) continue;
+                if (r.binary) { notice(t,path,"binary file matches"); break; }
+                if (g->only) {
+                    if (!g->invert) {
+                        while (found>0 && !t->output_failed) {
+                            if (m.end>m.start) grep_output(t,g,path,prefix,no,true,line.data+m.start,m.end-m.start);
+                            size_t off=m.end;
+                            if (m.start==m.end) {
+                                if (off==n) break;
+                                uint32_t cp; off+=bw_utf8_decode(line.data+off,n-off,&cp);
+                            }
+                            if (off>n || t->output_failed) break;
+                            found=grep_match(t,g,line.data,n,off,&m);
+                        }
+                    }
+                    continue;
+                }
+                size_t first=no>before ? no-before : 1;
+                if (g->context && ((!last && g->context_output) || (last && first>last+1))) say(t,"--\n");
+                if (g->context) g->context_output=true;
+                if (first<=last) first=last+1;
+                for (size_t k=first;k<no && !t->output_failed;++k) {
+                    BwStrBuf *b=&ring[(k-1)%before];
+                    grep_output(t,g,path,prefix,k,false,b->data,b->len);
+                }
+                if (t->output_failed) break;
+                grep_output(t,g,path,prefix,no,true,line.data,line.len);
+                last=no; until=no+after;
+            } else if (no<=until && !g->count && !g->only) {
+                grep_output(t,g,path,prefix,no,false,line.data,line.len); last=no;
             }
-            grep_output(t,g,path,prefix,no,true,line.data,line.len);
-            last=no; until=no+after;
-        } else if (no<=until && !g->count && !g->only) {
-            grep_output(t,g,path,prefix,no,false,line.data,line.len); last=no;
+            if (t->output_failed) break;
+            if (r.binary) continue;
+            if (before) {
+                BwStrBuf *b=&ring[(no-1)%before];
+                ring_bytes-=b->cap;
+                bw_sb_destroy(b);
+                if (line.len>DATA_LIMIT-ring_bytes || !bw_sb_append(b,line.data,line.len) ||
+                    b->cap>DATA_LIMIT-ring_bytes) { diagnostic(t,path,"context buffer exceeds memory limit",0); break; }
+                ring_bytes+=b->cap;
+            }
+            continue;
         }
-        if (before) {
-            BwStrBuf *b=&ring[(no-1)%before];
-            ring_bytes-=b->cap;
-            bw_sb_destroy(b);
-            if (line.len>DATA_LIMIT-ring_bytes || !bw_sb_append(b,line.data,line.len) ||
-                b->cap>DATA_LIMIT-ring_bytes) { diagnostic(t,path,"context buffer exceeds memory limit",0); break; }
-            ring_bytes+=b->cap;
+        ++no;
+        bool selected=hits<g->max && ((found!=0)!=g->invert);
+        if (selected) {
+            ++hits;
+            if (g->quiet || g->list || g->unlist) break;
+            if (g->count) continue;
+            notice(t,path,"binary file matches");
+            break;
         }
     }
-    if (!g->quiet && read_status>=0) {
+    if (r.binary && g->mode==GREP_SKIP) hits=0;
+    if (hits) g->matched=true;
+    if (!g->quiet && !t->output_failed && read_status>=0) {
         if ((g->list && hits) || (g->unlist && !hits)) { say(t,path); say(t,"\n"); }
         else if (g->count && !g->list && !g->unlist) {
             BwStrBuf b={0};
@@ -275,6 +337,10 @@ static void grep_file(Tool *t, Grep *g, const char *path, bool prefix)
         }
     }
 done:
+    if (streams) {
+        for (size_t i=0;i<g->count_patterns;++i) bw_regex_stream_free(streams[i]);
+        free(streams);
+    }
     if (ring) for (size_t i=0;i<before;++i) bw_sb_destroy(&ring[i]);
     free(ring); bw_sb_destroy(&line); bw_fd_release(fd);
 }
@@ -311,104 +377,280 @@ static bool join_walk_path(BwStrBuf *out, const char *dir, const char *name)
         (!*dir || has_sep || bw_sb_push_char(out, slash)) &&
         bw_sb_append_cstr(out, name);
 }
-static void grep_walk(Tool *t, Grep *g, const char *path, bool prefix, unsigned depth)
+static bool match_rule_path(const char *pat,const char *path,size_t len,bool suffixes)
 {
-
-    BwStat st;
-    if (!strcmp(path,"-")) { grep_file(t,g,path,prefix); return; }
-    if (!bw_pal_stat(t->cwd,path,false,&st)) { diagnostic(t,path,"cannot access file",0); return; }
-    if (st.is_symlink) {
-        if (g->recursive && !g->follow) return;
-        if (!bw_pal_stat(t->cwd,path,true,&st)) { diagnostic(t,path,"cannot access link target",0); return; }
+    size_t plen=strlen(pat);
+    if (!suffixes) {
+        size_t base=len;
+        while (base && !separator(path[base-1])) --base;
+        return bw_pattern_match(pat,plen,path+base,len-base,false);
     }
+    BwStrBuf norm={0};
+    const char *s=path;
+#ifdef _WIN32
+    if (memchr(path,'\\',len) && bw_sb_append(&norm,path,len)) {
+        for (size_t i=0;i<norm.len;++i) if (norm.data[i]=='\\') norm.data[i]='/';
+        s=norm.data;
+    }
+#endif
+    bool matched=false;
+    for (size_t off=0;off<len;) {
+        if (bw_pattern_match(pat,plen,s+off,len-off,false)) { matched=true; break; }
+        while (off<len && !separator(s[off])) ++off;
+        while (off<len && separator(s[off])) ++off;
+    }
+    bw_sb_destroy(&norm);
+    return matched;
+}
+static bool allowed(const Grep *g,const char *path,bool dir,bool explicit_operand)
+{
+    size_t len=strlen(path);
+    while (len>1 && separator(path[len-1])) --len;
+    bool keep=true,first=true;
+    for (size_t i=0;i<g->rule_count;++i) {
+        Argument rule=g->rules[i];
+        if ((rule.kind=='D')!=dir) continue;
+        if (first) { keep=rule.kind!='J'; first=false; }
+        if (match_rule_path(rule.value,path,len,!dir && explicit_operand))
+            keep=rule.kind=='J';
+    }
+    return keep;
+}
+
+static void grep_walk(Tool *t,Grep *g,const char *path,bool prefix,unsigned depth)
+{
+    BwStat st;
+    BwFileId id;
+    if (!strcmp(path,"-")) { grep_file(t,g,path,prefix); return; }
+    if (!bw_pal_walk_stat(t->cwd,path,!g->recursive || g->follow,&st,&id)) {
+        if (g->silent) t->failed=true;
+        else diagnostic(t,path,"cannot access file",0);
+        return;
+    }
+    if (st.is_symlink || !allowed(g,path,st.is_dir,depth==0)) return;
     if (!st.is_dir) {
         if (!depth || st.is_regular) grep_file(t,g,path,prefix);
         return;
     }
-    if (!g->recursive || depth>=64) { diagnostic(t,path,"is a directory or recursion depth exceeded",0); return; }
+    for (unsigned i=0;i<depth;++i) {
+        if (id.device==g->ancestors[i].device && id.index==g->ancestors[i].index) {
+            if (!g->silent) notice(t,path,"recursive directory loop");
+            return;
+        }
+    }
+    if (!g->recursive || depth>=64) {
+        if (g->silent) t->failed=true;
+        else diagnostic(t,path,g->recursive?"recursion depth exceeded":"is a directory",0);
+        return;
+    }
+    g->ancestors[depth]=id;
     Directory d={0};
-    if (directory(t,path,&d)) for (size_t i=0;i<d.names.count && !t->output_failed;++i) {
+    if (!bw_pal_readdir(t->cwd,path,collect_name,&d) || d.failed) {
+        if (d.failed) diagnostic(t,path,"memory exhausted",ENOMEM);
+        else if (g->silent) t->failed=true;
+        else diagnostic(t,path,"cannot read directory",0);
+    } else for (size_t i=0;i<d.names.count && !stopped(t,g);++i) {
         BwStrBuf child={0};
         if (!join_walk_path(&child,path,d.names.items[i])) diagnostic(t,path,"memory exhausted",ENOMEM);
         else grep_walk(t,g,child.data,g->prefix>=0,depth+1);
         bw_sb_destroy(&child);
-
     }
     bw_strlist_destroy(&d.names);
 }
 
-int tool_grep(Tool *t, int argc, char **argv)
+static bool add_pattern(Tool *t,Grep *g,const char *s,size_t len,const char *path,size_t line)
+{
+    BwStrBuf raw={0},bre={0},where={0};
+    bool ok=false;
+    if (g->count_patterns==g->capacity) {
+        size_t cap=g->capacity?g->capacity*2:8;
+        if (cap>SIZE_MAX/sizeof(Pattern)) goto oom;
+        Pattern *p=realloc(g->patterns,cap*sizeof(*p));
+        if (!p) goto oom;
+        g->patterns=p; g->capacity=cap;
+    }
+    if (path && !bw_sb_appendf(&where,"%s:%zu",path,line)) goto oom;
+    if (memchr(s,0,len)) { diagnostic(t,where.data,"NUL byte in pattern file",0); goto done; }
+    if (!bw_sb_append(&raw,s,len)) goto oom;
+    const BwStrBuf *pat=&raw;
+    if (!g->fixed && !g->ere) {
+        if (!bwtools_bre(raw.data,&bre)) goto oom;
+        pat=&bre;
+    }
+    unsigned flags=(g->fixed?BW_RX_FIXED:0u) | (g->nc?BW_RX_ICASE:0u) |
+                   (g->whole?BW_RX_LINE:g->word?BW_RX_WORD:0u);
+    BwRegexError error;
+    BwRegex *rx=bw_regex_compile(pat->data,pat->len,flags,&error);
+    if (!rx) {
+        if (path && !bw_sb_appendf(&where,": %s",raw.data)) goto oom;
+        diagnostic(t,path?where.data:raw.data,bw_regex_message(error),0);
+        goto done;
+    }
+    g->patterns[g->count_patterns++]=(Pattern){rx,bw_sb_detach(&raw,NULL)};
+    ok=true;
+    goto done;
+oom:
+    diagnostic(t,NULL,"memory exhausted",ENOMEM);
+done:
+    bw_sb_destroy(&where); bw_sb_destroy(&raw); bw_sb_destroy(&bre);
+    return ok;
+}
+
+static bool load_patterns(Tool *t,Grep *g,Argument source)
+{
+    const char *s=source.value;
+    if (source.kind=='e') {
+        for (;;) {
+            const char *end=strchr(s,'\n');
+            if (!add_pattern(t,g,s,end?(size_t)(end-s):strlen(s),NULL,0)) return false;
+            if (!end) break;
+            s=end+1;
+        }
+        return true;
+    }
+    Reader r={.fd=input(t,s),.mode=GREP_TEXT};
+    if (!r.fd) return false;
+    BwStrBuf line={0};
+    size_t no=0;
+    int status;
+    while ((status=next_line(t,&r,s,&line,NULL))>0) {
+        size_t n=line.len;
+        if (n && line.data[n-1]=='\n') --n;
+        if (n && line.data[n-1]=='\r') --n;
+        if (!add_pattern(t,g,line.data,n,s,++no)) break;
+    }
+    bw_sb_destroy(&line); bw_fd_release(r.fd);
+    return status==0;
+}
+
+static char long_option(const char *arg,const char **value)
+{
+    static const Argument options[]={
+        {"extended-regexp",'E'},{"fixed-strings",'F'},{"basic-regexp",'G'},
+        {"ignore-case",'i'},{"invert-match",'v'},{"word-regexp",'w'},{"line-regexp",'x'},
+        {"line-number",'n'},{"with-filename",'H'},{"no-filename",'h'},{"only-matching",'o'},
+        {"count",'c'},{"files-with-matches",'l'},{"files-without-match",'L'},{"quiet",'q'},
+        {"silent",'q'},{"recursive",'r'},{"dereference-recursive",'R'},{"no-messages",'s'},
+        {"text",'a'},{"max-count",'m'},{"regexp",'e'},{"file",'f'},{"after-context",'A'},
+        {"before-context",'B'},{"context",'C'},{"binary-files",'Y'},{"include",'J'},
+        {"exclude",'K'},{"exclude-dir",'D'},{"color",'T'},{"colour",'T'}
+    };
+    size_t n=strcspn(arg,"=");
+    if (arg[n]) *value=arg+n+1;
+    for (size_t i=0;i<sizeof(options)/sizeof(*options);++i)
+        if (strlen(options[i].value)==n && !memcmp(options[i].value,arg,n)) return options[i].kind;
+    return 0;
+}
+
+static const char grep_help[]=
+    "Usage: grep [OPTION]... PATTERN [FILE]...\n"
+    "  -G --basic-regexp (default)   -E --extended-regexp   -F --fixed-strings\n"
+    "  -e --regexp=PATTERN   -f --file=FILE (one pattern per line, - for stdin)\n"
+    "  -i --ignore-case   -v --invert-match   -w --word-regexp   -x --line-regexp\n"
+    "  -n --line-number   -H --with-filename  -h --no-filename   -o --only-matching\n"
+    "  -c --count   -l --files-with-matches   -L --files-without-match\n"
+    "  -q --quiet --silent   -s --no-messages   -m --max-count=N\n"
+    "  -A --after-context=N   -B --before-context=N   -C --context=N\n"
+    "  -r --recursive   -R --dereference-recursive\n"
+    "  --include=GLOB   --exclude=GLOB   --exclude-dir=GLOB\n"
+    "  -a --text   -I skip binary files   --binary-files=binary|text|without-match\n"
+    "  --color=never|auto (also --colour, both produce plain output)\n"
+    "  --help  display this help and exit\n";
+
+int tool_grep(Tool *t,int argc,char **argv)
 {
     Grep g={.max=SIZE_MAX};
-    bool opts=true; int files=0; int result=2;
+    bool opts=true,explicit_a=false,explicit_b=false;
+    int files=0,result=2;
+    size_t sources=0;
+    Argument *source=calloc((size_t)argc+1,sizeof(*source));
+    g.rules=calloc((size_t)argc+1,sizeof(*g.rules));
+    if (!source || !g.rules) { diagnostic(t,NULL,"memory exhausted",ENOMEM); goto done; }
     for (int i=0;i<argc;++i) {
         const char *a=argv[i];
-        if (opts && !strcmp(a, "--help")) { bw_strlist_destroy(&g.pats); return tool_help(t, "Usage: grep [OPTION]... PATTERN [FILE]...\n  -E extended regex; -F fixed strings; -i ignore case; -n line number; -v invert\n  -r/-R recursive; -e PATTERN; -A/-B/-C N context; -q quiet; -c count; -l filenames\n  --help  display this help and exit\n"); }
-        if (opts && !strcmp(a,"--")) { opts=false; continue; }
-        if (opts && a[0]=='-' && a[1]) {
-            for (size_t k=1;a[k];++k) {
-                char c=a[k];
-                switch (c) {
-                    case 'E': g.ere=true; g.fixed=false; break;
-                    case 'F': g.fixed=true; g.ere=false; break;
-                    case 'i': g.nc=true; break;
-                    case 'v': g.invert=true; break;
-                    case 'n': g.line_no=true; break;
-                    case 'c': g.count=true; break;
-                    case 'l': g.list=true; g.unlist=false; break;
-                    case 'L': g.unlist=true; g.list=false; break;
-                    case 'q': g.quiet=true; break;
-                    case 'h': g.prefix=-1; break;
-                    case 'H': g.prefix=1; break;
-                    case 'o': g.only=true; break;
-                    case 'w': g.word=true; break;
-                    case 'x': g.whole=true; break;
-                    case 'r': g.recursive=true; g.follow=false; break;
-                    case 'R': g.recursive=g.follow=true; break;
-                    case 'e': case 'm': case 'A': case 'B': case 'C': {
-                        const char *v=a[k+1]?a+k+1:(++i<argc?argv[i]:NULL);
-                        size_t num;
-                        if (!v) goto syntax;
-                        if (c=='e') { if (!bw_strlist_push(&g.pats,v,strlen(v))) goto oom; }
-                        else {
-                            if (!number(v,&num) || (c!='m' && num>100000)) goto syntax;
-                            if (c=='m') g.max=num;
-                            if (c!='m') g.context=true;
-                            if (c=='A'||c=='C') g.after=num;
-                            if (c=='B'||c=='C') g.before=num;
-                        }
-                        k=strlen(a)-1; break;
-                    }
-                    default: goto syntax;
-                }
+        if (!opts || a[0]!='-' || !a[1]) { argv[files++]=argv[i]; continue; }
+        if (!strcmp(a,"--")) { opts=false; continue; }
+        if (!strcmp(a,"--help")) { result=tool_help(t,grep_help); goto done; }
+        bool lng=a[1]=='-';
+        for (size_t k=1;a[k];++k) {
+            const char *v=NULL;
+            char c=lng?long_option(a+2,&v):a[k];
+            if (!c || (!lng && strchr("YJKDT",c))) goto invalid;
+            bool takes=strchr("efmABCYJKDT",c)!=NULL;
+            if (v && !takes) { diagnostic(t,a,"option does not take an argument",0); goto done; }
+            if (takes && !v) {
+                if (!lng && a[k+1]) v=a+k+1;
+                else if (++i<argc) v=argv[i];
+                else { diagnostic(t,a,"option requires an argument",0); goto done; }
             }
-        } else argv[files++]=argv[i];
-    }
-    if (!g.pats.count) {
-        if (!files) goto syntax;
-        if (!bw_strlist_push(&g.pats,argv[0],strlen(argv[0]))) goto oom;
-        --files; ++argv;
-    }
-    if (!g.fixed) for (size_t i=0;i<g.pats.count;++i) {
-        if (!g.ere) {
-            BwStrBuf b={0};
-            if (!bwtools_bre(g.pats.items[i],&b)) { bw_sb_destroy(&b); goto syntax; }
-            free(g.pats.items[i]); g.pats.items[i]=bw_sb_detach(&b,NULL);
+            switch (c) {
+            case 'G': case 'E': case 'F': g.ere=c=='E'; g.fixed=c=='F'; break;
+            case 'i': g.nc=true; break;
+            case 'v': g.invert=true; break;
+            case 'n': g.line_no=true; break;
+            case 'c': g.count=true; break;
+            case 'l': case 'L': g.list=c=='l'; g.unlist=c=='L'; break;
+            case 'q': g.quiet=true; break;
+            case 's': g.silent=true; break;
+            case 'h': case 'H': g.prefix=c=='h'?-1:1; break;
+            case 'o': g.only=true; break;
+            case 'w': g.word=true; break;
+            case 'x': g.whole=true; break;
+            case 'r': case 'R': g.recursive=true; g.follow=c=='R'; break;
+            case 'I': g.mode=GREP_SKIP; break;
+            case 'a': g.mode=GREP_TEXT; break;
+            case 'Y':
+                if (!strcmp(v,"binary")) g.mode=GREP_BINARY;
+                else if (!strcmp(v,"text")) g.mode=GREP_TEXT;
+                else if (!strcmp(v,"without-match")) g.mode=GREP_SKIP;
+                else { diagnostic(t,v,"invalid binary file mode",0); goto done; }
+                break;
+            case 'T':
+                if (strcmp(v,"auto") && strcmp(v,"never")) {
+                    diagnostic(t,v,"unsupported color mode",0); goto done;
+                }
+                break;
+            case 'D': case 'J': case 'K': g.rules[g.rule_count++]=(Argument){v,c}; break;
+            case 'e': case 'f': source[sources++]=(Argument){v,c}; break;
+            case 'm': case 'A': case 'B': case 'C': {
+                size_t num;
+                if (!number(v,&num) || (c!='m' && num>100000)) {
+                    diagnostic(t,v,c=='m'?"invalid max count":"invalid context length",0); goto done;
+                }
+                if (c=='m') g.max=num;
+                else {
+                    g.context=true;
+                    if (c=='A') explicit_a=true;
+                    if (c=='B') explicit_b=true;
+                    if (c=='A' || (c=='C' && !explicit_a)) g.after=num;
+                    if (c=='B' || (c=='C' && !explicit_b)) g.before=num;
+                }
+                break;
+            }
+            default:
+invalid:
+                diagnostic(t,a,"invalid option",0); goto done;
+            }
+            if (takes || lng) break;
         }
-        const char *p=g.pats.items[i];
-        BwRegexStatus s=bw_regex_ere_match(p,strlen(p),"",0,g.nc,NULL,0,NULL);
-        if (s>=BW_REGEX_ERR_SYNTAX) goto syntax;
     }
-    if (!files) { char *p=g.recursive?".":"-"; grep_walk(t,&g,p,g.prefix>0,0); }
-    else for (int i=0;i<files;++i) {
-        grep_walk(t,&g,argv[i],g.prefix>0 || (g.prefix==0 && files>1),0);
-
+    if (!sources) {
+        if (!files) { diagnostic(t,NULL,"missing pattern operand",0); goto done; }
+        source[sources++]=(Argument){*argv++,'e'}; --files;
     }
-    result=t->failed ? 2 : g.matched ? 0 : 1;
-    goto done;
-syntax: diagnostic(t,NULL,"invalid option, argument or regular expression",0); goto done;
-oom: diagnostic(t,NULL,"memory exhausted",ENOMEM);
-done: bw_strlist_destroy(&g.pats); return result;
+    for (size_t i=0;i<sources;++i) if (!load_patterns(t,&g,source[i])) goto done;
+    if (!g.max) { result=1; goto done; }
+    if (!files) grep_walk(t,&g,g.recursive?".":"-",g.prefix>0,0);
+    for (int i=0;i<files && !stopped(t,&g);++i)
+        grep_walk(t,&g,argv[i],g.prefix>0 || (!g.prefix && files>1),0);
+    result=g.quiet && g.matched?0:t->failed?2:g.matched?0:1;
+done:
+    for (size_t i=0;i<g.count_patterns;++i) {
+        bw_regex_free(g.patterns[i].rx); free(g.patterns[i].raw);
+    }
+    free(g.patterns); free(source); free(g.rules);
+    bw_regex_scratch_destroy(&g.scratch);
+    return result;
 }
 
 typedef struct { BwEnvKV *items; size_t n; bool failed; } Environment;
