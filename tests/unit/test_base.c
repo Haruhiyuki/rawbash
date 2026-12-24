@@ -122,6 +122,13 @@ static void test_utf8(void)
     size_t len;
     uint32_t cp;
     char bytes[4];
+    CHECK(bw_utf8_bom_size(NULL, 0) == 0);
+    CHECK(bw_utf8_bom_size("", 0) == 0);
+    CHECK(bw_utf8_bom_size("\xef", 1) == 0);
+    CHECK(bw_utf8_bom_size("\xef\xbb", 2) == 0);
+    CHECK(bw_utf8_bom_size("\xef\xbb\xbe", 3) == 0);
+    CHECK(bw_utf8_bom_size("\xef\xbb\xbf", 3) == 3);
+    CHECK(bw_utf8_bom_size("\xef\xbb\xbf" "echo", 7) == 3);
     CHECK(bw_utf8_decode(NULL, 0, &cp) == 0);
     for (size_t i = 0; i < sizeof(scalars) / sizeof(scalars[0]); ++i) {
         size_t n = bw_utf8_encode(scalars[i], bytes);

@@ -7,6 +7,8 @@
 
 #include "base/bw_strbuf.h"
 
+/* 若以 UTF-8 BOM (EF BB BF) 开头则返回 3，否则返回 0。 */
+size_t bw_utf8_bom_size(const char *s, size_t len);
 /* 空输入返回 0；非法序列消费一个字节并产生 U+FFFD。 */
 size_t bw_utf8_decode(const char *s, size_t len, uint32_t *out_cp);
 /* 非 Unicode 标量值编码为 U+FFFD。 */

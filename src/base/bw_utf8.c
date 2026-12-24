@@ -9,6 +9,16 @@ static bool is_scalar(uint32_t cp)
     return cp <= 0x10ffffu && !(cp >= 0xd800u && cp <= 0xdfffu);
 }
 
+size_t bw_utf8_bom_size(const char *s, size_t len)
+{
+    if (!s || len < 3) {
+        return 0;
+    }
+    return ((unsigned char)s[0] == 0xefu &&
+            (unsigned char)s[1] == 0xbbu &&
+            (unsigned char)s[2] == 0xbfu) ? 3u : 0u;
+}
+
 size_t bw_utf8_decode(const char *s, size_t len, uint32_t *out_cp)
 {
     unsigned char first;

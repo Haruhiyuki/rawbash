@@ -867,6 +867,8 @@ static void test_shebang_pathext(void)
         expect_failure("缺失 env 解释器", L"PATH=sp-a; ./sp-script", 126, "nonexistent_xyz");
     if (report("循环解释器夹具", sp_write(L"sp-script", "#!./sp-script\n")))
         expect_failure("shebang 循环", L"./sp-script", 126, "recursion limit");
+    if (report("BOM 前置 shebang 夹具", sp_write(L"sp-script", "\xef\xbb\xbf#!/bin/bash\necho BOMOK\n")))
+        expect_failure("BOM 前置不识别为 shebang", L"PATH=sp-a; ./sp-script", 126, NULL);
     ok = sp_write(L"sp-link7", "#!/bin/bash\necho LIMIT\n") &&
         sp_write(L"sp-link8", "#!./sp-link0\n");
     for (int i = 0; i < 7 && ok; ++i) {

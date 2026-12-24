@@ -23,7 +23,7 @@ static const char *alias_lookup(const char *name,size_t len,void *ud) {return bw
 /* stdin 按完整语法单元执行，不能预读并吞掉 read 命令需要的数据。 */
 static int stream_script(BwShell *sh,BwFd *fd)
 {
-    BwStrBuf src={0};int status=0;
+    BwStrBuf src={0};int status=0;bool first_chunk=true;
     for(;;) {
         char ch;
         ptrdiff_t n=bw_fd_read(fd,&ch,1,NULL);
@@ -31,6 +31,18 @@ static int stream_script(BwShell *sh,BwFd *fd)
         if(n>0&&!bw_sb_push_char(&src,ch)) {status=1;break;}
         if(n>0&&ch!='\n') continue;
         if(!src.len) break;
+        if(first_chunk) {
+            first_chunk=false;
+            size_t skip=bw_utf8_bom_size(text(&src),src.len);
+            if(skip) {
+                memmove(src.data,src.data+skip,src.len-skip+1);
+                src.len-=skip;
+            }
+            if(!src.len) {
+                if(!n) break;
+                continue;
+            }
+        }
         BwArena arena;bw_arena_init(&arena,4096);
         BwParseOpts opts={alias_lookup,sh,true,0};
         BwParseStatus p=bw_parse_script(&arena,text(&src),src.len,&opts).status;
@@ -393,7 +405,10 @@ static BwExecResult startup(BwShell *sh,bool login,bool norc,bool noprofile)
         BwFd *fd=bw_fd_open(bw_shell_cwd(sh),text(&path),BW_OPEN_READ,NULL);
         bool opened=fd!=NULL;
         if(opened) {
-            if(read_all(fd,&src)) r=bw_shell_eval(sh,text(&src),src.len,text(&path));
+            if(read_all(fd,&src)) {
+                size_t skip=bw_utf8_bom_size(text(&src),src.len);
+                r=bw_shell_eval(sh,text(&src)+skip,src.len-skip,text(&path));
+            }
             else r.status=1;
             bw_fd_release(fd);
         }
@@ -644,7 +659,8 @@ static int bw_main_utf8(int argc,char **argv)
     if(init.flow==BW_FLOW_EXIT_SHELL) {status=init.status;goto exit_trap;}
     if(interactive_loop) {status=interactive(sh,console);goto done;}
     if(cmd) {
-        BwExecResult r=bw_shell_eval(sh,cmd,strlen(cmd),"-c");status=r.status;
+        size_t cmd_len=strlen(cmd),skip=bw_utf8_bom_size(cmd,cmd_len);
+        BwExecResult r=bw_shell_eval(sh,cmd+skip,cmd_len-skip,"-c");status=r.status;
     } else {
         BwStrBuf src={0};int open_err=0;
         BwFd *fd=file?bw_fd_open(bw_shell_cwd(sh),file,BW_OPEN_READ,&open_err):bw_fd_retain(bw_ctx_get_fd(sh,0));
@@ -655,7 +671,11 @@ static int bw_main_utf8(int argc,char **argv)
         }
         else if(!file) status=stream_script(sh,fd);
         else if(!read_all(fd,&src)) {bw_ctx_printf_fd(sh,2,"bash: %s: cannot read script\n",file?file:"stdin");status=1;}
-        else {BwExecResult r=bw_shell_eval(sh,text(&src),src.len,file?file:"stdin");status=r.status;}
+        else {
+            size_t skip=bw_utf8_bom_size(text(&src),src.len);
+            BwExecResult r=bw_shell_eval(sh,text(&src)+skip,src.len-skip,file?file:"stdin");
+            status=r.status;
+        }
         bw_fd_release(fd);bw_sb_destroy(&src);
     }
 exit_trap:

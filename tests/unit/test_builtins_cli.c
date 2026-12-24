@@ -35,7 +35,7 @@ static bool count_builtin(const char *name, void *ud)
     ++*(size_t *)ud;
     return true;
 }
-static void cli(BwShell *sh,const char *const *argv,size_t argc,const char *input,const char *expected,int code)
+static int cli_code(BwShell *sh,const char *const *argv,size_t argc,const char *input,const char *expected)
 {
     BwFd *r=NULL,*w=NULL,*in=NULL,*writer=NULL;
     CHECK(bw_fd_pipe(&r,&w,NULL));CHECK(bw_fd_pipe(&in,&writer,NULL));
@@ -50,8 +50,16 @@ static void cli(BwShell *sh,const char *const *argv,size_t argc,const char *inpu
     BwStrBuf buf={0};char b[256];ptrdiff_t n;
     while((n=bw_fd_read(r,b,sizeof(b),NULL))>0) CHECK(bw_sb_append(&buf,b,(size_t)n));
     bw_fd_release(r);
-    if(res.status!=code||strcmp(buf.data?buf.data:"",expected)) fprintf(stderr,"CLI 实际: [%s] %d, 期望: [%s] %d\n",buf.data?buf.data:"",res.status,expected,code);
-    CHECK(res.status==code);CHECK(n==0);CHECK(!strcmp(buf.data?buf.data:"",expected));bw_sb_destroy(&buf);
+    CHECK(n==0);
+    if(strcmp(buf.data?buf.data:"",expected)) fprintf(stderr,"CLI 实际: [%s], 期望: [%s]\n",buf.data?buf.data:"",expected);
+    CHECK(!strcmp(buf.data?buf.data:"",expected));bw_sb_destroy(&buf);
+    return res.status;
+}
+static void cli(BwShell *sh,const char *const *argv,size_t argc,const char *input,const char *expected,int code)
+{
+    int status=cli_code(sh,argv,argc,input,expected);
+    if(status!=code) fprintf(stderr,"CLI 状态: %d, 期望: %d\n",status,code);
+    CHECK(status==code);
 }
 static void cli_env(BwShell *sh, const char *name, const char *value)
 {
@@ -231,11 +239,87 @@ static void history_cli(const char *exe)
     CHECK(bw_pal_rmdir(bw_shell_cwd(sh),home.data,NULL));
     bw_sb_destroy(&home);bw_sb_destroy(&full);bw_shell_destroy(sh);
 }
+static void bom_cli(const char *exe)
+{
+    BwShell *sh = bw_shell_create();
+    CHECK(sh);
+    BwStrBuf tmp = {0}, full = {0}, script = {0}, rc = {0};
+    CHECK(bw_pal_mktemp(bw_shell_cwd(sh), "rawbash-bom-XXXXXX", true, &tmp, NULL));
+    CHECK(bw_pal_resolve_path(bw_shell_cwd(sh), tmp.data, &full));
+
+    const char *stdin_s[] = {exe, "-s"};
+    const char *stdin_imp[] = {exe};
+    /* -s 与隐式 stdin：普通命令、CRLF、read 不预读、多行 if、heredoc、仅 BOM。 */
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf" "printf 'ok'\n", "ok", 0);
+    cli(sh, stdin_imp, 1, "\xef\xbb\xbf" "printf 'imp'\n", "imp", 0);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf\r\nprintf 'crlf'\r\n", "crlf", 0);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf" "IFS= read -r x\nDATA\nprintf '%s' \"$x\"\n", "DATA", 0);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf" "if true; then\nprintf 'multi'\nfi\n", "multi", 0);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf" "IFS= read -r x <<'EOF'\n\xef\xbb\xbf" "body\nEOF\nprintf '%s' \"$x\"\n", "\xef\xbb\xbf" "body", 0);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf", "", 0);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf\n", "", 0);
+    /* 部分 BOM、双 BOM、非首行 BOM、空格后 BOM 必须保留原语义，不可吞掉。 */
+    int rc_ef = cli_code(sh, stdin_s, 2, "\xef" "printf bad\n", "");
+    CHECK(rc_ef == 126 || rc_ef == 127);
+    int rc_efbb = cli_code(sh, stdin_s, 2, "\xef\xbb" "printf bad\n", "");
+    CHECK(rc_efbb == 126 || rc_efbb == 127);
+    cli(sh, stdin_s, 2, "\xef\xbb\xbf\xef\xbb\xbf" "printf bad\n", "", 127);
+    cli(sh, stdin_s, 2, "printf 'a'\n\xef\xbb\xbf" "printf 'b'\n", "a", 127);
+    cli(sh, stdin_s, 2, " \xef\xbb\xbf" "printf 'sp'\n", "", 127);
+
+    /* -c 入口剥离首部单个 BOM；eval、命令替换、read 数据均保持字节透明。 */
+    const char *c_bom[] = {exe, "-c", "\xef\xbb\xbf" "printf 'from-c'"};
+    cli(sh, c_bom, 3, NULL, "from-c", 0);
+    const char *c_eval[] = {exe, "-c", "eval $'\\xef\\xbb\\xbfprintf ok'"};
+    cli(sh, c_eval, 3, NULL, "", 127);
+    const char *c_cmdsub[] = {exe, "-c", "printf '%s' \"$(\xef\xbb\xbf" "printf ok)\""};
+    cli(sh, c_cmdsub, 3, NULL, "", 0);
+    const char *c_cmdsub_rc[] = {exe, "-c", "x=$(\xef\xbb\xbf" "printf ok)"};
+    cli(sh, c_cmdsub_rc, 3, NULL, "", 127);
+    const char *c_read[] = {exe, "-c", "IFS= read -r x; printf '%s' \"$x\""};
+    cli(sh, c_read, 3, "\xef\xbb\xbf" "raw\n", "\xef\xbb\xbf" "raw", 0);
+
+    /* 脚本文件与 source / . 各自剥离文件首部单个 BOM。 */
+    CHECK(bw_sb_appendf(&script, "%s/bom.sh", full.data));
+    BwFd *fd = bw_fd_open_raw(full.data, "bom.sh", BW_OPEN_WRITE_TRUNC, NULL);
+    CHECK(fd);
+    const char *body = "\xef\xbb\xbf" "printf '%s' \"$1\"\r\n";
+    CHECK(bw_fd_write(fd, body, strlen(body), NULL) == (ptrdiff_t)strlen(body));
+    bw_fd_release(fd);
+    const char *run_file[] = {exe, script.data, "file-ok"};
+    cli(sh, run_file, 3, NULL, "file-ok", 0);
+    BwStrBuf src_cmd = {0};
+    CHECK(bw_sb_appendf(&src_cmd, "source '%s' src-ok", script.data));
+    const char *run_src[] = {exe, "-c", src_cmd.data};
+    cli(sh, run_src, 3, NULL, "src-ok", 0);
+    bw_sb_destroy(&src_cmd);
+
+    /* startup profile (.bash_profile) 在 --login 下剥离首部 BOM。 */
+    CHECK(bw_sb_appendf(&rc, "%s/.bash_profile", full.data));
+    fd = bw_fd_open_raw(full.data, ".bash_profile", BW_OPEN_WRITE_TRUNC, NULL);
+    CHECK(fd);
+    const char *profile = "\xef\xbb\xbf" "BOM_RC=loaded\n";
+    CHECK(bw_fd_write(fd, profile, strlen(profile), NULL) == (ptrdiff_t)strlen(profile));
+    bw_fd_release(fd);
+    cli_env(sh, "HOME", full.data);
+    const char *login_rc[] = {exe, "--login", "-c", "printf '%s' \"$BOM_RC\""};
+    cli(sh, login_rc, 4, NULL, "loaded", 0);
+
+    CHECK(bw_pal_unlink(full.data, "bom.sh", false, NULL));
+    CHECK(bw_pal_unlink(full.data, ".bash_profile", false, NULL));
+    CHECK(bw_pal_rmdir(bw_shell_cwd(sh), tmp.data, NULL));
+    bw_sb_destroy(&tmp);
+    bw_sb_destroy(&full);
+    bw_sb_destroy(&script);
+    bw_sb_destroy(&rc);
+    bw_shell_destroy(sh);
+}
 int main(int argc,char **argv)
 {
     CHECK(argc==3);
     tools_cli(argv[1]);
     history_cli(argv[1]);
+    bom_cli(argv[1]);
     BwShell *sh=bw_shell_create();CHECK(sh);
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
     size_t count=0;

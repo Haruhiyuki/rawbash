@@ -1,4 +1,5 @@
 #include "builtins/bw_builtin_internal.h"
+#include "base/bw_utf8.h"
 #include "runtime/bw_internal.h"
 static BwExecResult exit_return(BwShell *sh,int argc,const char *const *argv,BwFlowKind flow)
 {
@@ -64,7 +65,8 @@ BI(source)
     }
     if(!fd) fd=bw_fd_open(bw_shell_cwd(sh),file,BW_OPEN_READ,NULL);
     bool ok=fd&&bw_bi_read_all(fd,&src);bw_fd_release(fd);
-    BwExecResult r=ok?bw_shell_source(sh,str(&src),src.len,file,argv+i,(size_t)(argc-i)):
+    size_t skip=ok?bw_utf8_bom_size(str(&src),src.len):0;
+    BwExecResult r=ok?bw_shell_source(sh,str(&src)+skip,src.len-skip,file,argv+i,(size_t)(argc-i)):
         err(sh,file,"cannot read script",1);
     bw_sb_destroy(&path);bw_sb_destroy(&src);return r;
 }
