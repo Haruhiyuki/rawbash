@@ -139,20 +139,26 @@ static HANDLE open_capture(const wchar_t *name, SECURITY_ATTRIBUTES *sa)
 }
 
 /* 仅为本次启动创建可继承标准流，明确限制继承清单。 */
-static HANDLE start_shell_input(const wchar_t *script, const wchar_t *option, HANDLE input)
+static HANDLE start_shell_input(const wchar_t *script, const wchar_t *option, HANDLE input,
+                                const wchar_t *raw, HANDLE output)
 {
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     HANDLE handles[3] = {
         input ? INVALID_HANDLE_VALUE : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                     &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL),
-        open_capture(L"stdout.bin", &sa),
-        open_capture(L"stderr.bin", &sa)
+        output ? NULL : open_capture(L"stdout.bin", &sa),
+        output ? NULL : open_capture(L"stderr.bin", &sa)
     };
     STARTUPINFOEXW si = {0};
     PROCESS_INFORMATION pi = {0};
     SIZE_T size = 0;
     int initialized = 0;
-    wchar_t *command = make_command(script, option);
+    wchar_t *command = raw ? _wcsdup(raw) : make_command(script, option);
+    if (output) {
+        for (int i = 1; i <= 2; ++i)
+            if (!DuplicateHandle(GetCurrentProcess(), output, GetCurrentProcess(), &handles[i],
+                                 0, TRUE, DUPLICATE_SAME_ACCESS)) goto done;
+    }
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     if (input && !DuplicateHandle(GetCurrentProcess(), input, GetCurrentProcess(), &handles[0],
@@ -185,7 +191,7 @@ done:
 
 static HANDLE start_shell(const wchar_t *script, const wchar_t *option)
 {
-    return start_shell_input(script, option, NULL);
+    return start_shell_input(script, option, NULL, NULL, NULL);
 }
 
 static int wait_shell(HANDLE process, DWORD limit, DWORD *status)
@@ -210,7 +216,7 @@ static void test_stream_continuation(void)
     const char last[] = "b\nE\necho \"$x\"\n";
     DWORD wrote = 0;
     int ok = CreatePipe(&reader, &writer, NULL, 0);
-    HANDLE process = ok ? start_shell_input(NULL, L"-s", reader) : NULL;
+    HANDLE process = ok ? start_shell_input(NULL, L"-s", reader, NULL, NULL) : NULL;
     close_handle(reader);
     ok = process && WriteFile(writer, first, sizeof(first)-1, &wrote, NULL) && wrote == sizeof(first)-1;
     for (int i = 0; ok && i < 200; ++i) {
@@ -529,6 +535,116 @@ static void test_job(void)
     }
     close_handle(grandchild);
     close_handle(shell);
+}
+
+static HANDLE process_from_pid(const char *text)
+{
+    char *end;
+    unsigned long pid = strtoul(text, &end, 10);
+    if (!pid || strcmp(end, "\n")) return NULL;
+    return OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+}
+
+static void stop_probe(HANDLE h)
+{
+    if (h && WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(h, 1);
+        report("launch cleanup", WaitForSingleObject(h, 3000) == WAIT_OBJECT_0);
+    }
+    close_handle(h);
+}
+
+static HANDLE launch_probe(const wchar_t *options, const wchar_t *args, DWORD expected)
+{
+    wchar_t cmd[2048];
+    HANDLE reader = NULL, writer = NULL, child = NULL;
+    DWORD status = 0, available = 0, got = 0;
+    char line[256] = {0};
+    int ok = swprintf(cmd, COUNT(cmd), L"bash --launch %ls -- \"%ls\" %ls",
+                      options, probe_path, args) > 0 && CreatePipe(&reader, &writer, NULL, 0);
+    HANDLE shell = ok ? start_shell_input(NULL, NULL, NULL, cmd, writer) : NULL;
+    close_handle(writer);
+    ok = shell && wait_shell(shell, 4000, &status) && status == expected;
+    close_handle(shell);
+    if (reader && PeekNamedPipe(reader, NULL, 0, NULL, &available, NULL) && available &&
+        ReadFile(reader, line, sizeof(line)-1, &got, NULL) && !expected)
+        child = process_from_pid(line);
+    /* The child is still running. No inherited writer may keep capture open. */
+    int eof = reader && !PeekNamedPipe(reader, NULL, 0, NULL, NULL, NULL) &&
+              GetLastError() == ERROR_BROKEN_PIPE;
+    report("launch status, PID/diagnostic and pipe EOF", ok && got && eof &&
+           (expected || child || !wcsncmp(args, L"--spawn-grandchild", 18)));
+    close_handle(reader);
+    return child;
+}
+
+static HANDLE wait_pid_file(const wchar_t *name, int *already_exited)
+{
+    Bytes bytes;
+    for (int i = 0; i < 400; ++i) {
+        if (read_bytes(name, &bytes) && bytes.length && bytes.bytes[bytes.length-1] == '\n') {
+            SetLastError(ERROR_SUCCESS);
+            HANDLE h = process_from_pid(bytes.bytes);
+            if (already_exited && !h && GetLastError() == ERROR_INVALID_PARAMETER)
+                *already_exited = 1;
+            return h;
+        }
+        Sleep(10);
+    }
+    return NULL;
+}
+
+static void test_launch(void)
+{
+    HANDLE child = launch_probe(L"", L"--sleep-ms 15000", 0);
+    report("launch survives shell", child && WaitForSingleObject(child, 100) == WAIT_TIMEOUT);
+    stop_probe(child);
+
+    child = launch_probe(L"", L"--spawn-grandchild-and-exit 15000 launch.pid", 0);
+    HANDLE grand = wait_pid_file(L"launch.pid", NULL);
+    report("launch survives launcher", (!child || WaitForSingleObject(child, 3000) == WAIT_OBJECT_0) &&
+           grand && WaitForSingleObject(grand, 100) == WAIT_TIMEOUT);
+    stop_probe(child);
+    stop_probe(grand);
+    wchar_t path[MAX_PATH];
+    if (path_for(path, L"launch.pid")) DeleteFileW(path);
+
+    if (!path_for(path, L"launch dir") || !CreateDirectoryW(path, NULL)) {
+        report("launch directory", 0);
+        return;
+    }
+    child = launch_probe(L"--cwd=\"launch dir\" --log probe.log",
+                         L"--launch-report \"中文 arg\" --log -c", 0);
+    Bytes bytes;
+    int logged = 0;
+    char cwd[MAX_PATH * 4];
+    int converted = WideCharToMultiByte(CP_UTF8, 0, path, -1, cwd, sizeof(cwd), NULL, NULL);
+    for (int i = 0; child && i < 300; ++i) {
+        if (read_bytes(L"launch dir\\probe.log", &bytes) && strstr(bytes.bytes, "launch-stderr")) {
+            logged = converted && strstr(bytes.bytes, cwd) && strstr(bytes.bytes, "ARG_TEXT[0]=中文 arg\n") &&
+                     strstr(bytes.bytes, "ARG_TEXT[1]=--log\n") && strstr(bytes.bytes, "ARG_TEXT[2]=-c\n");
+            break;
+        }
+        Sleep(10);
+    }
+    report("launch cwd, log, argv", logged);
+    stop_probe(child);
+    wchar_t log[MAX_PATH];
+    if (path_for(log, L"launch dir\\probe.log")) DeleteFileW(log);
+    RemoveDirectoryW(path);
+    stop_probe(launch_probe(L"-- missing-launch-command-381", L"", 127));
+    stop_probe(launch_probe(L"-i", L"", 2));
+
+    HANDLE outer = start_shell(L"BASH=$BW_TEST_BASH; \"$BASH\" --launch -- \"$BW_TEST_PROBE\" --sleep-ms 30000; "
+                               L"\"$BW_TEST_PROBE\" --sleep-ms 15000", NULL);
+    /* The outer shell may close its per-command job before we open the PID. */
+    int exited = 0;
+    child = outer ? wait_pid_file(L"stdout.bin", &exited) : NULL;
+    int killed = outer && TerminateProcess(outer, 1);
+    report("outer job owns nested launch", killed && WaitForSingleObject(outer, 3000) == WAIT_OBJECT_0 &&
+           (exited || (child && WaitForSingleObject(child, 3000) == WAIT_OBJECT_0)));
+    stop_probe(child);
+    close_handle(outer);
 }
 
 static void test_pipeline(void)
@@ -1333,7 +1449,8 @@ static int setup(void)
     wcscpy(workspace, unique);
     wcscat(workspace, suffix);
     if (!CreateDirectoryW(workspace, NULL)) return 0;
-    int ok = SetEnvironmentVariableW(L"BW_TEST_PROBE", probe_path) &&
+    int ok = SetEnvironmentVariableW(L"BW_TEST_BASH", bash_path) &&
+             SetEnvironmentVariableW(L"BW_TEST_PROBE", probe_path) &&
              SetEnvironmentVariableW(L"BW_TEST_TOOLS", bwtools_path) &&
              SetEnvironmentVariableW(L"HOME", workspace) &&
              SetEnvironmentVariableW(L"PS1", L"test> ");
@@ -1399,6 +1516,7 @@ int main(void)
     test_batch();
     test_shebang_pathext();
     test_job();
+    test_launch();
     test_pipeline();
     test_conpty();
     test_bwtools();

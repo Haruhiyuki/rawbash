@@ -29,7 +29,9 @@ Scripts starting with `#!` (strictly at byte 0; a leading UTF-8 BOM is not treat
 
 ## Process trees
 
-Each top-level shell creates a Job Object with `KILL_ON_JOB_CLOSE` and breakaway disabled. Children are added at creation time through `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so there's no window where a process exists outside the job. When the shell exits — normally or not — the job handle closes and every descendant goes with it.
+Each ordinary top-level shell creates a Job Object with `KILL_ON_JOB_CLOSE` and breakaway disabled. Children are added at creation time through `PROC_THREAD_ATTRIBUTE_JOB_LIST`, so there's no window where a process exists outside the job. When the shell exits — normally or not — the job handle closes and every descendant goes with it.
+
+For persistent apps, invoke `rawbash --launch [--cwd DIR] [--log FILE] -- PROGRAM [ARG ...]` directly. Only this entry point requests a separate temporary job, attached atomically with kill-on-close enabled and no breakaway. After process creation with `CREATE_NO_WINDOW`, rawbash closes the inherited handle copies and thread handle, then queries the limits and clears only kill-on-close. Failure terminates the job. Success releases the job and process handles and prints the PID. Any enclosing job still applies, including an ordinary shell’s task job, which may close as soon as the nested command returns.
 
 ## File descriptors and handle inheritance
 

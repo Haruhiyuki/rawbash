@@ -618,16 +618,37 @@ static int bw_main_utf8(int argc,char **argv)
     BwConsole *console=bw_console_init(bw_shell_get_cancel_token(sh));
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
     const char *cmd=NULL,*file=NULL;bool stdin_mode=false,login=false,norc=false,noprofile=false;int i=1,status=0;
+    bool launch = false, script_option = false;
+    const char *cwd = NULL, *log = NULL;
     ToolsPrecedence precedence = TOOLS_UNSPECIFIED;
     for(;i<argc;++i) {
         const char *p=argv[i];
         if(!strcmp(p,"--")) {++i;break;}
+        if (!strcmp(p, "--launch")) {
+            if (launch || script_option) goto invalid_launch;
+            launch = true;
+            continue;
+        }
+        if (launch && (!strcmp(p, "--cwd") || !strncmp(p, "--cwd=", 6) ||
+                       !strcmp(p, "--log") || !strncmp(p, "--log=", 6))) {
+            const char **value = p[2] == 'c' ? &cwd : &log;
+            if (p[5]) *value = p + 6;
+            else if (++i < argc) *value = argv[i];
+            else goto invalid_launch;
+            continue;
+        }
+        if (launch && strncmp(p, "--tools", 7)) {
+            if (*p == '-' || (*p == '+' && p[1])) goto invalid_launch;
+            break;
+        }
         if(!strcmp(p,"--version")) {bw_ctx_printf_fd(sh,1,"GNU bash, version 5.2 (rawbash " RAWBASH_VERSION ")\n");goto done;}
         if(!strcmp(p,"--help")) {
             bw_ctx_printf_fd(sh,1,
                 "GNU bash, version 5.2 (rawbash " RAWBASH_VERSION ")\n"
                 "Usage:\tbash [option ...] [script-file [arg ...]]\n"
                 "\tbash [option ...] -c command_string [command_name [arg ...]]\n"
+                "\trawbash --launch [--cwd DIR] [--log FILE] [--] PROGRAM [ARG ...]\n"
+                "\tStart independently and print PID. Outer Windows jobs still apply.\n"
                 "Options:\n"
                 "\t-e -u -x -f -C -i -s -l -o option +o option\n"
                 "\t--login --norc --noprofile --version --help --\n"
@@ -646,6 +667,8 @@ static int bw_main_utf8(int argc,char **argv)
             }
             continue;
         }
+        if (launch) goto invalid_launch;
+        script_option = true;
         if(!strcmp(p,"--login")) {login=true;continue;}
         if(!strcmp(p,"--norc")) {norc=true;continue;}
         if(!strcmp(p,"--noprofile")) {noprofile=true;continue;}
@@ -666,7 +689,9 @@ static int bw_main_utf8(int argc,char **argv)
             if(!bw_builtin_set_short(sh,*p,enable)) goto invalid;
         }
     }
-    if(cmd) {
+    if (launch) {
+        if (i == argc || !*argv[i]) goto invalid_launch;
+    } else if(cmd) {
         if(i==argc) goto invalid;
         cmd=argv[i++];
     } else if(!stdin_mode&&i<argc) file=argv[i++];
@@ -678,6 +703,12 @@ static int bw_main_utf8(int argc,char **argv)
     if (precedence == TOOLS_UNSPECIFIED) precedence = TOOLS_BEFORE_SYSTEM32;
 #endif
     apply_tools_precedence(sh, precedence);
+    if (launch) {
+        uint32_t pid = 0;
+        status = bw_shell_launch_detached(sh, cwd, log, (const char *const *)(argv + i),
+                                          (size_t)(argc - i), &pid);
+        goto done;
+    }
     bool interactive_loop=!cmd&&!file&&(bw_shell_opts(sh)->interactive||
         (bw_fd_is_tty(bw_ctx_get_fd(sh,0))&&bw_fd_is_tty(bw_ctx_get_fd(sh,2))));
     if(interactive_loop) bw_shell_opts(sh)->interactive=true;
@@ -708,6 +739,11 @@ static int bw_main_utf8(int argc,char **argv)
 exit_trap:
     bw_shell_set_last_status(sh,status);bw_shell_run_exit_trap(sh);
     status=bw_shell_last_status(sh);goto done;
+invalid_launch:
+    bw_ctx_printf_fd(sh, 2, "bash: --launch requires PROGRAM and accepts no shell options\n"
+                     "usage: rawbash --launch [--cwd DIR] [--log FILE] [--] PROGRAM [ARG ...]\n");
+    status = 2;
+    goto done;
 invalid:
     bw_ctx_printf_fd(sh,2,"bash: invalid option or missing option argument\n");status=2;
 done:

@@ -153,13 +153,43 @@ static void suggest_command(BwShell *sh, const char *word, const char *path, con
         bw_ctx_printf_fd(sh,2,"?\n");
     }
 }
+typedef struct {
+    const char *cwd;
+    BwFd *input, *output;
+    uint32_t *pid;
+    BwLaunchPublishFn publish;
+    void *publish_ctx;
+} Launch;
+
+static bool publish_launch_pid(uint32_t pid, void *ud)
+{
+    BwShell *sh = ud;
+    char buf[32];
+    int len = snprintf(buf, sizeof(buf), "%lu\n", (unsigned long)pid);
+    return len > 0 && (size_t)len < sizeof(buf) &&
+        bw_ctx_write_fd(sh, 1, buf, (size_t)len) == (ptrdiff_t)len;
+}
+
 static BwExecResult spawn_external(BwShell *sh, const char *exe_path, const char *const *argv,
-                                   size_t argc, const BwEnvKV *extra, size_t n, BwExeKind kind)
+                                   size_t argc, const BwEnvKV *extra, size_t n, BwExeKind kind, const Launch *launch)
 {
     BwExecResult r = bw_result(126);
     int err = 0;
     BwEnvKV *env = NULL; size_t count = 0;
     if (bw_var_iter_exports(sh, extra, n, &env, &count)) {
+        if (launch) {
+            BwSpawnOpts opts = {exe_path, argv, argc, launch->cwd, env, count,
+                                launch->input, launch->output, launch->output, NULL, kind == BW_EXE_BATCH};
+            bool unsafe = false;
+            bool started = bw_pal_launch_detached(&opts, launch->publish, launch->publish_ctx,
+                                                  launch->pid, &err, &unsafe);
+            free(env);
+            if (started) return bw_result(0);
+            bw_ctx_printf_fd(sh, 2, "bash: --launch: %s: %s\n", argv[0], unsafe ?
+                "unsafe batch argument or path for cmd.exe" : strerror(err ? err : EIO));
+            return bw_result(unsafe || err == EACCES || err == EPERM || err == EISDIR || err == ENOEXEC ?
+                             126 : err == ENOENT ? 127 : 1);
+        }
         BwFd *streams[3] = {0}; bool ok = true;
         for (int i = 0; i < 3; ++i) {
             streams[i] = sh->fds[i] ? bw_fd_retain(sh->fds[i]) : closed_stream(i);
@@ -184,6 +214,9 @@ static BwExecResult spawn_external(BwShell *sh, const char *exe_path, const char
             bw_pal_proc_destroy(proc);
         } else bw_ctx_printf_fd(sh, 2, "bash: %s: %s\n", argv[0], unsafe_batch ?
             "batch path or argument contains characters unsafe for cmd.exe" : strerror(err?err:EIO));
+    } else if (launch) {
+        bw_ctx_printf_fd(sh, 2, "bash: --launch: cannot export environment\n");
+        return bw_result(1);
     }
     return r;
 }
@@ -206,7 +239,7 @@ static bool env_utility(const char *name)
 }
 #endif
 static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
-                             const BwEnvKV *extra, size_t n, unsigned depth)
+                             const BwEnvKV *extra, size_t n, unsigned depth, const Launch *launch)
 {
     if (!argc) return bw_result(0);
     if (depth > 8) {
@@ -217,15 +250,18 @@ static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
     const char *path = env_override(sh, "PATH", extra, n, &path_owned);
     const char *ext = env_override(sh, "PATHEXT", extra, n, &ext_owned);
     BwStrBuf exe = {0}, interp = {0}, arg = {0}; int err = 0;
-    BwExeKind kind = bw_pal_find_exe(sh->cwd, argv[0], path, ext, &exe, &interp, &arg, &err);
+    const char *cwd = launch ? launch->cwd : sh->cwd;
+    BwExeKind kind = bw_pal_find_exe(cwd, argv[0], path, ext, &exe, &interp, &arg, &err);
     BwExecResult r = bw_result(126);
     if (kind == BW_EXE_NONE) {
         r.status = err == ENOENT && depth == 0 ? 127 : 126;
+        if (launch && err != ENOENT && err != EACCES && err != EISDIR &&
+            err != ENOEXEC && err != EPERM && err != ENOTDIR) r.status = 1;
         bool explicit_path=strpbrk(argv[0],"/\\:")!=NULL;
         BwStat st;
         const char *message=r.status==127 && !explicit_path ? "command not found" : strerror(err?err:EACCES);
         if (depth && err == ENOENT) message = "shebang interpreter not found";
-        if (explicit_path && r.status==126 && bw_pal_stat(sh->cwd,argv[0],true,&st) && st.is_dir)
+        if (explicit_path && r.status==126 && bw_pal_stat(cwd,argv[0],true,&st) && st.is_dir)
             message="Is a directory";
         bw_ctx_printf_fd(sh,2,"bash: %s: %s\n",argv[0],message);
         if (r.status==127 && sh->opts.interactive && !sh->subshell_depth && depth==0) suggest_command(sh,argv[0],path,ext);
@@ -262,10 +298,10 @@ static BwExecResult external(BwShell *sh, const char *const *argv, size_t argc,
                 args[i++] = exe.data;
                 for (size_t j = 1; j < argc; ++j) args[i++] = argv[j];
 #ifdef _WIN32
-                if (self) r = spawn_external(sh, program, args, i, extra, n, BW_EXE_NATIVE);
+                if (self) r = spawn_external(sh, program, args, i, extra, n, BW_EXE_NATIVE, launch);
                 else
 #endif
-                    r = external(sh, args, i, extra, n, depth + 1);
+                    r = external(sh, args, i, extra, n, depth + 1, launch);
                 free(args);
             }
 #ifdef _WIN32
@@ -274,14 +310,48 @@ shebang_done:
 #endif
         }
     } else {
-        r = spawn_external(sh, exe.data, argv, argc, extra, n, kind);
+        r = spawn_external(sh, exe.data, argv, argc, extra, n, kind, launch);
     }
     free(path_owned); free(ext_owned);
     bw_sb_destroy(&exe); bw_sb_destroy(&interp); bw_sb_destroy(&arg); return r;
 }
 BwExecResult bw_shell_exec_external(BwShell *sh, const char *const *argv, size_t argc, const BwEnvKV *extra, size_t n)
 {
-    return external(sh, argv, argc, extra, n, 0);
+    return external(sh, argv, argc, extra, n, 0, NULL);
+}
+
+int bw_shell_launch_detached(BwShell *sh, const char *cwd_opt, const char *log_opt,
+                             const char *const *argv, size_t argc, uint32_t *out_pid)
+{
+    BwStrBuf cwd = {0};
+    BwStat st;
+    int status = 1, err = 0;
+    Launch launch = {NULL, NULL, NULL, out_pid, publish_launch_pid, sh};
+    const char *dir = cwd_opt ? cwd_opt : sh->cwd;
+    if (!argc || !argv || !out_pid) return 2;
+    if (!*dir || !bw_pal_resolve_path(sh->cwd, dir, &cwd) ||
+        !bw_pal_stat(sh->cwd, cwd.data, true, &st) || !st.is_dir) {
+        bw_ctx_printf_fd(sh, 2, "bash: --launch: invalid --cwd: %s\n", dir);
+        goto done;
+    }
+    launch.cwd = cwd.data;
+    launch.input = bw_fd_open(launch.cwd, "/dev/null", BW_OPEN_READ, &err);
+    if (launch.input)
+        launch.output = log_opt
+            ? bw_fd_open_raw(launch.cwd, log_opt, BW_OPEN_WRITE_APPEND, &err)
+            : bw_fd_open(launch.cwd, "/dev/null", BW_OPEN_WRITE_TRUNC, &err);
+    if (!launch.output) {
+        bw_ctx_printf_fd(sh, 2, "bash: --launch: %s: %s\n",
+                         launch.input && log_opt ? log_opt : "/dev/null", strerror(err ? err : EIO));
+        goto done;
+    }
+    BwEnvKV pwd = {"PWD", 3, launch.cwd, cwd.len};
+    status = external(sh, argv, argc, &pwd, 1, 0, &launch).status;
+done:
+    bw_fd_release(launch.input);
+    bw_fd_release(launch.output);
+    bw_sb_destroy(&cwd);
+    return status;
 }
 /* 只从未引用的字面片段识别下标和赋值运算符。 */
 static bool array_key(const BwWord *w, size_t *part, size_t *end, size_t *op_len)

@@ -44,7 +44,7 @@ Bash on Windows usually means either emulating a POSIX system (Git Bash, MSYS2, 
 
 - **Arguments are left alone.** `/F`, `/c`, and `/api/v1` reach programs exactly as you typed them. There is no `/c/Users/...` mount table to translate through.
 - **Windows tools and POSIX scripts both just work.** `npm`, `npx`, and other CLIs resolve to their `.cmd`/`.exe` wrappers. Scripts starting with `#!/bin/sh`, `#!/bin/bash`, or `#!/usr/bin/env node` run directly, without falling through to WSL.
-- **No orphaned processes.** Everything the shell starts runs inside a Job Object, so exiting the shell or hitting a timeout takes down the whole process tree.
+- **No orphaned processes.** By default, every process the shell starts runs inside a Job Object, so exiting the shell or hitting a timeout takes down the whole process tree.
 - **UTF-8 and binary-safe I/O.** Pipes and redirections use raw handles. Output is never mangled by code pages or CRT text mode.
 - **Small, fast, self-contained.** Both binaries depend only on system DLLs (`KERNEL32`, `ADVAPI32`, and the UCRT). Startup takes about 7 ms (see [Benchmarks](#benchmarks)).
 
@@ -108,6 +108,12 @@ const res = await exec('find src -name "*.ts" | sort', {
 ### About `--tools-first`
 
 The installer appends `tools` to your Windows User `PATH`. Inside rawbash, the SDK and MCP, the default `before-system32` places those utilities just before `System32`. POSIX `find`, `sort` and `timeout` take priority over Windows versions while earlier entries keep their order. `--tools-first` remains a compatibility alias for this default. Use `rawbash --tools=off -c 'type -P find'` to keep the inherited order or set `RAWBASH_TOOLS_PRECEDENCE=off` for native rawbash and MCP.
+
+## Keeping a Windows app running
+
+For a GUI or long-running service, run `rawbash --launch [--cwd DIR] [--log FILE] -- PROGRAM [ARG ...]` directly from PowerShell. For example, `rawbash --launch -- notepad.exe "notes.txt"` prints the PID and returns immediately. Input is closed to user interaction and output is discarded unless you supply an append log. Arrange shutdown yourself.
+
+Ordinary shell commands, SDK and MCP calls clean up their process trees. Neither `&` nor `nohup` nor redirection changes that. A nested launch remains subject to the outer Windows job.
 
 ## Benchmarks
 

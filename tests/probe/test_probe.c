@@ -293,7 +293,7 @@ static int publish_pid(FILE *file, unsigned long pid)
 
 #ifdef _WIN32
 static int spawn_grandchild(const char *self, const char *milliseconds,
-                            const char *pid_file)
+                            const char *pid_file, int exit_now)
 {
     (void)self;
     wchar_t *path = to_wide(pid_file);
@@ -355,6 +355,7 @@ static int spawn_grandchild(const char *self, const char *milliseconds,
     CloseHandle(process.hThread);
 
     int result = publish_pid(file, (unsigned long)process.dwProcessId);
+    if (!result && exit_now) { CloseHandle(process.hProcess); return 0; }
     if (result != 0) {
         TerminateProcess(process.hProcess, 1);
     }
@@ -371,7 +372,7 @@ static int spawn_grandchild(const char *self, const char *milliseconds,
 }
 #else
 static int spawn_grandchild(const char *self, const char *milliseconds,
-                            const char *pid_file)
+                            const char *pid_file, int exit_now)
 {
     FILE *file = fopen(pid_file, "wb");
     if (file == NULL) {
@@ -390,6 +391,7 @@ static int spawn_grandchild(const char *self, const char *milliseconds,
         _exit(127);
     }
     int result = publish_pid(file, (unsigned long)pid);
+    if (!result && exit_now) return 0;
     if (result != 0) {
         kill(pid, SIGTERM);
     }
@@ -436,7 +438,13 @@ static int run_probe(int argc, char **argv)
         return fail("无法设置二进制输出模式");
     }
     int result;
-    if (strcmp(mode, "--dump-args") == 0) {
+    if (strcmp(mode, "--launch-report") == 0) {
+        if (getchar() != EOF || ferror(stdin) || dump_cwd() || dump_args(argc - 2, argv + 2)) return 1;
+        fflush(stdout);
+        fprintf(stderr, "launch-stderr\n");
+        fflush(stderr);
+        return sleep_ms(15000);
+    } else if (strcmp(mode, "--dump-args") == 0) {
         result = dump_args(argc - 2, argv + 2);
     } else if (strcmp(mode, "--dump-env") == 0) {
         result = 0;
@@ -451,9 +459,10 @@ static int run_probe(int argc, char **argv)
                parse_number(argv[2], UINT64_MAX, &number) &&
                parse_number(argv[3], 255, &byte)) {
         result = write_bytes(number, (unsigned char)byte);
-    } else if (strcmp(mode, "--spawn-grandchild") == 0 && argc == 4 &&
+    } else if ((strcmp(mode, "--spawn-grandchild") == 0 ||
+                strcmp(mode, "--spawn-grandchild-and-exit") == 0) && argc == 4 &&
                parse_number(argv[2], UINT32_MAX - 1, &number)) {
-        result = spawn_grandchild(argv[0], argv[2], argv[3]);
+        result = spawn_grandchild(argv[0], argv[2], argv[3], strcmp(mode, "--spawn-grandchild-and-exit") == 0);
     } else {
         return fail("未知子命令或参数无效");
     }

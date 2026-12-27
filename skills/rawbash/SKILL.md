@@ -44,34 +44,34 @@ printf '%s\n' "$name"
 
 ## Critical Rules (Unlike Git Bash / MSYS2)
 
-1. **Zero path rewriting & Windows path quoting:**
+1. **Windows process lifetime.** Ordinary rawbash, SDK and MCP commands use Job Objects with `KILL_ON_JOB_CLOSE`. GUI apps and services die when the job closes. Backgrounding with `&`, using `nohup` or redirecting output cannot prevent cleanup.
+   - For a GUI or service explicitly intended to survive, invoke `rawbash --launch [--cwd DIR] [--log FILE] -- <program> [args...]` or PowerShell `Start-Process` directly outside the managed command. Nested launches remain in the outer job.
+   - Record the returned PID and plan shutdown. Never use persistent launch to bypass agent timeouts. Keep temporary servers within one shell invocation.
+2. **Zero path rewriting & Windows path quoting:**
    - **Never use `/c/Users/...`** (Git Bash mount paths do not exist; `/c/...` resolves to `<current-drive>:\c\...`).
    - Use relative paths (`src/app.ts`) or native Windows paths. For hand-typed drive paths, prefer forward slashes (`C:/Users/...`) or single-quoted backslashes (`'C:\Users\...'`) so Bash does not treat `\` as an escape character.
    - Passing path values through variables works safely as-is (`p=$(mktemp) || exit 1; cat "$p"` — expanded backslashes are not re-parsed as Bash escapes). When printing a path to paste back as Bash source, format it with `printf '%q\n' "$p"`.
    - Flags and slash arguments (`/F`, `/c`, `/api/v1`) are passed untouched to external executables.
-2. **Temporary files (do not hardcode `/tmp/...`):**
+3. **Temporary files (do not hardcode `/tmp/...`):**
    - `/tmp` is not virtualized (it resolves to `<current-drive>:\tmp`). Always create temporary files/directories via `mktemp` or `"${TMPDIR:?}"`:
      - `d=$(mktemp -d) || exit 1` then use `"$d/out.txt"`;
      - or `d=$(mktemp -d -p "${TMPDIR:?}") || exit 1` (`rawbash` initializes and exports `TMPDIR` from `TEMP`/`TMP`, and `bwtools mktemp` honors `TMPDIR`).
-3. **Device paths (`/dev/null`, `/dev/std*`, `/dev/fd/N`):**
+4. **Device paths (`/dev/null`, `/dev/std*`, `/dev/fd/N`):**
    - Shell **redirections** support `/dev/null` (maps to `NUL`), `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, and `/dev/fd/N` (duplicates the shell's current virtual descriptor, e.g. `>/dev/null 2>&1`, `echo err >/dev/stderr`, `exec 3>out; cmd >/dev/fd/3`).
    - Ordinary command **file operands** (such as `cat /dev/null`, `diff /dev/null a.txt`, `tee /dev/stderr`) are **not** virtualized. Use Shell redirections instead:
      - Empty input: `cat </dev/null`, `grep x - </dev/null`, `diff -u - a.txt </dev/null`;
      - Stderr only: `>&2`; both stdout and stderr: `producer | tee >(cat >&2)`.
-4. **`PATH` separator is `;` (not `:`):**
+5. **`PATH` separator is `;` (not `:`):**
    - Append or prepend directories with `;`, avoiding empty segments when `PATH` is unset:
      - `export PATH="$PWD/bin${PATH:+;$PATH}"`
      - Cross-platform scripts: `case $OSTYPE in mswin) sep=';' ;; *) sep=':' ;; esac; export PATH="$PWD/bin${PATH:+$sep$PATH}"`
-5. **Tool precedence (`--tools-first`):**
+6. **Tool precedence (`--tools-first`):**
    - Native rawbash, SDK and MCP default to `before-system32`. POSIX `find`, `sort` and `timeout` win over System32 while earlier PATH entries keep priority.
    - `--tools-first` explicitly selects the default. Use `rawbash --tools=off` or MCP `--tools-precedence off` to preserve inherited order. Both accept `RAWBASH_TOOLS_PRECEDENCE=off`.
    - Every `bwtools` utility supports `--help` and standard exit codes.
-6. **CRLF from Windows CLI tools:**
+7. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).
    - When capturing output from native Windows tools (`where`, `cmd`, `powershell`) in `$(...)` or `read`, enable `shopt -s igncr` at the top of the script.
-7. **Process-tree cleanup (Job Object):**
-   - Background jobs (`server &`, `jobs`, `kill -0`, `wait`) work inside a single `rawbash -c` invocation.
-   - Because `rawbash` attaches all descendants to a Windows Job Object with `KILL_ON_JOB_CLOSE`, every child process is automatically terminated when `rawbash` exits. Do not expect background daemons to survive after `rawbash` finishes.
 8. **`.bat` / `.cmd` safety boundary & POSIX shebang scripts:**
    - Bare commands (`npm`, `npx`, global CLIs) prefer sibling Windows `PATHEXT` entries (`.exe`/`.cmd`) over extensionless POSIX shims in the same directory; standalone scripts (`./build.sh`, git hooks) with `#!/bin/sh`, `#!/bin/bash`, or `#!/usr/bin/env <prog>` (single program name, e.g. `bash`, `node`, `python3`) run directly.
    - Batch paths with parentheses (such as `C:\Program Files (x86)\...`) are allowed.

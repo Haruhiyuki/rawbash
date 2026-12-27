@@ -100,6 +100,8 @@ bool bw_shell_can_return(const BwShell *);
 void bw_shell_preserve_fds(BwShell *);
 BwExecResult bw_shell_eval(BwShell *, const char *, size_t, const char *);
 BwExecResult bw_shell_exec_node(BwShell *, const BwNode *, bool);
+int bw_shell_launch_detached(BwShell *sh, const char *cwd_opt, const char *log_opt,
+                             const char *const *argv, size_t argc, uint32_t *out_pid);
 BwExecResult bw_shell_exec_external(BwShell *, const char *const *, size_t, const BwEnvKV *, size_t);
 void bw_shell_run_exit_trap(BwShell *);
 #endif

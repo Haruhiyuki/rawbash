@@ -426,7 +426,7 @@ static void free_env(char **env, size_t n)
     if (env) { for (size_t i = 0; i < n; i++) free(env[i]); free(env); }
 }
 
-BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
+static BwProc *spawn_process(const BwSpawnOpts *o, int *out_err, bool launch)
 {
     if (!o || !o->exe_path || !o->cwd || !o->argv || !o->argc ||
         o->argc >= SIZE_MAX/sizeof(char *) || o->env_count >= SIZE_MAX/sizeof(char *) ||
@@ -460,7 +460,7 @@ BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
     pid_t pid = fork();
     if (pid == 0) {
         close(p[0]);
-        if (setpgid(0, 0) || chdir(o->cwd)) goto child_fail;
+        if ((launch ? setsid() < 0 : setpgid(0, 0) != 0) || chdir(o->cwd)) goto child_fail;
         for (int i = 0; i < 3; i++) {
             if (fds[i] != i && dup2(fds[i], i) < 0) goto child_fail;
         }
@@ -487,6 +487,32 @@ child_fail:
     free(args); free_env(env, o->env_count); bw_sb_destroy(&exe); err(out_err, 0); return proc;
 fail:
     free(proc); free(args); free_env(env, o->env_count); bw_sb_destroy(&exe); err(out_err, e); return NULL;
+}
+
+BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
+{
+    return spawn_process(o, out_err, false);
+}
+
+bool bw_pal_launch_detached(const BwSpawnOpts *o, BwLaunchPublishFn publish, void *publish_ctx,
+                            uint32_t *out_pid, int *out_err, bool *unsafe_batch)
+{
+    if (unsafe_batch) *unsafe_batch = false;
+    if (!o || !out_pid || !o->fd_in || !o->fd_out || !o->fd_err) { err(out_err, EINVAL); return false; }
+    BwProc *p = spawn_process(o, out_err, true);
+    if (!p) return false;
+    if (publish && !publish((uint32_t)p->pid, publish_ctx)) {
+        kill(-p->pid, SIGKILL);
+        while (waitpid(p->pid, NULL, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_destroy(&p->lock);
+        free(p);
+        err(out_err, EPIPE);
+        return false;
+    }
+    *out_pid = (uint32_t)p->pid;
+    pthread_mutex_destroy(&p->lock);
+    free(p);
+    return true;
 }
 
 bool bw_pal_wait(BwProc *p, BwCancelToken *t, int *code, int *out_err)

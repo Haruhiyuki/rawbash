@@ -537,7 +537,7 @@ BwJob *bw_job_create(void)
 }
 void bw_job_destroy(BwJob *j) { if (j) { CloseHandle(j->h); free(j); } }
 
-BwProc *bw_pal_spawn_with_reason(const BwSpawnOpts *o, int *out_err, bool *unsafe_batch)
+static BwProc *spawn_process(const BwSpawnOpts *o, int *out_err, bool *unsafe_batch, bool launch)
 {
     if (unsafe_batch) *unsafe_batch = false;
     if (!o || !o->exe_path || !o->cwd || !o->argv || !o->argc) { err(out_err, EINVAL); return NULL; }
@@ -598,9 +598,10 @@ BwProc *bw_pal_spawn_with_reason(const BwSpawnOpts *o, int *out_err, bool *unsaf
     if (!attrs) goto done;
     if (!InitializeProcThreadAttributeList(attrs, 2, 0, &bytes)) { e = winerr(GetLastError()); goto done; }
     initialized = true;
-    HANDLE jobs[2] = {o->job ? o->job->h : p->task_job->h, p->task_job->h};
+    bool managed = !launch && o->job;
+    HANDLE jobs[2] = {managed ? o->job->h : p->task_job->h, p->task_job->h};
     if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, used*sizeof(HANDLE), NULL, NULL) ||
-        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, (o->job ? 2u : 1u)*sizeof(HANDLE), NULL, NULL)) {
+        !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, (managed ? 2u : 1u)*sizeof(HANDLE), NULL, NULL)) {
         e = winerr(GetLastError()); goto done;
     }
     STARTUPINFOEXW si = {0}; PROCESS_INFORMATION pi = {0};
@@ -609,7 +610,7 @@ BwProc *bw_pal_spawn_with_reason(const BwSpawnOpts *o, int *out_err, bool *unsaf
     si.StartupInfo.hStdInput = streams[0]; si.StartupInfo.hStdOutput = streams[1]; si.StartupInfo.hStdError = streams[2];
     si.lpAttributeList = attrs;
     BOOL started = CreateProcessW(exe, (wchar_t *)cmdline, NULL, NULL, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT, env, cwd, &si.StartupInfo, &pi);
+        EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|(launch ? CREATE_NO_WINDOW : 0), env, cwd, &si.StartupInfo, &pi);
     e = started ? 0 : winerr(GetLastError());
     /* 无论创建成败，立即关闭本次继承副本。 */
     for (unsigned int i = 0; i < used; i++) CloseHandle(inherited[i]);
@@ -622,6 +623,35 @@ done:
     if (!success && p) { bw_job_destroy(p->task_job); free(p); p = NULL; }
     err(out_err, e); return p;
 }
+BwProc *bw_pal_spawn_with_reason(const BwSpawnOpts *o, int *out_err, bool *unsafe_batch)
+{
+    return spawn_process(o, out_err, unsafe_batch, false);
+}
+
+bool bw_pal_launch_detached(const BwSpawnOpts *o, BwLaunchPublishFn publish, void *publish_ctx,
+                            uint32_t *out_pid, int *out_err, bool *unsafe_batch)
+{
+    if (!o || !out_pid || !o->fd_in || !o->fd_out || !o->fd_err) { err(out_err, EINVAL); return false; }
+    BwProc *p = spawn_process(o, out_err, unsafe_batch, true);
+    if (!p) return false;
+    /* Only this launch owns the temporary job. Keep kill-on-close until PID publication and commit succeed. */
+    HANDLE job = p->task_job->h;
+    bool published = !publish || publish(p->pid, publish_ctx);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = {0};
+    BOOL ok = published &&
+        QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL);
+    if (ok) {
+        info.BasicLimitInformation.LimitFlags &= ~(DWORD)JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        ok = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+    }
+    if (!ok) {
+        TerminateJobObject(job, 1);
+        err(out_err, published ? EIO : EPIPE);
+    } else *out_pid = p->pid;
+    bw_pal_proc_destroy(p);
+    return ok != FALSE;
+}
+
 BwProc *bw_pal_spawn(const BwSpawnOpts *o, int *out_err)
 {
     return bw_pal_spawn_with_reason(o, out_err, NULL);

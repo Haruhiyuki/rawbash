@@ -63,6 +63,9 @@ typedef struct {
 } BwSpawnOpts;
 
 typedef struct BwProc BwProc;
+typedef bool (*BwLaunchPublishFn)(uint32_t pid, void *userdata);
+bool bw_pal_launch_detached(const BwSpawnOpts *opts, BwLaunchPublishFn publish, void *publish_ctx,
+                            uint32_t *out_pid, int *out_err, bool *unsafe_batch);
 BwProc *bw_pal_spawn(const BwSpawnOpts *opts, int *out_err);
 #ifdef _WIN32
 /* 可选的逐次启动诊断，保留 errno 契约。 */

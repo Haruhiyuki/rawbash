@@ -1,5 +1,15 @@
 # Reference
 
+## Persistent launch
+
+```text
+rawbash --launch [--cwd DIR] [--log FILE] [--tools-first | --tools=MODE] [--] PROGRAM [ARG ...]
+```
+
+Run directly from PowerShell for a GUI or service. Outer Windows jobs still control descendants, including nested launches from ordinary shell, SDK or MCP commands. Shell flags are invalid. Options stop at PROGRAM and subsequent arguments pass through unchanged. Both `--cwd=DIR` and `--log=FILE` work. Relative program and log paths use the selected working directory. Standard input reads EOF. Output and errors go to NUL or append to FILE.
+
+Success prints the initial PID and exits 0 without waiting for readiness. A launcher may exit before its descendants. Arrange shutdown separately. Exit codes are 2 for usage, 127 for missing programs, 126 for denied execution, directories or unsafe batch arguments, and 1 for setup failures.
+
 ## Builtins
 
 `bash.exe` has 44 builtins. Run `help` or `help <name>` in the shell for usage.

@@ -46,7 +46,7 @@ npx @rawbash/cli uninstall   # 卸载，并清理 PATH
 
 - **参数原样传递。** `/F`、`/c`、`/api/v1` 写什么就传什么，没有 `/c/Users/...` 这种需要来回转换的挂载路径。
 - **Windows 命令和 POSIX 脚本都能直接跑。** `npm`、`npx` 等命令会正确找到对应的 `.cmd` 或 `.exe`；以 `#!/bin/sh`、`#!/bin/bash`、`#!/usr/bin/env node` 开头的脚本也能直接执行，不会被转给 WSL。
-- **不留孤儿进程。** Shell 启动的所有进程都在同一个 Job Object 里，Shell 退出或命令超时时，整棵进程树会一起结束。
+- **不留孤儿进程。** 默认情况下，Shell 启动的所有进程都在同一个 Job Object 里，Shell 退出或命令超时时，整棵进程树会一起结束。
 - **UTF-8 和二进制数据不会被改坏。** 管道和重定向直接使用原生句柄，不经过代码页转换，也不受 CRT 文本模式影响。
 - **小、快、无额外依赖。** 两个程序只依赖系统自带的 DLL（`KERNEL32`、`ADVAPI32` 和 UCRT），启动只需 7 毫秒左右（见[实测数据](#实测数据)）。
 
@@ -112,6 +112,12 @@ const res = await exec('find src -name "*.ts" | sort', {
 ### `--tools-first` 是什么
 
 安装器仍把 `tools` 追加到 Windows 用户 `PATH` 末尾。rawbash、SDK 和 MCP 默认采用 `before-system32`，在进程内把工具目录放到 `System32` 前面，让 POSIX 版 `find`、`sort`、`timeout` 优先于 Windows 同名程序，同时保留更靠前的目录顺序。`--tools-first` 仍可作为显式选择默认模式的兼容别名。用 `rawbash --tools=off -c 'type -P find'` 保留继承的顺序，或设置 `RAWBASH_TOOLS_PRECEDENCE=off` 关闭原生 rawbash 和 MCP 的自动调整。
+
+## 让 Windows 应用在命令结束后继续运行
+
+需要跨命令运行的 GUI 或常驻服务，请从 PowerShell 直接调用 `rawbash --launch [--cwd DIR] [--log FILE] -- PROGRAM [ARG ...]`。例如 `rawbash --launch -- notepad.exe "笔记.txt"` 会打印 PID 并立即返回。标准输入接到 NUL，输出默认丢弃，指定日志后追加写入。请自行安排停止服务。
+
+普通 Shell、SDK 和 MCP 仍会清理进程树。`&`、`nohup` 和重定向都无法绕过清理；嵌套调用 `--launch` 仍受外层 Job 管辖。
 
 ## 实测数据
 

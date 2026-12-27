@@ -349,6 +349,77 @@ static void bom_cli(const char *exe)
     bw_sb_destroy(&rc);
     bw_shell_destroy(sh);
 }
+static void launch_cli(BwShell *sh, const char *exe, const char *probe)
+{
+    const char *missing[] = {exe, "--launch"};
+    const char *mixed[] = {exe, "--launch", "-c", "true"};
+    const char *reverse[] = {exe, "-e", "--launch", probe};
+    const char *unknown[] = {exe, "--launch", "--", "rawbash-no-such-program-4732"};
+    const char *bad_dir[] = {exe, "--launch", "--cwd", probe, probe};
+    const char *bad_log[] = {exe, "--launch", "--log=.", probe};
+    cli(sh, missing, 2, NULL, "", 2);
+    cli(sh, mixed, 4, NULL, "", 2);
+    cli(sh, reverse, 4, NULL, "", 2);
+    cli(sh, unknown, 4, NULL, "", 127);
+    cli(sh, bad_dir, 5, NULL, "", 1);
+    cli(sh, bad_log, 4, NULL, "", 1);
+#ifdef _WIN32
+    /* Explicit --log paths are ordinary file operands, never virtualized to NUL. */
+    const char *devnull_log[] = {exe, "--launch", "--log=/dev/null", probe};
+    cli(sh, devnull_log, 4, NULL, "", 1);
+#endif
+    /* Broken stdout pipe must abort commit and fail rather than leaking an unreported process. */
+    {
+        BwFd *br, *bw;
+        CHECK(bw_fd_pipe(&br, &bw, NULL));
+        bw_fd_release(br);
+        const char *broken_args[] = {exe, "--launch", "--tools=off", "--", probe, "--sleep-ms", "15000"};
+        BwEnvKV *benv = NULL;
+        size_t bcount = 0;
+        CHECK(bw_var_iter_exports(sh, NULL, 0, &benv, &bcount));
+        BwSpawnOpts bopts = {exe, broken_args, 7, bw_shell_cwd(sh), benv, bcount, NULL, bw, NULL, NULL, false};
+        BwProc *bproc = bw_pal_spawn(&bopts, NULL);
+        free(benv);
+        bw_fd_release(bw);
+        int bcode = 0;
+        CHECK(bproc && bw_pal_wait(bproc, NULL, &bcode, NULL) && bcode == 1);
+        bw_pal_proc_destroy(bproc);
+    }
+
+    /* Keep the enclosing task job open until the probe finishes writing. */
+    BwStrBuf log = {0};
+    const char *cwd = bw_shell_cwd(sh);
+    CHECK(bw_pal_mktemp(cwd, "launch-XXXXXX", false, &log, NULL));
+    const char *args[] = {exe, "--launch", "--tools=off", "--log", log.data,
+                          "--", probe, "--write-bytes", "3", "65"};
+    BwFd *reader, *writer;
+    CHECK(bw_fd_pipe(&reader, &writer, NULL));
+    BwEnvKV *env = NULL;
+    size_t count = 0;
+    CHECK(bw_var_iter_exports(sh, NULL, 0, &env, &count));
+    BwSpawnOpts opts = {exe, args, 10, cwd, env, count, NULL, writer, NULL, NULL, false};
+    BwProc *proc = bw_pal_spawn(&opts, NULL);
+    free(env);
+    bw_fd_release(writer);
+    int code;
+    CHECK(proc && bw_pal_wait(proc, NULL, &code, NULL) && code == 0);
+    char buf[32] = {0}, *end;
+    CHECK(bw_fd_read(reader, buf, sizeof(buf)-1, NULL) > 0);
+    bw_fd_release(reader);
+    CHECK(strtoul(buf, &end, 10) > 0 && !strcmp(end, "\n"));
+    int written = 0;
+    for (int i = 0; i < 300 && !written; ++i) {
+        BwFd *file = bw_fd_open(cwd, log.data, BW_OPEN_READ, NULL);
+        written = file && bw_fd_read(file, buf, sizeof(buf), NULL) == 3 && !memcmp(buf, "AAA", 3);
+        bw_fd_release(file);
+        if (!written) bw_pal_sleep_ms(10, NULL);
+    }
+    bw_pal_proc_destroy(proc);
+    CHECK(bw_pal_unlink(cwd, log.data, false, NULL));
+    bw_sb_destroy(&log);
+    CHECK(written);
+}
+
 int main(int argc,char **argv)
 {
     CHECK(argc==3);
@@ -357,6 +428,7 @@ int main(int argc,char **argv)
     bom_cli(argv[1]);
     BwShell *sh=bw_shell_create();CHECK(sh);
     bw_shell_set_builtin_lookup(sh,bw_builtins_lookup);
+    launch_cli(sh, argv[1], argv[2]);
     size_t count=0;
     bw_builtins_iter(count_builtin,&count);
     CHECK(count==44);
