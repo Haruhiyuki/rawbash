@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { filterEnv, findPathKey, reorderPathForTools } from './env.js';
+import { DEFAULT_TOOLS_PRECEDENCE, applyNativeToolsPolicy, filterEnv, findPathKey, reorderPathForTools } from './env.js';
 import { resolveBinaries, resolveSkillPath } from './platform.js';
 import {
     DEFAULT_REPO,
@@ -404,13 +404,13 @@ export function createShellEnv(baseEnv = process.env, options = {}) {
         extraEnv: options.extraEnv,
         platform,
     });
-    const includeTools = options.includeTools !== false;
-    if (!includeTools) return env;
+    applyNativeToolsPolicy(env, options.extraEnv);
+    const pathKey = findPathKey(env, platform);
+    if (options.includeTools === false || !env[pathKey]) return env;
 
     const toolsDir = options.toolsDir || ensureToolsDir(undefined, options);
-    const pathKey = findPathKey(env, platform);
-    const precedence = options.toolsPrecedence || 'append';
-    env[pathKey] = reorderPathForTools(env[pathKey] || '', toolsDir, precedence, { platform, env });
+    const precedence = options.toolsPrecedence ?? DEFAULT_TOOLS_PRECEDENCE;
+    env[pathKey] = reorderPathForTools(env[pathKey], toolsDir, precedence, { platform, env });
     return env;
 }
 

@@ -17,6 +17,8 @@ typedef struct {
     uint32_t err_line;
     uint32_t err_col;
     char err_msg[256];
+    bool trailing_continuation;
 } BwParseResult;
 BwParseResult bw_parse_script(BwArena *arena, const char *src, size_t len, const BwParseOpts *opts);
+BwParseResult bw_parse_probe(BwArena *arena, const char *src, size_t len, const BwParseOpts *opts);
 #endif

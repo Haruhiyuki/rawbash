@@ -11,6 +11,7 @@ typedef struct {
     BwTokenKind kind;
     const char *raw;
     size_t len;
+    BwSlice spelling;
     BwWord *word;
     BwRedirKind redir;
     int fd;
@@ -21,6 +22,10 @@ struct BwLex {
     BwArena *arena;
     const char *src;
     size_t len, pos;
+    const char *main_src;
+    size_t main_len;
+    bool probe_mode;
+    unsigned char *removed;
     BwParseResult *result;
     BwParseOpts opts;
     uint32_t depth;
@@ -30,6 +35,8 @@ struct BwLex {
     bool assignment_mode;
 };
 
+size_t bw_continuation_len(const char *s, size_t n);
+void bw_lex_note_tail(BwLex *l);
 void bw_lex_fail(BwLex *l, BwParseStatus status, const char *msg);
 void *bw_lex_alloc(BwLex *l, size_t n, size_t align);
 void *bw_lex_grow(BwLex *l, void *data, size_t count, size_t size, size_t align);

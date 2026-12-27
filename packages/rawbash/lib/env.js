@@ -1,3 +1,5 @@
+export const DEFAULT_TOOLS_PRECEDENCE = 'before-system32';
+
 const VALID_TOOLS_PRECEDENCE = new Set(['append', 'before-system32', 'prepend']);
 const VALID_ENV_POLICY = new Set(['inherit', 'allowlist']);
 
@@ -91,10 +93,10 @@ function stripOuterQuotes(s) {
 
 function normalizePathForCompare(entry, platform = process.platform, env = process.env) {
     if (!entry) return '';
-    let s = String(entry).trim();
+    let s = String(entry);
     if (!s) return '';
     if (platform === 'win32') {
-        s = stripOuterQuotes(s).trim();
+        s = stripOuterQuotes(s);
         if (!s) return '';
         const sysRoot = lookupEnv(env, 'SystemRoot', 'win32') || lookupEnv(env, 'WINDIR', 'win32') || 'C:\\Windows';
         s = s.replace(/%(?:SystemRoot|WINDIR)%/gi, sysRoot);
@@ -120,25 +122,24 @@ function isSystem32Entry(entry, platform = process.platform, env = process.env) 
     return norm === normSys32;
 }
 
-export function reorderPathForTools(pathVal, toolsDir, precedence = 'append', options = {}) {
+export function reorderPathForTools(pathVal, toolsDir, precedence = DEFAULT_TOOLS_PRECEDENCE, options = {}) {
     if (!VALID_TOOLS_PRECEDENCE.has(precedence)) {
         throw new RangeError(
             `Invalid toolsPrecedence '${precedence}'. Expected 'append', 'before-system32', or 'prepend'.`
         );
     }
-    const raw = pathVal == null ? '' : String(pathVal);
-    if (!toolsDir || !String(toolsDir).trim()) {
-        return raw;
-    }
-
+    // An absent or empty PATH intentionally isolates command lookup.
+    if (pathVal == null || pathVal === '' || !toolsDir) return pathVal;
+    const raw = String(pathVal);
     const platform = options.platform || process.platform;
     const env = options.env || process.env;
     const sep = platform === 'win32' ? ';' : ':';
-    const cleanToolsDir = String(toolsDir).trim();
+    const cleanToolsDir = String(toolsDir);
     const normTools = normalizePathForCompare(cleanToolsDir, platform, env);
 
-    if (!raw) {
-        return cleanToolsDir;
+    if (!normTools || cleanToolsDir.includes(sep) ||
+        (precedence === 'before-system32' && isSystem32Entry(cleanToolsDir, platform, env))) {
+        return pathVal;
     }
 
     const entries = raw.split(sep);
@@ -265,4 +266,31 @@ export function filterEnv(baseEnv = process.env, options = {}) {
     }
 
     return result;
+}
+
+// These controls are case-insensitive even when preparing a Windows environment on POSIX.
+export function readToolsControls(env) {
+    const controls = {};
+    for (const [key, value] of Object.entries(env || {})) {
+        const name = key.toUpperCase();
+        if (name === 'RAWBASH_TOOLS_PRECEDENCE' || name === 'RAWBASH_TOOLS_DIR') {
+            controls[name] = value;
+        }
+    }
+    return controls;
+}
+
+export function applyNativeToolsPolicy(childEnv, explicitEnv) {
+    // Read the original overrides before null/undefined disappear during filtering.
+    const controls = readToolsControls(explicitEnv);
+    const mode = String(controls.RAWBASH_TOOLS_PRECEDENCE ?? '').trim().toLowerCase() || 'off';
+    if (!['off', 'before-system32', 'prepend'].includes(mode)) {
+        throw new RangeError(`Invalid RAWBASH_TOOLS_PRECEDENCE '${mode}'. Expected off, before-system32 or prepend.`);
+    }
+    for (const key of Object.keys(childEnv)) {
+        if (/^RAWBASH_TOOLS_(PRECEDENCE|DIR)$/i.test(key)) delete childEnv[key];
+    }
+    childEnv.RAWBASH_TOOLS_PRECEDENCE = mode;
+    const dir = String(controls.RAWBASH_TOOLS_DIR ?? '');
+    if (dir.trim()) childEnv.RAWBASH_TOOLS_DIR = dir;
 }

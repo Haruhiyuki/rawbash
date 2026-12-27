@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { resolveMcpToolsPolicy } from '../../packages/rawbash/lib/mcp.js';
+import { spawn, spawnSync } from 'node:child_process';
 import {
     DEFAULT_ALLOWLIST_WIN32,
+    DEFAULT_TOOLS_PRECEDENCE,
     createShellEnv,
     ensureToolsDir,
     ensureToolsDirAsync,
@@ -25,6 +27,11 @@ const BUILT_BASH = path.resolve(
 const NODE_BIN_POSIX = process.execPath.replace(/\\/g, '/');
 let passed = 0;
 
+function testBuilt(name, fn) {
+    if (fs.existsSync(BUILT_BASH)) return test(name, fn);
+    console.log(`  [SKIP] ${name} (missing ${BUILT_BASH})`);
+}
+
 async function test(name, fn) {
     try {
         await fn();
@@ -38,6 +45,172 @@ async function test(name, fn) {
 }
 
 console.log(`Running rawbash SDK & MCP tests (bash=${HOST_BASH})...`);
+
+await test('default tools order preserves isolated PATH and literal spaces', () => {
+    assert.equal(DEFAULT_TOOLS_PRECEDENCE, 'before-system32');
+    const win = { platform: 'win32', env: { SystemRoot: 'C:/Windows' } };
+    const order = (raw, dir) => reorderPathForTools(raw, dir, undefined, win);
+    const raw = 'first;C:/Windows/System32;last';
+    assert.equal(order(raw, 'tools'), 'first;tools;C:/Windows/System32;last');
+    for (const value of [undefined, null, '']) assert.equal(order(value, 'tools'), value);
+    assert.equal(order(raw, 'bad;dir'), raw);
+    assert.equal(order(raw, '"%windir%/SYSTEM32/"'), raw);
+    assert.equal(order(' tools;tools ;tools', 'tools'), ' tools;tools ;tools');
+    assert.equal(order(raw, ' tools '), 'first; tools ;C:/Windows/System32;last');
+    assert.equal(reorderPathForTools('/bin', 'a:b', undefined, { platform: 'linux' }), '/bin');
+});
+
+await test('createShellEnv owns PATH even when tools are disabled', () => {
+    const base = Object.freeze({
+        Path: 'C:/Windows/System32;other', SystemRoot: 'C:/Windows',
+        rawbash_tools_precedence: 'prepend', Rawbash_Tools_Dir: 'inherited',
+    });
+    const options = { platform: 'win32', toolsDir: 'tools' };
+    assert.equal(createShellEnv(base, options).Path, 'tools;' + base.Path);
+    const disabled = { ...options, includeTools: false };
+    assert.deepEqual(createShellEnv(base, disabled), {
+        Path: base.Path, SystemRoot: base.SystemRoot, RAWBASH_TOOLS_PRECEDENCE: 'off',
+    });
+    const extraEnv = { RawBash_Tools_Precedence: ' PREPEND ', rawbash_tools_dir: 'dir ' };
+    assert.deepEqual(createShellEnv(base, { ...disabled, extraEnv }), {
+        Path: base.Path, SystemRoot: base.SystemRoot,
+        RAWBASH_TOOLS_PRECEDENCE: 'prepend', RAWBASH_TOOLS_DIR: 'dir ',
+    });
+    for (const PATH of [undefined, '']) {
+        assert.equal(createShellEnv({ PATH }, options).PATH, PATH);
+    }
+});
+
+await test('exec: empty native overrides stay off and invalid inputs reject', async () => {
+    const options = { bashPath: HOST_BASH, includeTools: false };
+    for (const value of [null, undefined, '', '  ']) {
+        const res = await exec('printf "%s" "$RAWBASH_TOOLS_PRECEDENCE"', {
+            ...options, env: { RAWBASH_TOOLS_PRECEDENCE: value },
+        });
+        assert.equal(res.stdout, 'off');
+    }
+    await assert.rejects(exec(':', { ...options, env: { rawbash_tools_precedence: 'append' } }), RangeError);
+    await assert.rejects(exec(':', { bashPath: HOST_BASH, toolsDir: 'README.md' }), /not a directory/);
+});
+
+await test('MCP separates enablement from order and respects options.env', () => {
+    const previous = process.env.RAWBASH_TOOLS_PRECEDENCE;
+    try {
+        process.env.RAWBASH_TOOLS_PRECEDENCE = 'off';
+        const defaults = { includeTools: true, toolsPrecedence: 'before-system32' };
+        assert.deepEqual(resolveMcpToolsPolicy(), { ...defaults, includeTools: false });
+        assert.deepEqual(resolveMcpToolsPolicy({ toolsPrecedence: 'tools-first' }), defaults);
+        assert.deepEqual(resolveMcpToolsPolicy({ env: {} }), defaults);
+        for (const mode of ['', 'invalid', 'tools-first', 'before-system32', 'prepend', 'append']) {
+            const env = { rawbash_tools_precedence: mode };
+            assert.deepEqual(resolveMcpToolsPolicy({ env }), {
+                ...defaults, toolsPrecedence: ['prepend', 'append'].includes(mode) ? mode : defaults.toolsPrecedence,
+            });
+        }
+        assert.throws(() => resolveMcpToolsPolicy({ toolsPrecedence: 'invalid' }), RangeError);
+    } finally {
+        if (previous === undefined) delete process.env.RAWBASH_TOOLS_PRECEDENCE;
+        else process.env.RAWBASH_TOOLS_PRECEDENCE = previous;
+    }
+});
+
+await test('MCP CLI: off skips cache, --tools-first exposes expansion errors', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-mcp-off-'));
+    try {
+        for (const exe of ['bash.exe', 'bwtools.exe']) fs.writeFileSync(path.join(tmp, exe), 'stub');
+        const run = (...args) => spawnSync(process.execPath, [
+            'packages/rawbash/bin/rawbash.js', 'mcp', '--from', tmp, ...args,
+        ], {
+            env: { ...process.env, LOCALAPPDATA: tmp, RAWBASH_TOOLS_PRECEDENCE: 'off', RAWBASH_NO_UPDATE_CHECK: '1' },
+            encoding: 'utf8', input: '', timeout: 5000,
+        });
+        const disabled = run();
+        assert.equal(disabled.status, 0, disabled.stderr);
+        assert.equal(fs.existsSync(path.join(tmp, 'rawbash', 'sdk-cache')), false);
+        const enabled = run('--tools-first');
+        assert.notEqual(enabled.status, 0);
+        assert.match(enabled.stderr, /bwtools|spawnSync|EINVAL|ENOEXEC|EACCES/);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+function mcpPath(bashPath, toolsDir, PATH, mode, toolsPrecedence) {
+    const script = `
+        import { startMcpServer } from './packages/rawbash/lib/mcp.js';
+        const options = JSON.parse(process.argv[1]);
+        startMcpServer(options);
+    `;
+    const env = { PATH, SystemRoot: process.env.SystemRoot, RAWBASH_TOOLS_PRECEDENCE: mode };
+    const opts = JSON.stringify({ bashPath, toolsDir, env, toolsPrecedence });
+    const request = {
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'bash', arguments: { command: 'printf "%s" "$PATH"' } },
+    };
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, opts], {
+        env: { ...process.env, RAWBASH_NO_UPDATE_CHECK: '1', RAWBASH_TOOLS_PRECEDENCE: 'off' },
+        input: JSON.stringify(request) + '\n', encoding: 'utf8', timeout: 5000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    const { result } = JSON.parse(child.stdout);
+    assert.equal(result.isError, false, result.content[0].text);
+    return result.content[0].text;
+}
+
+await test('MCP tools/call: effective PATH follows options.env and explicit mode', () => {
+    const tools = os.tmpdir();
+    const sep = path.delimiter;
+    const sys = process.platform === 'win32' ? path.join(process.env.SystemRoot, 'System32') : '/bin';
+    const raw = ['first', sys, 'last'].join(sep);
+    const expected = process.platform === 'win32' ? ['first', tools, sys, 'last'].join(sep) : raw + sep + tools;
+    assert.equal(mcpPath(HOST_BASH, tools, raw), expected);
+    assert.equal(mcpPath(HOST_BASH, tools, raw, 'off'), raw);
+    assert.equal(mcpPath(HOST_BASH, tools, raw, 'prepend'), tools + sep + raw);
+    assert.equal(mcpPath(HOST_BASH, tools, raw, 'prepend', 'append'), raw + sep + tools);
+});
+
+await testBuilt('exec: LF and CRLF continuations join words across lines', async () => {
+    for (const newline of ['\n', '\r\n']) {
+        const res = await exec(['printf "%s" a\\', 'b "c\\', 'd"'].join(newline), {
+            bashPath: BUILT_BASH, includeTools: false,
+        });
+        assert.equal(res.stdout, 'abcd');
+    }
+});
+
+if (process.platform === 'win32') {
+    await testBuilt('distribution layout: native default and SDK/MCP order agree without double insertion', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-layout-'));
+        try {
+            const bashPath = path.join(tmp, 'bin', 'bash.exe');
+            const toolsDir = path.join(tmp, 'tools');
+            fs.mkdirSync(path.dirname(bashPath));
+            fs.mkdirSync(toolsDir);
+            fs.copyFileSync(BUILT_BASH, bashPath);
+            for (const name of ['find', 'sort', 'timeout']) fs.copyFileSync(BUILT_BASH, path.join(toolsDir, name + '.exe'));
+            const sys = path.join(process.env.SystemRoot, 'System32');
+            const PATH = `first;${sys};last`;
+            const expected = `first;${toolsDir};${sys};last`;
+            const baseEnv = filterEnv(process.env, { envPolicy: 'allowlist', extraEnv: { PATH } });
+            const cmd = 'printf "%s" "$PATH"';
+            const native = spawnSync(bashPath, ['-c', cmd], { env: baseEnv, encoding: 'utf8' });
+            assert.equal(native.stdout, expected, native.stderr);
+            for (const [options, output] of [
+                [{}, expected], [{ includeTools: false }, PATH], [{ toolsPrecedence: 'append' }, PATH + ';' + toolsDir],
+                [{ toolsPrecedence: 'prepend' }, toolsDir + ';' + PATH],
+            ]) {
+                const res = await exec(cmd, { bashPath, toolsDir, baseEnv, ...options });
+                assert.equal(res.stdout, output);
+            }
+            assert.equal(mcpPath(bashPath, toolsDir, PATH, 'prepend', 'append'), PATH + ';' + toolsDir);
+            assert.equal(mcpPath(bashPath, undefined, PATH), expected);
+            assert.equal(mcpPath(bashPath, undefined, PATH, 'off'), PATH);
+            assert.equal(mcpPath(bashPath, undefined, PATH, 'off', 'before-system32'), expected);
+        } finally {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
+}
 
 await test('reorderPathForTools: before-system32 inserts before System32 with quotes/case/slashes', () => {
     const winEnv = { SystemRoot: 'C:\\Windows' };
@@ -303,23 +476,34 @@ await test('exec: nonexistent cwd rejects cleanly', async () => {
     );
 });
 
-await test('exec: relative explicit bashPath is pinned before switching cwd', async () => {
-    if (!fs.existsSync(BUILT_BASH)) return;
-    const relBash = `.${path.sep}${path.relative(process.cwd(), BUILT_BASH)}`;
-    const res = await exec('pwd', {
-        bashPath: relBash,
-        includeTools: false,
-        cwd: os.tmpdir(),
-    });
-    assert.equal(res.exitCode, 0);
-    assert.equal(
-        fs.realpathSync(res.stdout.trim()).toLowerCase(),
-        fs.realpathSync(os.tmpdir()).toLowerCase()
-    );
+await testBuilt('exec: relative explicit bashPath is pinned before switching cwd', async () => {
+    const rawRel = path.relative(process.cwd(), BUILT_BASH);
+    const origCwd = process.cwd();
+    const targetCwd = os.tmpdir();
+    try {
+        let relBash;
+        if (path.isAbsolute(rawRel)) {
+            process.chdir(path.dirname(BUILT_BASH));
+            relBash = `.${path.sep}${path.basename(BUILT_BASH)}`;
+        } else {
+            relBash = `.${path.sep}${rawRel}`;
+        }
+        const res = await exec('pwd', {
+            bashPath: relBash,
+            includeTools: false,
+            cwd: targetCwd,
+        });
+        assert.equal(res.exitCode, 0);
+        assert.equal(
+            fs.realpathSync(res.stdout.trim()).toLowerCase(),
+            fs.realpathSync(targetCwd).toLowerCase()
+        );
+    } finally {
+        process.chdir(origCwd);
+    }
 });
 
-await test('exec: inherited RAWBASH_TOOLS_PRECEDENCE does not override SDK toolsPrecedence', async () => {
-    if (!fs.existsSync(BUILT_BASH)) return;
+await testBuilt('exec: inherited RAWBASH_TOOLS_PRECEDENCE does not override SDK toolsPrecedence', async () => {
     const fakePath = process.platform === 'win32'
         ? 'C:\\Windows\\System32;C:\\Other'
         : '/usr/bin:/bin';
@@ -354,8 +538,7 @@ await test('exec: bwtools expansion failure rejects instead of silently running 
     }
 });
 
-await test('rawbash CLI: relative RAWBASH_TOOLS_DIR is pinned to startup cwd before cd', async () => {
-    if (!fs.existsSync(BUILT_BASH)) return;
+await testBuilt('rawbash CLI: relative RAWBASH_TOOLS_DIR is pinned to startup cwd before cd', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-rel-tools-'));
     try {
         const relTools = path.join(tmp, 'mytools');

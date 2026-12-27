@@ -143,6 +143,7 @@ static void compounds_test(BwArena *a) {
 }
 static const char *alias(const char *s,size_t n,void *u) {
     CHECK(u!=NULL);
+    if(n==4 && !memcmp(s,"tail",n)) return "echo x\\\n";
     if(n==2 && !memcmp(s,"ll",n)) return "echo long";
     if(n==1 && *s=='a') return "b";
     if(n==1 && *s=='b') return "a";
@@ -152,6 +153,41 @@ static const char *alias(const char *s,size_t n,void *u) {
     if(n==1 && *s=='q') return "q; q";
     return NULL;
 }
+static void continuation_test(BwArena *a) {
+    BwParseOpts opts={0}; opts.alias_fn=alias; opts.alias_userdata=a;
+    BwNode *n=item(parse_opts(a,"l\\\r\nl", &opts),0);
+    CHECK(eq(part(arg(n,1),0,BW_PART_LITERAL)->text,"long"));
+    n=item(parse(a,"echo a\\\r\nb 'a\\\r\nb' $'a\\\nb' \"a\\\r\nb\" a\\\r"),0);
+    CHECK(arg(n,1)->part_count==1 && eq(part(arg(n,1),0,BW_PART_LITERAL)->text,"ab"));
+    CHECK(eq(part(arg(n,2),0,BW_PART_SQUOTE)->text,"a\\\r\nb"));
+    CHECK(eq(part(arg(n,3),0,BW_PART_DOLLAR_SQUOTE)->text,"a\\\nb"));
+    CHECK(eq(part(part(arg(n,4),0,BW_PART_DQUOTE)->quoted,0,BW_PART_LITERAL)->text,"ab"));
+    CHECK(eq(part(arg(n,5),1,BW_PART_ESCAPED)->text,"\r"));
+    BwParseResult alias_tail=bw_parse_script(a,"tail",4,&opts);
+    CHECK(alias_tail.status==BW_PARSE_OK && !alias_tail.trailing_continuation);
+    n=item(parse(a,"echo `printf a\\\r\nb`"),0);
+    CHECK(eq(part(arg(n,1),0,BW_PART_CMDSUB)->text,"printf ab"));
+    n=item(parse(a,"read x <<'E'\na\\\r\nb\nE\n"),0);
+    CHECK(eq(part(n->redirs[0].heredoc_body,0,BW_PART_LITERAL)->text,"a\\\r\nb\n"));
+    const char *bad="echo )\\\n";
+    CHECK(bw_parse_probe(a,bad,strlen(bad),NULL).status==BW_PARSE_ERROR);
+    CHECK(bw_parse_probe(a,"a[(1+\\\n",7,NULL).status==BW_PARSE_INCOMPLETE);
+    CHECK(bw_parse_probe(a,"f() i\\\n",7,NULL).status==BW_PARSE_INCOMPLETE);
+    CHECK(bw_parse_script(a,"f() i\\\n",7,NULL).status==BW_PARSE_ERROR);
+    const char *tails[]={"echo x\\\r\n","\\\n","# comment\\\n","echo \\\\\n","echo )\\\n","echo <<E\nE\\\n"};
+    for(size_t i=0;i<sizeof(tails)/sizeof(*tails);++i) {
+        BwParseResult r=bw_parse_script(a,tails[i],strlen(tails[i]),NULL);
+        CHECK(r.trailing_continuation==(i<2 || i==5));
+        if(i==4) CHECK(r.status==BW_PARSE_ERROR);
+    }
+    parse(a,"i\\\nf true; th\\\nen echo ok; f\\\ni");
+    parse(a,"case x in x) echo x;\\\n; esac");
+    parse(a,"echo x 2\\\n>\\\n&1 >\\\n>out |\\\n& echo <\\\n(echo ok) >\\\n(echo ok)");
+    parse(a,"echo $(echo a\\\nb) $\\\n{a\\\nb} $\\\n(\\\n(1+2)\\\n)");
+    n=item(parse(a,"read x <\\\n<-E\n\ta\\\r\n\tb\nE\n"),0);
+    CHECK(eq(part(n->redirs[0].heredoc_body,0,BW_PART_LITERAL)->text,"a\tb\n"));
+}
+
 static void assignments_alias_test(BwArena *a) {
     BwNode *n=item(parse(a,"a=1 a+=2 b=(x y \"z z\") a[0]=v empty= home=~/x echo ok a=arg"),0);
     CHECK(n->as.simple.assignment_count==6 && n->as.simple.word_count==3);
@@ -253,6 +289,7 @@ static void persistence_test(BwArena *a) {
 int main(void) {
     BwArena a; bw_arena_init(&a,4096);
     words_test(&a); params_test(&a); redir_test(&a); cmdsub_test(&a); procsub_test(&a);
+    continuation_test(&a);
     compounds_test(&a); assignments_alias_test(&a); errors_test(&a); edge_test(&a); persistence_test(&a);
     bw_arena_destroy(&a);
     puts("前端单元测试全部通过");

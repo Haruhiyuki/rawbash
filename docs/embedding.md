@@ -49,17 +49,15 @@ console.log({
 
 ## 2. Preferring `bwtools` Over Windows `System32` (`find`, `sort`, `timeout`)
 
-On Windows, Machine `PATH` (`C:\Windows\System32`) always precedes User `PATH`. By default, rawbash appends `bwtools` to the end of `PATH` so existing tools (`git`, `rg`, GNU coreutils) keep precedence — which means `System32\find.exe`, `sort.exe`, and `timeout.exe` shadow the POSIX versions unless opted in.
-
-You can opt into Unix-like precedence in all three invocation modes:
+The installer appends `tools` to the Windows User `PATH`. Native rawbash, the SDK and MCP default to `before-system32` for the child process. Earlier directories keep priority. With no System32 entry, tools go at the end. Missing and empty paths stay unchanged.
 
 ### A. Direct CLI / Non-MCP Agent Calls (`rawbash.exe`)
 
 ```powershell
-# Per-invocation flag (recommended for agents)
-rawbash --tools-first -euo pipefail -c 'find src -name "*.ts" | sort | head -n 10'
+# Default order
+rawbash -euo pipefail -c 'find src -name "*.ts" | sort | head -n 10'
 
-# Equivalent explicit modes:
+# Choose a mode explicitly
 rawbash --tools=before-system32 -c 'type -P find; type -P sort; type -P timeout'
 rawbash --tools=prepend -c 'type -P find'
 rawbash --tools=off -c 'type -P find'
@@ -69,7 +67,7 @@ $env:RAWBASH_TOOLS_PRECEDENCE = 'before-system32'
 rawbash -c 'find . -maxdepth 2'
 ```
 
-`--tools-first` (an alias for `--tools=before-system32`) locates the sibling `tools` directory (or `RAWBASH_TOOLS_DIR`) and inserts it immediately before `System32` in the shell's `PATH`, while keeping user tools earlier in `PATH` (`git`, `node`, `python`, `rg`) ahead of `bwtools`.
+`--tools-first` (a compatibility alias for `--tools=before-system32`) locates the sibling `tools` directory (or `RAWBASH_TOOLS_DIR`) and inserts it immediately before `System32` in the shell's `PATH`, while keeping user tools earlier in `PATH` (`git`, `node`, `python`, `rg`) ahead of `bwtools`.
 
 ### B. Node.js / TypeScript SDK
 
@@ -81,10 +79,13 @@ await exec('find . -name "*.json" | sort', { toolsPrecedence: 'before-system32' 
 
 // Low-level spawn()
 const env = createShellEnv(process.env, {
-  toolsPrecedence: 'before-system32',
   envPolicy: 'allowlist',
 });
 ```
+
+The SDK exports `DEFAULT_TOOLS_PRECEDENCE`. Use `append` to add tools only when absent or `prepend` to move them to the front. `includeTools: false` skips insertion and preserves existing entries. Both SDK entry points clear inherited `RAWBASH_TOOLS_DIR` and set `RAWBASH_TOOLS_PRECEDENCE=off` to prevent a second native reorder.
+
+To delegate to native rawbash, set `includeTools: false` and explicitly pass `RAWBASH_TOOLS_PRECEDENCE` in `exec`'s `env` or `createShellEnv`'s `extraEnv`, optionally with `RAWBASH_TOOLS_DIR`. Names are case-insensitive. Native modes are `off`, `before-system32` and `prepend`. Null, undefined and blank values select `off`. Other values (including SDK-only `append`) raise `RangeError`.
 
 ### C. MCP Server (`rawbash-mcp`)
 
@@ -93,7 +94,7 @@ const env = createShellEnv(process.env, {
   "mcpServers": {
     "rawbash": {
       "command": "rawbash-mcp",
-      "args": ["--tools-first"]
+      "args": []
     }
   }
 }
@@ -106,14 +107,15 @@ Or via `npx` without prior install:
   "mcpServers": {
     "rawbash": {
       "command": "npx",
-      "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]
+      "args": ["-y", "@rawbash/cli", "mcp"]
     }
   }
 }
 ```
 
-Additional MCP flags:
-- `--tools-precedence <append|before-system32|prepend>` (or `--tools-first`)
+MCP reads `RAWBASH_TOOLS_PRECEDENCE` from `options.env` when supplied, otherwise from the host. Empty or unknown values use the default. `off` skips tool expansion and insertion. `tools-first` selects the default order. Explicit flags or `options.toolsPrecedence` take priority, so `--tools-first` re-enables tools even when the environment says `off`.
+
+- `--tools-precedence <append|before-system32|prepend|off>` (or `--tools-first`)
 - `--cwd <dir>`
 - `--max-concurrent <n>` (default `8`)
 

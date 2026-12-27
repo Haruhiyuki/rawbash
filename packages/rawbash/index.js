@@ -8,6 +8,7 @@ import {
 import {
     DEFAULT_ALLOWLIST_POSIX,
     DEFAULT_ALLOWLIST_WIN32,
+    DEFAULT_TOOLS_PRECEDENCE,
     filterEnv,
     reorderPathForTools,
 } from './lib/env.js';
@@ -49,6 +50,7 @@ export {
     BWTOOLS_APPLETS,
     DEFAULT_ALLOWLIST_POSIX,
     DEFAULT_ALLOWLIST_WIN32,
+    DEFAULT_TOOLS_PRECEDENCE,
     checkForUpdate,
     compareSemver,
     createShellEnv,

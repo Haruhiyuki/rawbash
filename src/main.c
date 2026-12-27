@@ -21,6 +21,12 @@ static bool read_all(BwFd *fd,BwStrBuf *src)
 }
 static const char *alias_lookup(const char *name,size_t len,void *ud) {return bw_shell_get_alias(ud,name,len);}
 /* stdin 按完整语法单元执行，不能预读并吞掉 read 命令需要的数据。 */
+static bool needs_more_input(const BwParseResult *r)
+{
+    return r->status==BW_PARSE_INCOMPLETE ||
+        ((r->status==BW_PARSE_OK || r->status==BW_PARSE_EOF) && r->trailing_continuation);
+}
+
 static int stream_script(BwShell *sh,BwFd *fd)
 {
     BwStrBuf src={0};int status=0;bool first_chunk=true;
@@ -45,12 +51,18 @@ static int stream_script(BwShell *sh,BwFd *fd)
         }
         BwArena arena;bw_arena_init(&arena,4096);
         BwParseOpts opts={alias_lookup,sh,true,0};
-        BwParseStatus p=bw_parse_script(&arena,text(&src),src.len,&opts).status;
+        BwParseResult parsed=n?bw_parse_probe(&arena,text(&src),src.len,&opts):
+            bw_parse_script(&arena,text(&src),src.len,&opts);
         bw_arena_destroy(&arena);
-        if(n>0&&p==BW_PARSE_INCOMPLETE) continue;
+        if(n>0&&needs_more_input(&parsed)) continue;
+        if(parsed.status==BW_PARSE_EOF) {
+            bw_sb_clear(&src);
+            if(!n) break;
+            continue;
+        }
         BwExecResult r=bw_shell_eval(sh,text(&src),src.len,"stdin");
         status=r.status;bw_sb_clear(&src);
-        if(r.flow!=BW_FLOW_NORMAL||p==BW_PARSE_ERROR||!n) break;
+        if(r.flow!=BW_FLOW_NORMAL||parsed.status==BW_PARSE_ERROR||!n) break;
     }
     bw_sb_destroy(&src);return status;
 }
@@ -353,27 +365,33 @@ static int interactive(BwShell *sh, BwConsole *console)
             bw_cancel_reset(cancel);bw_sb_clear(&src);status=130;bw_shell_set_last_status(sh,status);
             bw_ctx_write_fd(sh,2,"\n",1);continue;
         }
-        if(ls!=BW_LINE_OK) {
-            if(ls==BW_LINE_ERROR) status=1;
-            else if(src.len) {
-                bw_ctx_printf_fd(sh,2,"bash: syntax error: unexpected end of file\n");status=2;
-            } else if(console&&bw_fd_is_tty(in)&&bw_fd_is_tty(out)) {
-                bw_ctx_write_fd(sh,2,"exit\n",5);
-            }
+        if(ls==BW_LINE_ERROR) {status=1;break;}
+        bool eof=ls==BW_LINE_EOF;
+        if(eof && !src.len) {
+            if(console&&bw_fd_is_tty(in)&&bw_fd_is_tty(out)) bw_ctx_write_fd(sh,2,"exit\n",5);
             break;
         }
-        if(!bw_sb_append(&src,text(&line),line.len)||!bw_sb_push_char(&src,'\n')) {status=1;break;}
+        if(!eof && (!bw_sb_append(&src,text(&line),line.len)||!bw_sb_push_char(&src,'\n'))) {status=1;break;}
         BwArena arena;bw_arena_init(&arena,4096);
         BwParseOpts opts={alias_lookup,sh,true,0};
-        BwParseResult parsed=bw_parse_script(&arena,text(&src),src.len,&opts);
-        BwParseStatus parse_status=parsed.status;
+        BwParseResult parsed=eof?bw_parse_script(&arena,text(&src),src.len,&opts):
+            bw_parse_probe(&arena,text(&src),src.len,&opts);
         bw_arena_destroy(&arena);
-        if(parse_status==BW_PARSE_INCOMPLETE) continue;
+        if(!eof && needs_more_input(&parsed)) continue;
+        if(parsed.status==BW_PARSE_EOF) {
+            if(history&&src.len) bw_history_add(history,text(&src),src.len-1);
+            bw_sb_clear(&src);
+            if(eof) break;
+            continue;
+        }
+        if(eof && parsed.status!=BW_PARSE_OK) {
+            bw_ctx_printf_fd(sh,2,"bash: syntax error: unexpected end of file\n");status=2;break;
+        }
         if(history&&src.len) bw_history_add(history,text(&src),src.len-1);
         if(console) bw_console_enter_foreground(console);
         BwExecResult r=bw_shell_eval(sh,text(&src),src.len,"bash");
         status=r.status;bw_sb_clear(&src);
-        if(r.flow==BW_FLOW_EXIT_SHELL) break;
+        if(eof || r.flow==BW_FLOW_EXIT_SHELL) break;
         if(r.flow==BW_FLOW_CANCELLED) bw_cancel_reset(cancel);
     }
     if(console) bw_console_enter_foreground(console);
@@ -522,6 +540,10 @@ static bool tools_directory(BwShell *sh, BwStrBuf *dir)
             ok = bw_sb_append_cstr(&exe, "../tools") &&
                 bw_pal_resolve_path(cwd, exe.data, dir) &&
                 bw_pal_stat(cwd, dir->data, true, &st) && st.is_dir;
+#ifdef _WIN32
+            if(ok) ok = (bw_pal_stat(dir->data, "find.exe", true, &st) && st.is_regular) ||
+                         (bw_pal_stat(dir->data, "sort.exe", true, &st) && st.is_regular);
+#endif
         }
     }
     bw_sb_destroy(&exe);
@@ -562,6 +584,7 @@ static void apply_tools_precedence(BwShell *sh, ToolsPrecedence mode)
 #else
         sysdir = bw_var_get(sh, "RAWBASH_TEST_SYSDIR");
 #endif
+        if (tools_is_system_dir(dir.data, dir.len, sysdir)) goto done;
     }
     bool emitted = false, inserted = false;
     if (mode == TOOLS_PREPEND) {
@@ -609,6 +632,7 @@ static int bw_main_utf8(int argc,char **argv)
                 "\t-e -u -x -f -C -i -s -l -o option +o option\n"
                 "\t--login --norc --noprofile --version --help --\n"
                 "\t--tools-first --tools=MODE (before-system32, prepend, off)\n"
+                "\tWindows default: before-system32 (disable with --tools=off)\n"
                 "Type `help' to see available shell builtins.\n");
             goto done;
         }
@@ -650,6 +674,9 @@ static int bw_main_utf8(int argc,char **argv)
     bw_shell_set_args(sh,arg0,(const char *const *)(argv+i),(size_t)(argc-i));
     if (precedence == TOOLS_UNSPECIFIED)
         precedence = tools_mode(bw_var_get(sh, "RAWBASH_TOOLS_PRECEDENCE"));
+#ifdef _WIN32
+    if (precedence == TOOLS_UNSPECIFIED) precedence = TOOLS_BEFORE_SYSTEM32;
+#endif
     apply_tools_precedence(sh, precedence);
     bool interactive_loop=!cmd&&!file&&(bw_shell_opts(sh)->interactive||
         (bw_fd_is_tty(bw_ctx_get_fd(sh,0))&&bw_fd_is_tty(bw_ctx_get_fd(sh,2))));

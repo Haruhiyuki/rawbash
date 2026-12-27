@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { resolveMcpToolsPolicy } from '../lib/mcp.js';
 import path from 'node:path';
 import {
     BWTOOLS_APPLETS,
+    DEFAULT_TOOLS_PRECEDENCE,
     checkForUpdate,
     defaultPrefix,
     doctor,
@@ -37,7 +39,8 @@ Options:
   --offline            Skip online update check (with \`doctor\`)
   --cwd <dir>          Default working directory for \`mcp\`
   --tools-precedence <mode>
-                       PATH precedence for bwtools in \`mcp\` (append|before-system32|prepend)
+                       PATH precedence for bwtools in \`mcp\` (append|before-system32|prepend|off)
+                       Default: ${DEFAULT_TOOLS_PRECEDENCE}
   --tools-first        Shorthand for \`--tools-precedence before-system32\` (with \`mcp\`)
   --max-concurrent <n> Max concurrent tool calls for \`mcp\` (default: 8)
   --skill-dir <dir>    Additional global skill directory (repeatable)
@@ -77,7 +80,7 @@ function parseArgs(argv) {
         } else if (a === '--tools-precedence' && argv[i + 1]) {
             opts.toolsPrecedence = argv[++i];
         } else if (a === '--tools-first') {
-            opts.toolsPrecedence = 'before-system32';
+            opts.toolsPrecedence = DEFAULT_TOOLS_PRECEDENCE;
         } else if (a === '--max-concurrent' && argv[i + 1]) {
             const n = Number.parseInt(argv[++i], 10);
             if (!Number.isInteger(n) || n <= 0) {
@@ -194,30 +197,22 @@ async function main() {
         }
         process.exit(res.ok ? 0 : 1);
     } else if (command === 'mcp') {
-        let bashPath = null;
-        let toolsDir = null;
-        if (opts.fromDir) {
-            const resolved = resolveBinaries({ fromDir: opts.fromDir });
-            bashPath = resolved.bashPath;
-            if (resolved.bwtoolsPath) {
-                toolsDir = ensureToolsDir(undefined, { fromDir: opts.fromDir });
-            }
-        } else {
-            try {
-                const resolved = resolveBinaries();
-                bashPath = resolved.bashPath;
-                if (resolved.bwtoolsPath) {
-                    toolsDir = ensureToolsDir(undefined);
-                }
-            } catch {
-                // Fall back to installed %LOCALAPPDATA%\rawbash or PATH auto-detection.
-            }
+        const policy = resolveMcpToolsPolicy(opts);
+        let resolved;
+        try {
+            resolved = resolveBinaries({ fromDir: opts.fromDir });
+        } catch (err) {
+            if (opts.fromDir) throw err;
+            // Let the server discover an installed runtime or search PATH.
         }
+        const toolsDir = policy.includeTools && resolved?.bwtoolsPath
+            ? ensureToolsDir(undefined, { bwtoolsPath: resolved.bwtoolsPath })
+            : null;
         startMcpServer({
-            bashPath,
+            bashPath: resolved?.bashPath,
             toolsDir,
             cwd: opts.cwd,
-            toolsPrecedence: opts.toolsPrecedence,
+            toolsPrecedence: policy.includeTools ? policy.toolsPrecedence : 'off',
             maxConcurrentCalls: opts.maxConcurrentCalls,
         });
     } else if (command === 'path') {

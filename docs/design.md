@@ -7,7 +7,15 @@ This document walks through the main pieces of rawbash and the Windows-specific 
 - Match GNU Bash 5.2 behavior. The differential test suite compares output against real Bash under `LC_ALL=C.UTF-8`.
 - Run on Windows 10 1809 and later.
 - Depend only on system DLLs: `KERNEL32`, `ADVAPI32`, and the UCRT. In practice this also means no `_Thread_local` (MinGW would pull in `libwinpthread`) and no third-party libraries.
-- Keep the shell and the utilities separate. `bash.exe` doesn't embed any external commands and leaves `PATH` untouched by default (`PATH` reordering only runs when explicitly opted in via `--tools-first` / `--tools=...` or `RAWBASH_TOOLS_PRECEDENCE`).
+- Keep the shell and the utilities separate. `bash.exe` discovers external utilities through the process `PATH`.
+
+## Script input and tool lookup
+
+The lexer removes an unescaped backslash immediately followed by LF or CRLF in unquoted and double-quoted text, including scripts read by `-s`. The two physical lines join without an extra space. Single quotes preserve the backslash, and spaces after it prevent continuation. This lexical rule leaves ordinary streams and quoted here-document data alone.
+
+The installer appends `tools` to the persistent User `PATH`. At startup rawbash defaults to `before-system32` in its own environment. It moves the tools directory just before the first System32 entry or to the end if absent. An empty or missing `PATH`, a tools path containing the list separator, or System32 itself as the default insertion target leaves the path unchanged. `--tools=off` preserves inherited order.
+
+The SDK computes the child path once, even when the decision is to skip insertion. It removes inherited tools overrides and sends `RAWBASH_TOOLS_PRECEDENCE=off` to prevent a second native pass. An explicit native mode in `exec`'s `env` or `createShellEnv`'s `extraEnv` can re-enable native ordering. Use `includeTools: false` with that override to delegate the entire operation.
 
 ## Starting processes
 

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { filterEnv, findPathKey, reorderPathForTools, setEnvValue } from './env.js';
+import { DEFAULT_TOOLS_PRECEDENCE, applyNativeToolsPolicy, filterEnv, findPathKey, reorderPathForTools } from './env.js';
 import { defaultPrefix, ensureToolsDirAsync } from './installer.js';
 import { resolveBinaries } from './platform.js';
 
@@ -60,15 +60,6 @@ function resolveExecBashPath(options) {
     }
 }
 
-function hasExplicitKey(obj, name) {
-    if (!obj || typeof obj !== 'object') return false;
-    if (process.platform === 'win32') {
-        const lower = name.toLowerCase();
-        return Object.keys(obj).some((k) => k.toLowerCase() === lower);
-    }
-    return Object.prototype.hasOwnProperty.call(obj, name);
-}
-
 async function resolveExecToolsDir(options) {
     if (options.includeTools === false) {
         return null;
@@ -79,6 +70,9 @@ async function resolveExecToolsDir(options) {
         const explicit = path.resolve(raw);
         if (!fs.existsSync(explicit)) {
             throw new Error(`Explicit toolsDir does not exist: ${explicit}`);
+        }
+        if (!fs.statSync(explicit).isDirectory()) {
+            throw new Error(`Explicit toolsDir is not a directory: ${explicit}`);
         }
         return explicit;
     }
@@ -198,7 +192,7 @@ export async function exec(command, options = {}) {
     }
 
     const envPolicy = options.envPolicy || 'allowlist';
-    const toolsPrecedence = options.toolsPrecedence || 'append';
+    const toolsPrecedence = options.toolsPrecedence ?? DEFAULT_TOOLS_PRECEDENCE;
     const signal = options.signal || null;
 
     const workdir = options.cwd ? path.resolve(options.cwd) : process.cwd();
@@ -223,14 +217,7 @@ export async function exec(command, options = {}) {
     // Validate precedence upfront before any async work or spawn.
     reorderPathForTools('', '', toolsPrecedence);
 
-    // Prevent inherited RAWBASH_TOOLS_PRECEDENCE / RAWBASH_TOOLS_DIR from re-sorting PATH inside
-    // rawbash.exe and overriding the SDK's explicit toolsPrecedence (unless explicitly passed in options.env).
-    if (!hasExplicitKey(options.env, 'RAWBASH_TOOLS_PRECEDENCE')) {
-        setEnvValue(childEnv, 'RAWBASH_TOOLS_PRECEDENCE', undefined);
-    }
-    if (!hasExplicitKey(options.env, 'RAWBASH_TOOLS_DIR')) {
-        setEnvValue(childEnv, 'RAWBASH_TOOLS_DIR', undefined);
-    }
+    applyNativeToolsPolicy(childEnv, options.env);
 
     const startTime = Date.now();
 
@@ -270,11 +257,9 @@ export async function exec(command, options = {}) {
     }
 
     const toolsDir = prepOutcome.value;
-    if (toolsDir) {
-        const pathKey = findPathKey(childEnv);
-        childEnv[pathKey] = reorderPathForTools(childEnv[pathKey] || '', toolsDir, toolsPrecedence, {
-            env: childEnv,
-        });
+    const pathKey = findPathKey(childEnv);
+    if (toolsDir && childEnv[pathKey]) {
+        childEnv[pathKey] = reorderPathForTools(childEnv[pathKey], toolsDir, toolsPrecedence, { env: childEnv });
     }
 
     let remainingTimeoutMs = null;

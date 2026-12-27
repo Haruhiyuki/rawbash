@@ -1,3 +1,4 @@
+import { DEFAULT_TOOLS_PRECEDENCE, readToolsControls } from './env.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,14 +79,17 @@ const TOOL_SCHEMA = {
     },
 };
 
-function resolvePrecedence(rawValue) {
-    if (!rawValue) return 'append';
-    const val = String(rawValue).trim().toLowerCase();
-    if (val === 'tools-first') return 'before-system32';
-    if (VALID_PRECEDENCE.has(val)) return val;
-    throw new RangeError(
-        `Invalid toolsPrecedence '${rawValue}'. Expected 'append', 'before-system32', or 'prepend'.`
-    );
+export function resolveMcpToolsPolicy(options = {}) {
+    const explicit = options.toolsPrecedence;
+    const raw = explicit ?? readToolsControls(options.env ?? process.env).RAWBASH_TOOLS_PRECEDENCE;
+    const mode = String(raw ?? '').trim().toLowerCase();
+    if (explicit != null && !VALID_PRECEDENCE.has(mode) && mode !== 'off' && mode !== 'tools-first') {
+        throw new RangeError(`Invalid toolsPrecedence '${raw}'. Expected append, before-system32, tools-first, prepend or off.`);
+    }
+    return {
+        includeTools: mode !== 'off',
+        toolsPrecedence: VALID_PRECEDENCE.has(mode) ? mode : DEFAULT_TOOLS_PRECEDENCE,
+    };
 }
 
 function findExecutableInPath(names, env = process.env) {
@@ -110,13 +114,27 @@ function findExecutableInPath(names, env = process.env) {
     return null;
 }
 
+function discoverSiblingTools(bashPath) {
+    const siblingTools = path.resolve(path.dirname(bashPath), '..', 'tools');
+    try {
+        if (!fs.existsSync(siblingTools) || !fs.statSync(siblingTools).isDirectory()) {
+            return null;
+        }
+        if (process.platform === 'win32' &&
+            !fs.existsSync(path.join(siblingTools, 'find.exe')) &&
+            !fs.existsSync(path.join(siblingTools, 'sort.exe'))) {
+            return null;
+        }
+        return siblingTools;
+    } catch {
+        return null;
+    }
+}
+
 function autoResolveRuntime(options = {}) {
     const explicitEnv = options.env || null;
     const explicitTools = options.toolsDir ? path.resolve(options.toolsDir) : null;
-    const envPrecedence = process.env.RAWBASH_TOOLS_PRECEDENCE;
-    const toolsPrecedence = resolvePrecedence(
-        options.toolsPrecedence || (envPrecedence && envPrecedence !== 'off' ? envPrecedence : 'append')
-    );
+    const policy = resolveMcpToolsPolicy(options);
     const envPolicy = options.envPolicy || 'inherit';
 
     if (options.bashPath) {
@@ -126,18 +144,19 @@ function autoResolveRuntime(options = {}) {
         }
         return {
             bashPath: pinned,
-            toolsDir: explicitTools,
+            toolsDir: explicitTools || discoverSiblingTools(pinned),
             env: explicitEnv,
-            toolsPrecedence,
+            ...policy,
             envPolicy,
         };
     }
     if (process.env.RAWBASH_BIN && fs.existsSync(process.env.RAWBASH_BIN)) {
+        const pinned = path.resolve(process.env.RAWBASH_BIN);
         return {
-            bashPath: path.resolve(process.env.RAWBASH_BIN),
-            toolsDir: explicitTools,
+            bashPath: pinned,
+            toolsDir: explicitTools || discoverSiblingTools(pinned),
             env: explicitEnv,
-            toolsPrecedence,
+            ...policy,
             envPolicy,
         };
     }
@@ -156,12 +175,12 @@ function autoResolveRuntime(options = {}) {
         for (const name of [exeName, altExe]) {
             const p = path.join(binDir, name);
             if (fs.existsSync(p)) {
-                const discoveredTools = path.join(root, 'tools');
+                const pinned = path.resolve(p);
                 return {
-                    bashPath: path.resolve(p),
-                    toolsDir: explicitTools || (fs.existsSync(discoveredTools) ? discoveredTools : null),
+                    bashPath: pinned,
+                    toolsDir: explicitTools || discoverSiblingTools(pinned),
                     env: explicitEnv,
-                    toolsPrecedence,
+                    ...policy,
                     envPolicy,
                 };
             }
@@ -174,12 +193,11 @@ function autoResolveRuntime(options = {}) {
         explicitEnv || process.env
     );
     if (fromPath) {
-        const siblingTools = path.resolve(path.dirname(fromPath), '..', 'tools');
         return {
             bashPath: fromPath,
-            toolsDir: explicitTools || (fs.existsSync(siblingTools) ? siblingTools : null),
+            toolsDir: explicitTools || discoverSiblingTools(fromPath),
             env: explicitEnv,
-            toolsPrecedence,
+            ...policy,
             envPolicy,
         };
     }
@@ -188,7 +206,7 @@ function autoResolveRuntime(options = {}) {
         bashPath: null,
         toolsDir: explicitTools,
         env: explicitEnv,
-        toolsPrecedence,
+        ...policy,
         envPolicy,
     };
 }
@@ -288,7 +306,7 @@ export function startMcpServer(options = {}) {
             const res = await exec(args.command, {
                 bashPath: runtime.bashPath || undefined,
                 toolsDir: runtime.toolsDir || undefined,
-                includeTools: runtime.toolsDir !== null || !runtime.bashPath,
+                includeTools: runtime.includeTools && (runtime.toolsDir !== null || !runtime.bashPath),
                 toolsPrecedence: runtime.toolsPrecedence,
                 envPolicy: runtime.envPolicy,
                 baseEnv: runtime.env || process.env,
@@ -408,7 +426,7 @@ function parseStandaloneArgs(argv) {
         } else if (a === '--tools-precedence' && argv[i + 1]) {
             opts.toolsPrecedence = argv[++i];
         } else if (a === '--tools-first') {
-            opts.toolsPrecedence = 'before-system32';
+            opts.toolsPrecedence = DEFAULT_TOOLS_PRECEDENCE;
         } else if (a === '--max-concurrent' && argv[i + 1]) {
             const n = Number.parseInt(argv[++i], 10);
             if (Number.isInteger(n) && n > 0) opts.maxConcurrentCalls = n;

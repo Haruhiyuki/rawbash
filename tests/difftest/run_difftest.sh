@@ -431,5 +431,28 @@ done
 original='a,b'; eval "v=$(printf '%q' "$original")"; test "$v" = "$original"
 SCRIPT
 
+case_test logical_continuations <<'SCRIPT'
+a\
+b=ok
+i\
+f true &\
+& [[ abc =\
+~ ^a ]]; th\
+en echo "$a\
+b" "$((1+2)\
+)"; fi
+f(\
+) { echo joined; }
+f
+IFS= read -r x <<-E
+	a\
+	b
+E
+printf '<%s>\n' "$x"
+false
+\
+echo "$?"
+SCRIPT
+
 printf 'TOTAL=%d PASS=%d DECLARED_DIFF=%d FAIL=%d\n' "$total" "$pass" "$declared" "$fail"
 (( fail == 0 ))

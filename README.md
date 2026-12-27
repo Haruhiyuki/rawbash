@@ -13,7 +13,7 @@ A Bash 5.2–compatible shell for Windows, written from scratch in C11. It runs 
 An optional companion, `bwtools.exe`, bundles 36 common Unix utilities (`ls`, `grep`, `find`, `awk`, `sed`, `diff`, `sha256sum`, `timeout`, …) into one ~289 KB binary.
 
 ```powershell
-rawbash --tools-first -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
+rawbash -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
 ```
 
 ## Install
@@ -69,7 +69,7 @@ On Windows, coding agents usually fall back to PowerShell, where Bash habits bre
   "mcpServers": {
     "rawbash": {
       "command": "rawbash-mcp",
-      "args": ["--tools-first"]
+      "args": []
     }
   }
 }
@@ -82,7 +82,7 @@ If you haven't installed rawbash, launch it through `npx` instead:
   "mcpServers": {
     "rawbash": {
       "command": "npx",
-      "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]
+      "args": ["-y", "@rawbash/cli", "mcp"]
     }
   }
 }
@@ -99,7 +99,6 @@ import { exec } from '@rawbash/cli';
 
 const res = await exec('find src -name "*.ts" | sort', {
   cwd: 'C:\\Projects\\my-app',
-  toolsPrecedence: 'before-system32',
   timeoutMs: 30_000,
 });
 ```
@@ -108,7 +107,7 @@ const res = await exec('find src -name "*.ts" | sort', {
 
 ### About `--tools-first`
 
-The 36 utilities are added to the **end** of `PATH`, so tools you already have (`git`, `rg`, GNU coreutils) keep winning. The catch is that Windows' own `find.exe`, `sort.exe`, and `timeout.exe` in `System32` win too. Pass `--tools-first` (or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) to move the utilities just ahead of `System32` while leaving your own tools in front. The examples above use it because agents almost always want the POSIX versions.
+The installer appends `tools` to your Windows User `PATH`. Inside rawbash, the SDK and MCP, the default `before-system32` places those utilities just before `System32`. POSIX `find`, `sort` and `timeout` take priority over Windows versions while earlier entries keep their order. `--tools-first` remains a compatibility alias for this default. Use `rawbash --tools=off -c 'type -P find'` to keep the inherited order or set `RAWBASH_TOOLS_PRECEDENCE=off` for native rawbash and MCP.
 
 ## Benchmarks
 

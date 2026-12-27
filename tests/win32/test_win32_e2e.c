@@ -139,11 +139,11 @@ static HANDLE open_capture(const wchar_t *name, SECURITY_ATTRIBUTES *sa)
 }
 
 /* 仅为本次启动创建可继承标准流，明确限制继承清单。 */
-static HANDLE start_shell(const wchar_t *script, const wchar_t *option)
+static HANDLE start_shell_input(const wchar_t *script, const wchar_t *option, HANDLE input)
 {
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     HANDLE handles[3] = {
-        CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        input ? INVALID_HANDLE_VALUE : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                     &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL),
         open_capture(L"stdout.bin", &sa),
         open_capture(L"stderr.bin", &sa)
@@ -155,6 +155,8 @@ static HANDLE start_shell(const wchar_t *script, const wchar_t *option)
     wchar_t *command = make_command(script, option);
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    if (input && !DuplicateHandle(GetCurrentProcess(), input, GetCurrentProcess(), &handles[0],
+                                  0, TRUE, DUPLICATE_SAME_ACCESS)) goto done;
     si.StartupInfo.hStdInput = handles[0];
     si.StartupInfo.hStdOutput = handles[1];
     si.StartupInfo.hStdError = handles[2];
@@ -181,6 +183,11 @@ done:
     return pi.hProcess;
 }
 
+static HANDLE start_shell(const wchar_t *script, const wchar_t *option)
+{
+    return start_shell_input(script, option, NULL);
+}
+
 static int wait_shell(HANDLE process, DWORD limit, DWORD *status)
 {
     DWORD wait = WaitForSingleObject(process, limit);
@@ -192,6 +199,36 @@ static int wait_shell(HANDLE process, DWORD limit, DWORD *status)
         return 0;
     }
     return GetExitCodeProcess(process, status) != FALSE;
+}
+
+static void test_stream_continuation(void)
+{
+    HANDLE reader = NULL, writer = NULL;
+    Result r = {0};
+    const char first[] = "echo ready\necho a\\\r\n";
+    const char second[] = "b\nread x <<E\nE\\\n";
+    const char last[] = "b\nE\necho \"$x\"\n";
+    DWORD wrote = 0;
+    int ok = CreatePipe(&reader, &writer, NULL, 0);
+    HANDLE process = ok ? start_shell_input(NULL, L"-s", reader) : NULL;
+    close_handle(reader);
+    ok = process && WriteFile(writer, first, sizeof(first)-1, &wrote, NULL) && wrote == sizeof(first)-1;
+    for (int i = 0; ok && i < 200; ++i) {
+        if (read_bytes(L"stdout.bin", &r.out) && r.out.length) break;
+        Sleep(10);
+    }
+    ok = ok && WaitForSingleObject(process, 100) == WAIT_TIMEOUT &&
+        read_bytes(L"stdout.bin", &r.out) && same(&r.out, "ready\n") &&
+        WriteFile(writer, second, sizeof(second)-1, &wrote, NULL) && wrote == sizeof(second)-1 &&
+        WaitForSingleObject(process, 100) == WAIT_TIMEOUT &&
+        WriteFile(writer, last, sizeof(last)-1, &wrote, NULL) && wrote == sizeof(last)-1;
+    close_handle(writer);
+    if (process) ok = wait_shell(process, 5000, &r.status) && ok;
+    close_handle(process);
+    ok = ok && !r.status && read_bytes(L"stdout.bin", &r.out) && same(&r.out, "ready\nab\nEb\n") &&
+        read_bytes(L"stderr.bin", &r.err) && !r.err.length;
+    if (!ok) show_result("stream continuation", &r);
+    report("stream continuation", ok);
 }
 
 static int run_shell_option(const wchar_t *script, const wchar_t *option, DWORD limit, Result *r)
@@ -1052,10 +1089,17 @@ static void test_tools_precedence(void)
         (!saved[2] || SetEnvironmentVariableW(L"RAWBASH_TOOLS_PRECEDENCE", NULL)) &&
         run_shell(L"\"$BW_TEST_TOOLS\" --install tools", 10000, &r) &&
         r.status == 0 && r.err.length == 0 &&
-        SetEnvironmentVariableW(L"RAWBASH_TOOLS_DIR", tools) &&
+        (!saved[1] || SetEnvironmentVariableW(names[1], NULL)) &&
+        SetEnvironmentVariableW(L"RawBash_Tools_Dir", tools) &&
         SetEnvironmentVariableW(L"PATH", path);
     if (report("bwtools 工具优先级测试环境", ok)) {
-        report("默认不调整 Windows 工具优先级", expect_tool_paths(NULL, sysdir));
+        report("Windows default before-system32", expect_tool_paths(NULL, tools));
+        report("mixed case tools mode", SetEnvironmentVariableW(L"RawBash_Tools_Precedence", L"off") &&
+               expect_tool_paths(NULL, sysdir));
+        report("System32 override preserves PATH",
+               SetEnvironmentVariableW(names[1], sysdir) &&
+               expect_tool_paths(L"--tools-first", sysdir) &&
+               SetEnvironmentVariableW(names[1], tools));
         report("--tools-first 优先解析三个 POSIX 工具", expect_tool_paths(L"--tools-first", tools));
         report("--tools=before-system32 优先解析三个 POSIX 工具",
                expect_tool_paths(L"--tools=before-system32", tools));
@@ -1347,6 +1391,7 @@ static void cleanup(void)
 int main(void)
 {
     if (!setup()) { win_error("初始化 Win32 端到端测试"); return 1; }
+    test_stream_continuation();
     test_argv();
     test_environment();
     test_redirections();

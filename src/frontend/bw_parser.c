@@ -8,6 +8,7 @@ typedef struct AliasFrame {
     struct AliasFrame *parent;
     const char *src;
     size_t len, pos;
+    unsigned char *removed;
     BwSlice name;
     bool trailing_blank;
 } AliasFrame;
@@ -26,6 +27,7 @@ static bool ok(Parser *p) { return p->lex.result->status==BW_PARSE_OK; }
 static void pop_alias(Parser *p) {
     AliasFrame *f=p->aliases;
     p->lex.src=f->src; p->lex.len=f->len; p->lex.pos=f->pos;
+    p->lex.removed=f->removed;
     p->aliases=f->parent;
     if(f->trailing_blank) p->alias_next=true;
 }
@@ -44,7 +46,7 @@ static BwToken *token(Parser *p) {
 }
 static BwTokenKind kind(Parser *p) { return token(p)->kind; }
 static bool raw_is(const BwToken *t,const char *s) {
-    return t->kind==TK_WORD && t->len==strlen(s) && !memcmp(t->raw,s,t->len);
+    return t->kind==TK_WORD && t->spelling.len==strlen(s) && !memcmp(t->spelling.data,s,t->spelling.len);
 }
 static bool word_is(Parser *p,const char *s) { return raw_is(token(p),s); }
 static void take(Parser *p) { p->have=false; }
@@ -59,6 +61,8 @@ static bool accept_word(Parser *p,const char *s) {
 static void expected(Parser *p,const char *s) {
     BwToken *t=token(p);
     BwParseStatus status=t->kind==TK_EOF?BW_PARSE_INCOMPLETE:BW_PARSE_ERROR;
+    if(p->lex.probe_mode && t->kind==TK_WORD && p->lex.result->trailing_continuation)
+        status=BW_PARSE_INCOMPLETE;
     if (status==BW_PARSE_INCOMPLETE) {
         bw_lex_fail(&p->lex,status,"unexpected end of file");
     } else if (t->raw && t->len) {
@@ -88,13 +92,13 @@ static BwWord *word(Parser *p) {
 }
 static char *name(Parser *p) {
     BwToken t=*token(p);
-    if(t.kind!=TK_WORD || !t.len || !bw_lex_name_start(t.raw[0])) {
+    if(t.kind!=TK_WORD || !t.spelling.len || !bw_lex_name_start(t.spelling.data[0])) {
         expected(p,"not a valid identifier"); return NULL;
     }
-    for(size_t i=1;i<t.len;++i) if(!bw_lex_name_char(t.raw[i])) {
+    for(size_t i=1;i<t.spelling.len;++i) if(!bw_lex_name_char(t.spelling.data[i])) {
         expected(p,"not a valid identifier"); return NULL;
     }
-    take(p); return (char *)bw_lex_slice(&p->lex,t.raw,t.len).data;
+    take(p); return (char *)bw_lex_slice(&p->lex,t.spelling.data,t.spelling.len).data;
 }
 static void append(Parser *p,BwStrBuf *b,const char *s,size_t n) {
     if(!bw_sb_append(b,s,n)) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"memory exhausted");
@@ -108,32 +112,34 @@ static void collect_heredocs(Parser *p) {
         BwStrBuf body; bw_sb_init(&body);
         bool found=false;
         while(l->pos<l->len && ok(p)) {
-            size_t start=l->pos;
-            while(l->pos<l->len && l->src[l->pos]!='\n') ++l->pos;
-            size_t end=l->pos;
-            bool nl=l->pos<l->len;
-            if(nl) ++l->pos;
-            if(r->kind==BW_REDIR_HEREDOC_STRIP)
-                while(start<end && l->src[start]=='\t') ++start;
-            /* 未引用 heredoc 的反斜杠换行先拼接逻辑行再匹配结束符。 */
             BwStrBuf line; bw_sb_init(&line);
-            append(p,&line,l->src+start,end-start);
-            while(!r->heredoc_quoted && nl && line.len && ok(p)) {
-                size_t slash=0;
-                while(slash<line.len && line.data[line.len-1-slash]=='\\') ++slash;
-                if(!(slash%2)) break;
-                --line.len; line.data[line.len]=0;
-                start=l->pos;
+            bool nl=false;
+            do {
+                size_t start=l->pos;
                 while(l->pos<l->len && l->src[l->pos]!='\n') ++l->pos;
-                end=l->pos; nl=l->pos<l->len;
+                size_t end=l->pos;
+                nl=end<l->len;
                 if(nl) ++l->pos;
-                if(r->kind==BW_REDIR_HEREDOC_STRIP)
-                    while(start<end && l->src[start]=='\t') ++start;
-                append(p,&line,l->src+start,end-start);
-            }
-            if(line.len==d.delimiter.len && (!line.len || !memcmp(line.data,d.delimiter.data,line.len))) found=true;
+                size_t cut=end;
+                if(cut>start && l->src[cut-1]=='\r') --cut;
+                size_t slash=cut;
+                while(slash>start && l->src[slash-1]=='\\') --slash;
+                if(r->heredoc_quoted || !nl || !((cut-slash)%2)) {
+                    append(p,&line,l->src+start,end-start);
+                    break;
+                }
+                append(p,&line,l->src+start,cut-start-1);
+                bw_lex_note_tail(l);
+                nl=false;
+            } while(l->pos<l->len && ok(p));
+            size_t skip=0;
+            if(r->kind==BW_REDIR_HEREDOC_STRIP)
+                while(skip<line.len && line.data[skip]=='\t') ++skip;
+            const char *data=line.data?line.data+skip:"";
+            size_t len=line.len-skip;
+            if(len==d.delimiter.len && !memcmp(data,d.delimiter.data,len)) found=true;
             else {
-                append(p,&body,line.data?line.data:"",line.len);
+                append(p,&body,data,len);
                 if(nl) append(p,&body,"\n",1);
             }
             bw_sb_destroy(&line);
@@ -198,15 +204,15 @@ static BwNode *command(Parser *p);
 static BwNode *and_or(Parser *p);
 
 static bool assign_info(const BwToken *t,size_t *id,size_t *sub,size_t *subend,size_t *eq,bool *app) {
-    if(t->kind!=TK_WORD || !t->len || !bw_lex_name_start(t->raw[0])) return false;
+    if(t->kind!=TK_WORD || !t->spelling.len || !bw_lex_name_start(t->spelling.data[0])) return false;
     size_t i=1;
-    while(i<t->len && bw_lex_name_char(t->raw[i])) ++i;
+    while(i<t->spelling.len && bw_lex_name_char(t->spelling.data[i])) ++i;
     *id=i; *sub=*subend=0;
-    if(i<t->len && t->raw[i]=='[') {
+    if(i<t->spelling.len && t->spelling.data[i]=='[') {
         size_t start=++i; unsigned depth=1; char quote=0;
-        while(i<t->len && depth) {
-            char c=t->raw[i];
-            if(c=='\\' && i+1<t->len) ++i;
+        while(i<t->spelling.len && depth) {
+            char c=t->spelling.data[i];
+            if(c=='\\' && i+1<t->spelling.len) ++i;
             else if(quote) { if(c==quote) quote=0; }
             else if(c=='"' || c=='\'') quote=c;
             else if(c=='[') ++depth;
@@ -216,18 +222,18 @@ static bool assign_info(const BwToken *t,size_t *id,size_t *sub,size_t *subend,s
         if(depth) return false;
         *sub=start; *subend=i++;
     }
-    *app=i<t->len && t->raw[i]=='+';
+    *app=i<t->spelling.len && t->spelling.data[i]=='+';
     if(*app) ++i;
-    if(i==t->len || t->raw[i]!='=') return false;
+    if(i==t->spelling.len || t->spelling.data[i]!='=') return false;
     *eq=i; return true;
 }
 static void assignment(Parser *p,BwNode *n,BwToken t,size_t id,size_t sub,size_t subend,size_t eq,bool app) {
     BwAssign *a=BW_PUSH(&p->lex,n->as.simple.assignments,n->as.simple.assignment_count,BwAssign);
     if(!a) return;
-    a->name=(char *)bw_lex_slice(&p->lex,t.raw,id).data;
+    a->name=(char *)bw_lex_slice(&p->lex,t.spelling.data,id).data;
     a->append=app;
-    if(sub) a->subscript=bw_lex_span(&p->lex,t.raw+sub,subend-sub,false);
-    bool array=eq+1==t.len && p->lex.pos<p->lex.len && p->lex.src[p->lex.pos]=='(';
+    if(sub) a->subscript=bw_lex_span(&p->lex,t.spelling.data+sub,subend-sub,false);
+    bool array=eq+1==t.spelling.len && p->lex.pos<p->lex.len && p->lex.src[p->lex.pos]=='(';
     take(p);
     if(array && accept(p,TK_LP)) {
         a->is_array=true;
@@ -240,7 +246,7 @@ static void assignment(Parser *p,BwNode *n,BwToken t,size_t id,size_t sub,size_t
             newlines(p);
         }
         require(p,TK_RP);
-    } else a->value=bw_lex_span(&p->lex,t.raw+eq+1,t.len-eq-1,false);
+    } else a->value=bw_lex_span(&p->lex,t.spelling.data+eq+1,t.spelling.len-eq-1,false);
 }
 static bool alias_expand(Parser *p) {
     /* 展开文本采用栈帧，别名在扫描其自身替换文本期间保持禁用。 */
@@ -253,10 +259,10 @@ static bool alias_expand(Parser *p) {
         bool active=false;
         for(AliasFrame *f=p->aliases;f;f=f->parent) {
             ++depth;
-            if(f->name.len==t.len && !memcmp(f->name.data,t.raw,t.len)) active=true;
+            if(f->name.len==t.spelling.len && !memcmp(f->name.data,t.spelling.data,t.spelling.len)) active=true;
         }
         if(active) break;
-        const char *value=p->lex.opts.alias_fn(t.raw,t.len,p->lex.opts.alias_userdata);
+        const char *value=p->lex.opts.alias_fn(t.spelling.data,t.spelling.len,p->lex.opts.alias_userdata);
         if(!value) break;
         if(depth>=p->lex.opts.max_depth) {
             bw_lex_fail(&p->lex,BW_PARSE_ERROR,"alias nesting too deep"); break;
@@ -268,8 +274,9 @@ static bool alias_expand(Parser *p) {
         if(!ok(p)) break;
         frame->parent=p->aliases;
         frame->src=p->lex.src; frame->len=p->lex.len; frame->pos=p->lex.pos;
-        frame->name=bw_lex_slice(&p->lex,t.raw,t.len);
+        frame->name=bw_lex_slice(&p->lex,t.spelling.data,t.spelling.len);
         frame->trailing_blank=vlen && (value[vlen-1]==' ' || value[vlen-1]=='\t');
+        frame->removed=p->lex.removed; p->lex.removed=NULL;
         p->aliases=frame;
         p->lex.src=replacement.data; p->lex.len=vlen; p->lex.pos=0;
         take(p); expanded=true;
@@ -287,7 +294,7 @@ static BwNode *simple(Parser *p) {
         BwToken t=*token(p);
         size_t id,sub,subend,eq; bool app;
         if(declaration && assign_info(&t,&id,&sub,&subend,&eq,&app) &&
-            eq+1==t.len && p->lex.pos<p->lex.len && p->lex.src[p->lex.pos]=='(') {
+            eq+1==t.spelling.len && p->lex.pos<p->lex.len && p->lex.src[p->lex.pos]=='(') {
             assignment(p,n,t,id,sub,subend,eq,app);
             if(!ok(p)) break;
             n->as.simple.assignments[n->as.simple.assignment_count-1].declaration_word=n->as.simple.word_count+1;
@@ -418,14 +425,14 @@ static BwNode *for_stmt(Parser *p) {
         BwToken t=*token(p); take(p);
         size_t start=0, count=0;
         BwSlice *parts[]={&n->as.arith_for.init,&n->as.arith_for.cond,&n->as.arith_for.step};
-        for(size_t i=0;i<=t.len;++i) {
-            if(i==t.len || t.raw[i]==';') {
+        for(size_t i=0;i<=t.spelling.len;++i) {
+            if(i==t.spelling.len || t.spelling.data[i]==';') {
                 if(count==3) break;
-                *parts[count++]=bw_lex_slice(&p->lex,t.raw+start,i-start);
+                *parts[count++]=bw_lex_slice(&p->lex,t.spelling.data+start,i-start);
                 start=i+1;
             }
         }
-        if(count!=3 || start!=t.len+1) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"arithmetic for loop requires three expressions");
+        if(count!=3 || start!=t.spelling.len+1) bw_lex_fail(&p->lex,BW_PARSE_ERROR,"arithmetic for loop requires three expressions");
         accept(p,TK_SEMI); n->as.arith_for.body=do_body(p); return n;
     }
     BwNode *n=node(p,BW_NODE_FOR);
@@ -476,7 +483,7 @@ static bool among(Parser *p,const char *const *ops) {
     return false;
 }
 static BwSlice op_take(Parser *p) {
-    BwSlice s=bw_lex_slice(&p->lex,token(p)->raw,token(p)->len); take(p); return s;
+    BwSlice s=bw_lex_slice(&p->lex,token(p)->spelling.data,token(p)->spelling.len); take(p); return s;
 }
 static BwWord *cond_word(Parser *p) {
     if(word_is(p,"]]")) { expected(p,"conditional binary operator expected"); return NULL; }
@@ -535,15 +542,25 @@ static BwNode *cond_stmt(Parser *p) {
     p->lex.cond_mode=false;
     return n;
 }
+static size_t skip_blanks(const char *s,size_t len,size_t pos) {
+    while(pos<len) {
+        size_t n=bw_continuation_len(s+pos,len-pos);
+        if(n) pos+=n;
+        else if(s[pos]==' ' || s[pos]=='\t') ++pos;
+        else break;
+    }
+    return pos;
+}
 static bool has_parens(Parser *p) {
     const BwToken *t=token(p);
-    if(t->kind!=TK_WORD || !t->len || !bw_lex_name_start(t->raw[0])) return false;
-    for(size_t i=1;i<t->len;++i) if(!bw_lex_name_char(t->raw[i])) return false;
+    if(t->kind!=TK_WORD || !t->spelling.len || !bw_lex_name_start(t->spelling.data[0])) return false;
+    for(size_t i=1;i<t->spelling.len;++i) if(!bw_lex_name_char(t->spelling.data[i])) return false;
     size_t pos=p->lex.pos;
     const char *s=p->lex.src; size_t len=p->lex.len;
-    while(pos<len && (s[pos]==' ' || s[pos]=='\t')) ++pos;
+    pos=skip_blanks(s,len,pos);
     if(pos==len || s[pos++]!='(') return false;
-    while(pos<len && (s[pos]==' ' || s[pos]=='\t')) ++pos;
+    pos=skip_blanks(s,len,pos);
+    if(pos==len && p->lex.probe_mode && s[pos-1]=='\n') return true;
     return pos<len && s[pos]==')';
 }
 static BwNode *func(Parser *p,bool keyword) {
@@ -554,8 +571,12 @@ static BwNode *func(Parser *p,bool keyword) {
     newlines(p);
     n->as.func_def.body=command(p);
     BwNode *body=n->as.func_def.body;
-    if(body && body->kind==BW_NODE_SIMPLE)
-        bw_lex_fail(&p->lex,BW_PARSE_ERROR,"function body must be a compound command");
+    if(body && body->kind==BW_NODE_SIMPLE) {
+        if(p->lex.probe_mode && p->lex.result->trailing_continuation)
+            bw_lex_fail(&p->lex,BW_PARSE_INCOMPLETE,"unexpected end of file");
+        else
+            bw_lex_fail(&p->lex,BW_PARSE_ERROR,"function body must be a compound command");
+    }
     if(body && body->redir_count) {
         n->redirs=body->redirs; n->redir_count=body->redir_count;
         body->redirs=NULL; body->redir_count=0;
@@ -579,7 +600,7 @@ static BwNode *command(Parser *p) {
     else if(accept_word(p,"[[")) n=cond_stmt(p);
     else if(kind(p)==TK_ARITH) {
         n=node(p,BW_NODE_ARITH_CMD);
-        if(n) n->as.arith_cmd.expr=bw_lex_slice(&p->lex,token(p)->raw,token(p)->len);
+        if(n) n->as.arith_cmd.expr=bw_lex_slice(&p->lex,token(p)->spelling.data,token(p)->spelling.len);
         take(p);
     } else if(kind(p)==TK_WORD && has_parens(p)) n=func(p,false);
     else {
@@ -598,6 +619,7 @@ bool bw_parse_cmdsub(BwLex *l,size_t *end) {
     p.lex.opts.alias_fn=NULL; p.lex.assignment_mode=true; p.lex.regex_mode=false;
     list(&p,NULL,true,false);
     if(ok(&p) && p.pending_count) bw_lex_fail(&p.lex,BW_PARSE_INCOMPLETE,"unexpected EOF in here-document");
+    l->removed=p.lex.removed;
     if(ok(&p) && kind(&p)==TK_RP) {
         *end=(size_t)(p.tok.raw-p.lex.src);
         l->pos=p.lex.pos; --l->depth; return true;
@@ -605,7 +627,7 @@ bool bw_parse_cmdsub(BwLex *l,size_t *end) {
     expected(&p,"unexpected EOF in command substitution");
     l->pos=p.lex.pos; --l->depth; return false;
 }
-BwParseResult bw_parse_script(BwArena *arena,const char *src,size_t len,const BwParseOpts *opts) {
+static BwParseResult parse_script(BwArena *arena,const char *src,size_t len,const BwParseOpts *opts,bool probe) {
     BwParseResult r={0};
     Parser p={0}; p.lex.arena=arena; p.lex.result=&r;
     if(opts) p.lex.opts=*opts;
@@ -619,11 +641,21 @@ BwParseResult bw_parse_script(BwArena *arena,const char *src,size_t len,const Bw
         if(p.lex.opts.strip_crlf && src[i]=='\r' && (i+1==len || src[i+1]=='\n')) continue;
         copy[n++]=src[i];
     }
+    p.lex.main_src=copy; p.lex.main_len=n; p.lex.probe_mode=probe;
     p.lex.src=copy; p.lex.len=n; p.lex.assignment_mode=true;
     r.root=list(&p,NULL,false,false);
     if(ok(&p) && p.pending_count) bw_lex_fail(&p.lex,BW_PARSE_INCOMPLETE,"unexpected EOF in here-document");
     if(ok(&p) && kind(&p)!=TK_EOF) expected(&p,"unexpected word");
     if(ok(&p) && r.root && !r.root->as.list.item_count) r.status=BW_PARSE_EOF;
+    if(r.status==BW_PARSE_ERROR) r.trailing_continuation=false;
     if(r.status!=BW_PARSE_OK) r.root=NULL;
     return r;
+}
+
+BwParseResult bw_parse_script(BwArena *arena,const char *src,size_t len,const BwParseOpts *opts) {
+    return parse_script(arena,src,len,opts,false);
+}
+
+BwParseResult bw_parse_probe(BwArena *arena,const char *src,size_t len,const BwParseOpts *opts) {
+    return parse_script(arena,src,len,opts,true);
 }

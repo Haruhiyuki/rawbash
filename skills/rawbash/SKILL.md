@@ -5,7 +5,7 @@ description: Use rawbash - native Windows GNU Bash 5.2 (rawbash.exe) and its 36 
 
 # rawbash (Native Windows GNU Bash 5.2)
 
-This Windows machine has **rawbash** installed: a pure C11 native Windows GNU Bash 5.2 compatible shell (`rawbash.exe`) with 36 companion POSIX-style utilities (`bwtools`, built directly on native Win32 APIs) appended to `PATH`.
+This Windows machine has **rawbash** installed: a pure C11 native Windows GNU Bash 5.2 compatible shell (`rawbash.exe`) with 36 companion POSIX-style utilities (`bwtools`, built directly on native Win32 APIs) appended to the Windows User `PATH`.
 
 ## When to Use
 
@@ -19,7 +19,7 @@ If a rawbash MCP `bash` tool is connected, send Bash scripts to it directly and 
 ## Invoking from Windows PowerShell 5.1
 
 Prefer this invocation order on Windows:
-1. **Connected rawbash MCP `bash` tool** (zero PowerShell quoting layer; configure with `npx @rawbash/cli mcp --tools-first`).
+1. **Connected rawbash MCP `bash` tool** (zero PowerShell quoting layer; configure with `npx @rawbash/cli mcp`).
 2. **PowerShell single-quoted here-string piped to `rawbash -s`** — use this whenever the script contains double quotes, spaces in arguments, regex alternation (`|`), `$` expansions, or multiple lines. PowerShell 5.1 strips/mangles inner double quotes when passing arguments to native `.exe` processes via `-c` (e.g. `rawbash -c 'grep -E "a|b" f'` becomes `grep -E a|b f` and breaks).
 3. **`rawbash -c '...'`** — only for simple commands with no nested double quotes (e.g. `rawbash -c 'git status --short'`).
 4. **Script file** (`rawbash path/to/script.sh`) — when the script itself needs an independent `stdin`.
@@ -40,7 +40,7 @@ printf '%s\n' "$name"
 '@ | rawbash -euo pipefail -s
 ```
 
-`rawbash` parses CRLF script input directly, so no newline conversion or `igncr` is needed for the script text itself. When using `rawbash -s`, avoid running a fileless `grep` or bare `read` unexpectedly (they read from the same stdin stream). Keep binary pipelines and redirections inside rawbash. When reading UTF-8 files in PowerShell 5.1, use `Get-Content -LiteralPath $path -Encoding UTF8`.
+`rawbash -s` supports backslash continuations with both LF and CRLF. Put the backslash immediately before the newline, outside single quotes. `rawbash` parses CRLF script input directly, so no newline conversion or `igncr` is needed for the script text itself. When using `rawbash -s`, avoid running a fileless `grep` or bare `read` unexpectedly (they read from the same stdin stream). Keep binary pipelines and redirections inside rawbash. When reading UTF-8 files in PowerShell 5.1, use `Get-Content -LiteralPath $path -Encoding UTF8`.
 
 ## Critical Rules (Unlike Git Bash / MSYS2)
 
@@ -63,8 +63,8 @@ printf '%s\n' "$name"
      - `export PATH="$PWD/bin${PATH:+;$PATH}"`
      - Cross-platform scripts: `case $OSTYPE in mswin) sep=';' ;; *) sep=':' ;; esac; export PATH="$PWD/bin${PATH:+$sep$PATH}"`
 5. **Tool precedence (`--tools-first`):**
-   - By default, the 36 `bwtools` utilities live at the **end** of `PATH`, so existing tools (`git`, `rg`, `python`, `node`, `curl`, `tar`, `ssh`, GNU coreutils) always keep priority.
-   - Windows `System32` ships its own `find.exe`, `sort.exe`, and `timeout.exe` earlier in `PATH`. Pass `rawbash --tools-first -c '...'` (or `--tools=before-system32`, or set `RAWBASH_TOOLS_PRECEDENCE=before-system32`) whenever you want POSIX `find`/`sort`/`timeout` to win over `System32` automatically while still keeping user tools ahead of `bwtools`. Alternatively invoke `bwtools find ...`, `bwtools sort ...`, or `bwtools timeout ...`.
+   - Native rawbash, SDK and MCP default to `before-system32`. POSIX `find`, `sort` and `timeout` win over System32 while earlier PATH entries keep priority.
+   - `--tools-first` explicitly selects the default. Use `rawbash --tools=off` or MCP `--tools-precedence off` to preserve inherited order. Both accept `RAWBASH_TOOLS_PRECEDENCE=off`.
    - Every `bwtools` utility supports `--help` and standard exit codes.
 6. **CRLF from Windows CLI tools:**
    - Streams are raw binary by default (`\r` is preserved).
@@ -84,7 +84,7 @@ printf '%s\n' "$name"
 
 ## Quick Examples
 
-Run directly inside the rawbash MCP `bash` tool, or pipe from PowerShell 5.1 with `@' ... '@ | rawbash --tools-first -euo pipefail -s`:
+Run directly inside the rawbash MCP `bash` tool, or pipe from PowerShell 5.1 with `@' ... '@ | rawbash -euo pipefail -s`:
 
 ```bash
 # Recursive code search skipping binaries and build/VCS dirs

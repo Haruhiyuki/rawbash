@@ -5,6 +5,7 @@ export declare const BWTOOLS_APPLETS: readonly string[];
 export declare const DEFAULT_ALLOWLIST_WIN32: readonly string[];
 export declare const DEFAULT_ALLOWLIST_POSIX: readonly string[];
 
+export declare const DEFAULT_TOOLS_PRECEDENCE: 'before-system32';
 export type ToolsPrecedence = 'append' | 'before-system32' | 'prepend';
 export type EnvPolicy = 'inherit' | 'allowlist';
 
@@ -37,8 +38,10 @@ export interface EnsureToolsDirOptions extends ResolveOptions {
 }
 
 export interface CreateShellEnvOptions extends EnsureToolsDirOptions {
+    /** False skips SDK insertion. Native reordering stays off unless explicitly enabled via RAWBASH_TOOLS_PRECEDENCE in exec env or createShellEnv extraEnv. */
     includeTools?: boolean;
     toolsDir?: string;
+    /** Defaults to before-system32. */
     toolsPrecedence?: ToolsPrecedence;
     envPolicy?: EnvPolicy;
     allowEnv?: string[];
@@ -50,7 +53,9 @@ export interface ExecOptions extends ResolveOptions {
     cwd?: string;
     bashPath?: string;
     toolsDir?: string;
+    /** False skips SDK insertion. Native reordering stays off unless explicitly enabled via RAWBASH_TOOLS_PRECEDENCE in exec env or createShellEnv extraEnv. */
     includeTools?: boolean;
+    /** Defaults to before-system32. */
     toolsPrecedence?: ToolsPrecedence;
     envPolicy?: EnvPolicy;
     allowEnv?: string[];
@@ -134,7 +139,8 @@ export interface McpServerOptions {
     toolsDir?: string | null;
     env?: NodeJS.ProcessEnv | null;
     cwd?: string;
-    toolsPrecedence?: ToolsPrecedence;
+    /** Overrides env.RAWBASH_TOOLS_PRECEDENCE. Defaults to before-system32. */
+    toolsPrecedence?: ToolsPrecedence | 'tools-first' | 'off';
     envPolicy?: EnvPolicy;
     maxConcurrentCalls?: number;
     maxOutputBytes?: number;
@@ -174,12 +180,12 @@ export declare function resolveSkillTargets(options?: { homeDir?: string; extraS
 export declare function sdkToolsCacheDir(bwtoolsPath: string, options?: { cacheRoot?: string }): string;
 export declare function ensureToolsDir(targetDir?: string, options?: EnsureToolsDirOptions): string;
 export declare function ensureToolsDirAsync(targetDir?: string, options?: EnsureToolsDirOptions): Promise<string>;
-export declare function reorderPathForTools(
-    pathVal: string,
+export declare function reorderPathForTools<T extends string | null | undefined>(
+    pathVal: T,
     toolsDir: string,
     precedence?: ToolsPrecedence,
     options?: ReorderPathOptions
-): string;
+): T extends string ? string : T;
 export declare function filterEnv(baseEnv?: NodeJS.ProcessEnv, options?: FilterEnvOptions): NodeJS.ProcessEnv;
 export declare function createShellEnv(baseEnv?: NodeJS.ProcessEnv, options?: CreateShellEnvOptions): NodeJS.ProcessEnv;
 export declare function exec(command: string, options?: ExecOptions): Promise<ExecResult>;

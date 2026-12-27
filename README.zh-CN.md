@@ -13,7 +13,7 @@
 另有一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`awk`、`sed`、`diff`、`sha256sum`、`timeout` 等 36 个常用 Unix 命令打包成一个约 289 KB 的程序。
 
 ```powershell
-rawbash --tools-first -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
+rawbash -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
 ```
 
 ## 安装
@@ -73,7 +73,7 @@ rawbash 最初是为 AI 编程助手和自动化脚本设计的，平时当交�
   "mcpServers": {
     "rawbash": {
       "command": "rawbash-mcp",
-      "args": ["--tools-first"]
+      "args": []
     }
   }
 }
@@ -86,7 +86,7 @@ rawbash 最初是为 AI 编程助手和自动化脚本设计的，平时当交�
   "mcpServers": {
     "rawbash": {
       "command": "npx",
-      "args": ["-y", "@rawbash/cli", "mcp", "--tools-first"]
+      "args": ["-y", "@rawbash/cli", "mcp"]
     }
   }
 }
@@ -103,7 +103,6 @@ import { exec } from '@rawbash/cli';
 
 const res = await exec('find src -name "*.ts" | sort', {
   cwd: 'C:\\Projects\\my-app',
-  toolsPrecedence: 'before-system32',
   timeoutMs: 30_000,
 });
 ```
@@ -112,7 +111,7 @@ const res = await exec('find src -name "*.ts" | sort', {
 
 ### `--tools-first` 是什么
 
-36 个工具默认加在 `PATH` 的末尾，这样你已经装好的 `git`、`rg`、GNU coreutils 等仍然优先使用。但这也意味着 Windows `System32` 里自带的 `find.exe`、`sort.exe`、`timeout.exe` 会排在它们前面。加上 `--tools-first`（或设置环境变量 `RAWBASH_TOOLS_PRECEDENCE=before-system32`）后，这些工具会排到 `System32` 之前，而你自己装的工具依然排在最前。Agent 几乎总是需要 POSIX 版的 `find` 和 `sort`，所以上面的示例都加了这个参数。
+安装器仍把 `tools` 追加到 Windows 用户 `PATH` 末尾。rawbash、SDK 和 MCP 默认采用 `before-system32`，在进程内把工具目录放到 `System32` 前面，让 POSIX 版 `find`、`sort`、`timeout` 优先于 Windows 同名程序，同时保留更靠前的目录顺序。`--tools-first` 仍可作为显式选择默认模式的兼容别名。用 `rawbash --tools=off -c 'type -P find'` 保留继承的顺序，或设置 `RAWBASH_TOOLS_PRECEDENCE=off` 关闭原生 rawbash 和 MCP 的自动调整。
 
 ## 实测数据
 

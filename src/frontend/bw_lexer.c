@@ -56,9 +56,58 @@ bool bw_lex_name_char(char c) { return bw_lex_name_start(c) || digit(c); }
 static char peek(const BwLex *l, size_t n) {
     return n < l->len-l->pos ? l->src[l->pos+n] : 0;
 }
-static bool match(const BwLex *l, const char *s) {
-    size_t n = strlen(s);
-    return n <= l->len-l->pos && !memcmp(l->src+l->pos,s,n);
+size_t bw_continuation_len(const char *s, size_t n) {
+    if(n<2 || s[0]!='\\') return 0;
+    if(s[1]=='\n') return 2;
+    return n>=3 && s[1]=='\r' && s[2]=='\n' ? 3 : 0;
+}
+void bw_lex_note_tail(BwLex *l) {
+    if(l->pos==l->len && l->src==l->main_src && l->len==l->main_len &&
+       l->result->status==BW_PARSE_OK) l->result->trailing_continuation=true;
+}
+static size_t skip_at(const BwLex *l,size_t pos) {
+    size_t n;
+    while((n=bw_continuation_len(l->src+pos,l->len-pos))!=0) pos+=n;
+    return pos;
+}
+/* Mark only bytes consumed as continuations in the current context. */
+static void advance_to(BwLex *l,size_t end) {
+    while(l->pos<end) {
+        size_t n=bw_continuation_len(l->src+l->pos,end-l->pos);
+        if(!n) { ++l->pos; continue; }
+        if(!l->removed) l->removed=bw_lex_alloc(l,l->len,1);
+        if(l->removed) memset(l->removed+l->pos,1,n);
+        l->pos+=n;
+        bw_lex_note_tail(l);
+    }
+}
+static bool join_lines(BwLex *l) {
+    size_t start=l->pos;
+    advance_to(l,skip_at(l,start));
+    return l->pos!=start;
+}
+static char following(const BwLex *l) {
+    size_t p=skip_at(l,l->pos+1);
+    return p<l->len?l->src[p]:0;
+}
+static bool consume(BwLex *l,const char *s) {
+    size_t p=l->pos;
+    while(*s) {
+        if(p==l->len || l->src[p++]!=*s++) return false;
+        if(*s) p=skip_at(l,p);
+    }
+    advance_to(l,p);
+    return true;
+}
+static BwSlice spelling(BwLex *l,size_t start,size_t end,bool copy) {
+    size_t n=end-start;
+    if(!l->removed || !memchr(l->removed+start,1,n))
+        return copy?bw_lex_slice(l,l->src+start,n):(BwSlice){l->src+start,n};
+    char *buf=bw_lex_alloc(l,n+1,1);
+    if(!buf) return (BwSlice){0};
+    size_t used=0;
+    for(size_t i=start;i<end;++i) if(!l->removed[i]) buf[used++]=l->src[i];
+    return (BwSlice){buf,used};
 }
 static bool stopped(const BwLex *l) { return l->result->status != BW_PARSE_OK; }
 static bool in(char c, const char *s) { return c != 0 && strchr(s,c) != NULL; }
@@ -90,26 +139,29 @@ static BwWord *slice_arg(BwLex *l, bool offset) {
 }
 static BwWordPart parameter(BwLex *l, bool braced, WordMode enclosing) {
     BwWordPart p={0}; p.kind=BW_PART_PARAM;
+    join_lines(l);
     size_t start=l->pos;
-    if (braced && peek(l,0)=='#' && peek(l,1)!='}' &&
-        (bw_lex_name_start(peek(l,1)) || digit(peek(l,1)) || special_param(peek(l,1)))) {
+    if (braced && peek(l,0)=='#' && following(l)!='}' &&
+        (bw_lex_name_start(following(l)) || digit(following(l)) || special_param(following(l)))) {
         p.param.length=true; ++l->pos;
-    } else if (braced && peek(l,0)=='!' && peek(l,1)!='}') {
+    } else if (braced && peek(l,0)=='!' && following(l)!='}') {
         p.param.indirect=true; ++l->pos;
     }
+    join_lines(l);
     size_t name=l->pos;
     if (bw_lex_name_start(peek(l,0))) {
-        while (bw_lex_name_char(peek(l,0))) ++l->pos;
+        while (bw_lex_name_char(peek(l,0))) { ++l->pos; join_lines(l); }
     } else if (digit(peek(l,0))) {
         ++l->pos;
-        if (braced) while (digit(peek(l,0))) ++l->pos;
+        if (braced) { join_lines(l); while (digit(peek(l,0))) { ++l->pos; join_lines(l); } }
     } else if (special_param(peek(l,0))) ++l->pos;
     else { bw_lex_fail(l,peek(l,0)?BW_PARSE_ERROR:BW_PARSE_INCOMPLETE,"bad substitution"); return p; }
-    p.param.name=(char *)bw_lex_slice(l,l->src+name,l->pos-name).data;
+    p.param.name=(char *)spelling(l,name,l->pos,true).data;
+    join_lines(l);
     if (braced && peek(l,0)=='[') {
         ++l->pos;
         p.param.subscript=read_word(l,"]",WORD_SUBSCRIPT);
-        expect_char(l,']');
+        expect_char(l,']'); join_lines(l);
     }
     if (braced && peek(l,0)!='}' && !stopped(l)) {
         static const struct { const char *s; BwParamOp op; } ops[]={
@@ -124,11 +176,11 @@ static BwWordPart parameter(BwLex *l, bool braced, WordMode enclosing) {
             {",,",BW_PARAM_LOWER_ALL},{",",BW_PARAM_LOWER_ONE}
         };
         size_t i=0;
-        while (i<sizeof(ops)/sizeof(ops[0]) && !match(l,ops[i].s)) ++i;
+        while (i<sizeof(ops)/sizeof(ops[0]) && !consume(l,ops[i].s)) ++i;
         if (i==sizeof(ops)/sizeof(ops[0])) {
             bw_lex_fail(l,peek(l,0)?BW_PARSE_ERROR:BW_PARSE_INCOMPLETE,"bad substitution"); return p;
         }
-        p.param.op=ops[i].op; l->pos+=strlen(ops[i].s);
+        p.param.op=ops[i].op;
         if (p.param.op==BW_PARAM_SLICE) {
             p.param.offset=slice_arg(l,true);
             p.param.arg_word=p.param.offset;
@@ -141,7 +193,7 @@ static BwWordPart parameter(BwLex *l, bool braced, WordMode enclosing) {
             p.param.arg_word=read_word(l,"}",WORD_PARAM_DQ);
         else p.param.arg_word=param_arg(l,"}");
     }
-    p.text=bw_lex_slice(l,l->src+start,l->pos-start);
+    p.text=spelling(l,start,l->pos,true);
     if (braced) expect_char(l,'}');
     return p;
 }
@@ -150,18 +202,17 @@ BwSlice bw_lex_arith(BwLex *l) {
     if(!bw_lex_enter(l)) return (BwSlice){0};
     while (l->pos<l->len && !stopped(l)) {
         char c=peek(l,0);
-        if (c==')' && !nested && peek(l,1)==')') {
-            BwSlice s=bw_lex_slice(l,l->src+start,l->pos-start);
-            l->pos+=2; --l->depth; return s;
+        if (c==')' && !nested && following(l)==')') {
+            BwSlice s=spelling(l,start,l->pos,true);
+            consume(l,"))"); --l->depth; return s;
         }
-        if(c=='$' && peek(l,1)=='(') {
-            l->pos+=2;
+        if(consume(l,"$(")) {
+            join_lines(l);
             if(peek(l,0)=='(') { ++l->pos; (void)bw_lex_arith(l); }
             else { size_t end=l->pos; (void)bw_parse_cmdsub(l,&end); }
             continue;
         }
-        if(c=='$' && peek(l,1)=='{') {
-            l->pos+=2;
+        if(consume(l,"${")) {
             if(bw_lex_enter(l)) { (void)parameter(l,true,WORD_NORMAL); --l->depth; }
             continue;
         }
@@ -178,11 +229,13 @@ BwSlice bw_lex_arith(BwLex *l) {
         if(c=='`') {
             ++l->pos;
             while(l->pos<l->len && peek(l,0)!='`') {
+                if(join_lines(l)) continue;
                 if(peek(l,0)=='\\' && l->pos+1<l->len) ++l->pos;
                 ++l->pos;
             }
             expect_char(l,'`'); continue;
         }
+        if(join_lines(l)) continue;
         if (c=='(') ++nested;
         else if (c==')' && nested) --nested;
         if (c=='\\' && l->pos+1<l->len) ++l->pos;
@@ -259,22 +312,24 @@ static bool plain_mode(WordMode mode) {
 }
 static void dollar(BwLex *l,BwWord *w,WordMode mode) {
     size_t raw_start=l->pos++;
+    join_lines(l);
     BwWordPart p={0};
     if(mode==WORD_DELIM || mode==WORD_DELIM_DOUBLE) {
         if(mode==WORD_DELIM && peek(l,0)=='\'') {
             ++l->pos; ansi_quote(l,w); return;
         }
-        if(match(l,"((")) { l->pos+=2; (void)bw_lex_arith(l); }
+        if(consume(l,"((")) { (void)bw_lex_arith(l); }
         else if(peek(l,0)=='(') { ++l->pos; size_t end=l->pos; (void)bw_parse_cmdsub(l,&end); }
         else if(peek(l,0)=='{') {
             ++l->pos;
             if(bw_lex_enter(l)) { (void)parameter(l,true,WORD_NORMAL); --l->depth; }
         }
-        literal(l,w,BW_PART_LITERAL,l->src+raw_start,l->pos-raw_start);
+        BwWordPart delim={0}; delim.kind=BW_PART_LITERAL;
+        delim.text=spelling(l,raw_start,l->pos,true); part(l,w,delim);
         return;
     }
-    if (match(l,"((")) {
-        l->pos+=2; p.kind=BW_PART_ARITH; p.text=bw_lex_arith(l); part(l,w,p);
+    if (consume(l,"((")) {
+        p.kind=BW_PART_ARITH; p.text=bw_lex_arith(l); part(l,w,p);
     } else if (peek(l,0)=='(') {
         ++l->pos; size_t start=l->pos,end=start;
         if (bw_parse_cmdsub(l,&end)) {
@@ -292,9 +347,10 @@ static void dollar(BwLex *l,BwWord *w,WordMode mode) {
 static void backtick(BwLex *l,BwWord *w) {
     ++l->pos; BwStrBuf b; bw_sb_init(&b);
     while(l->pos<l->len && peek(l,0)!='`' && !stopped(l)) {
+        if(join_lines(l)) continue;
         char c=l->src[l->pos++];
-        if(c=='\\' && in(peek(l,0),"$`\\\n")) {
-            c=l->src[l->pos++]; if(c=='\n') continue;
+        if(c=='\\' && in(peek(l,0),"$`\\")) {
+            c=l->src[l->pos++];
         }
         sb_char(l,&b,c);
     }
@@ -320,7 +376,7 @@ static void nest_char(Nest *n,char c,WordMode mode) {
 /* 与命令替换复用递归解析器，完整覆盖嵌套语法和 here-document。 */
 static bool procsub_start(const BwLex *l, WordMode mode) {
     return (mode==WORD_NORMAL || mode==WORD_DELIM || mode==WORD_SUBSCRIPT || mode==WORD_REGEX) &&
-        in(peek(l,0),"<>") && peek(l,1)=='(';
+        in(peek(l,0),"<>") && following(l)=='(';
 }
 static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {
     Nest nest={0};
@@ -329,18 +385,21 @@ static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {
     while(l->pos<l->len && !stopped(l) && (!word_stop(peek(l,0),stops,mode,nest) || procsub_start(l,mode))) {
         char c=peek(l,0);
         if(procsub_start(l,mode)) {
-            l->pos+=2;
+            size_t op=l->pos;
+            ++l->pos; join_lines(l); ++l->pos;
             size_t start=l->pos,end=start;
             if(bw_parse_cmdsub(l,&end)) {
-                if(mode==WORD_DELIM)
-                    literal(l,w,BW_PART_LITERAL,l->src+start-2,l->pos-start+2);
+                if(mode==WORD_DELIM) {
+                    BwWordPart delim={0}; delim.kind=BW_PART_LITERAL;
+                    delim.text=spelling(l,op,l->pos,true); part(l,w,delim);
+                }
                 else literal(l,w,c=='<'?BW_PART_PROCSUB_IN:BW_PART_PROCSUB_OUT,l->src+start,end-start);
             }
         } else if(c=='\\') {
+            if(join_lines(l)) continue;
             ++l->pos;
             if(l->pos==l->len) { incomplete(l,"unexpected EOF after backslash"); break; }
             char d=peek(l,0);
-            if(d=='\n') { ++l->pos; continue; }
             if (((mode==WORD_DOUBLE || mode==WORD_DELIM_DOUBLE || mode==WORD_PARAM_DQ) && !in(d,"$\\\"`")) || (mode==WORD_HEREDOC && !in(d,"$\\`"))) {
                 literal(l,w,BW_PART_LITERAL,"\\",1);
             } else {
@@ -361,19 +420,26 @@ static BwWord *read_word(BwLex *l,const char *stops,WordMode mode) {
         else if(c=='`' && mode!=WORD_DELIM && mode!=WORD_DELIM_DOUBLE) backtick(l,w);
         else if(c=='~' && mode==WORD_NORMAL && !w->part_count) {
             size_t start=l->pos++;
-            while(l->pos<l->len && !in(peek(l,0),"/:$\"`'\\") && !in(peek(l,0),stops) && !procsub_start(l,mode)) ++l->pos;
-            literal(l,w,procsub_start(l,mode)?BW_PART_LITERAL:BW_PART_TILDE,l->src+start,l->pos-start);
+            join_lines(l);
+            while(l->pos<l->len && !in(peek(l,0),"/:$\"`'\\") && !in(peek(l,0),stops) && !procsub_start(l,mode)) {
+                ++l->pos; join_lines(l);
+            }
+            BwWordPart tilde={0};
+            tilde.kind=procsub_start(l,mode)?BW_PART_LITERAL:BW_PART_TILDE;
+            tilde.text=spelling(l,start,l->pos,true); part(l,w,tilde);
         } else {
             size_t start=l->pos++;
             nest_char(&nest,c,mode);
+            join_lines(l);
             while(l->pos<l->len && !word_stop(peek(l,0),stops,mode,nest) &&
                   !procsub_start(l,mode) && !in(peek(l,0),"$`\\") &&
                   !(plain_mode(mode) && in(peek(l,0),"'"))) {
                 if ((plain_mode(mode) || mode==WORD_PARAM_DQ) && peek(l,0)=='"') break;
                 nest_char(&nest,peek(l,0),mode);
-                ++l->pos;
+                ++l->pos; join_lines(l);
             }
-            literal(l,w,BW_PART_LITERAL,l->src+start,l->pos-start);
+            BwWordPart plain={0}; plain.kind=BW_PART_LITERAL;
+            plain.text=spelling(l,start,l->pos,true); part(l,w,plain);
         }
     }
     return w;
@@ -382,30 +448,31 @@ BwWord *bw_lex_word(BwLex *l,const char *stops,bool whole,bool heredoc) {
     return read_word(l,whole?"":stops,heredoc?WORD_HEREDOC:WORD_NORMAL);
 }
 BwWord *bw_lex_span(BwLex *l,const char *s,size_t n,bool heredoc) {
-    BwLex sub=*l; sub.src=s; sub.len=n; sub.pos=0;
+    BwLex sub=*l; sub.src=s; sub.len=n; sub.pos=0; sub.removed=NULL; sub.main_src=NULL;
     return bw_lex_word(&sub,"",true,heredoc);
 }
 BwToken bw_lex_next(BwLex *l) {
     BwToken t={0}; t.fd=-1;
     while(l->pos<l->len && !stopped(l)) {
         if(in(peek(l,0)," \t")) ++l->pos;
-        else if(match(l,"\\\n")) l->pos+=2;
+        else if(join_lines(l)) continue;
         else if(peek(l,0)=='#') while(l->pos<l->len && peek(l,0)!='\n') ++l->pos;
         else break;
     }
     t.raw=l->src+l->pos;
     if(l->pos==l->len || stopped(l)) return t;
     size_t start=l->pos, p=start;
-    while(p<l->len && digit(l->src[p])) ++p;
+    while(p<l->len && digit(l->src[p])) p=skip_at(l,p+1);
+    size_t after=p<l->len?skip_at(l,p+1):p;
     if(p>start && p<l->len && in(l->src[p],"<>") && !l->cond_mode &&
-        !(p+1<l->len && l->src[p+1]=='(')) {
+        !(after<l->len && l->src[after]=='(')) {
         int fd=0;
-        for(size_t i=start;i<p;++i) {
+        for(size_t i=start;i<p;i=skip_at(l,i+1)) {
             int d=l->src[i]-'0';
             if(fd>(INT_MAX-d)/10) { bw_lex_fail(l,BW_PARSE_ERROR,"file descriptor out of range"); return t; }
             fd=fd*10+d;
         }
-        t.fd=fd; l->pos=p;
+        t.fd=fd; advance_to(l,p);
     }
     if(l->regex_mode) {
         l->regex_mode=false;
@@ -422,21 +489,21 @@ BwToken bw_lex_next(BwLex *l) {
         {"<&",BW_REDIR_DUP_IN},{">&",BW_REDIR_DUP_OUT},{"<",BW_REDIR_IN},{">",BW_REDIR_OUT}
     };
     if(!l->cond_mode && !procsub_start(l,WORD_NORMAL)) for(size_t i=0;i<sizeof(redirs)/sizeof(redirs[0]);++i) {
-        if(match(l,redirs[i].s)) {
-            t.kind=TK_REDIR; t.redir=redirs[i].k; l->pos+=strlen(redirs[i].s); goto done;
+        if(consume(l,redirs[i].s)) {
+            t.kind=TK_REDIR; t.redir=redirs[i].k; goto done;
         }
     }
     static const struct { const char *s; BwTokenKind k; } tokens[]={
         {";;&",TK_CONT},{";;",TK_DSEMI},{";&",TK_FALL},{"&&",TK_AND},{"||",TK_OR},
         {"|&",TK_PIPE_ERR},{"\n",TK_NL},{";",TK_SEMI},{"&",TK_AMP},{"|",TK_PIPE},{"(",TK_LP},{")",TK_RP}
     };
-    if(!l->cond_mode && match(l,"((")) {
-        l->pos+=2; t.kind=TK_ARITH;
-        BwSlice expr=bw_lex_arith(l);
-        t.raw=expr.data; t.len=expr.len; return t;
+    if(!l->cond_mode && consume(l,"((")) {
+        t.kind=TK_ARITH;
+        t.spelling=bw_lex_arith(l);
+        t.len=l->pos-start; return t;
     }
     for(size_t i=0;i<sizeof(tokens)/sizeof(tokens[0]);++i) {
-        if(match(l,tokens[i].s)) { t.kind=tokens[i].k; l->pos+=strlen(tokens[i].s); goto done; }
+        if(consume(l,tokens[i].s)) { t.kind=tokens[i].k; goto done; }
     }
     t.kind=TK_WORD;
     if(l->cond_mode && in(peek(l,0),"<>") && !procsub_start(l,WORD_NORMAL)) {
@@ -446,23 +513,26 @@ BwToken bw_lex_next(BwLex *l) {
     }
     /* 数组赋值/下标中的空白、括号和展开属于同一词。 */
     if(l->assignment_mode && !l->cond_mode && !l->delim_mode && bw_lex_name_start(peek(l,0))) {
-        size_t id=l->pos+1;
-        while(id<l->len && bw_lex_name_char(l->src[id])) ++id;
+        size_t id=skip_at(l,l->pos+1);
+        while(id<l->len && bw_lex_name_char(l->src[id])) id=skip_at(l,id+1);
         if(id<l->len && l->src[id]=='[') {
             BwParseResult probe_result={0};
             BwLex probe=*l; probe.pos=id+1; probe.result=&probe_result;
             (void)read_word(&probe,"]",WORD_SUBSCRIPT);
             size_t end=probe.pos;
             if(probe_result.status==BW_PARSE_OK && end<l->len && l->src[end]==']') {
-                size_t eq=end+1;
-                if(eq<l->len && l->src[eq]=='+') ++eq;
+                size_t eq=skip_at(l,end+1);
+                if(eq<l->len && l->src[eq]=='+') eq=skip_at(l,eq+1);
                 if(eq<l->len && l->src[eq]=='=') {
-                    l->pos=eq+1;
+                    l->removed=probe.removed;
+                    advance_to(l,id+1);
+                    l->pos=end;
+                    advance_to(l,eq+1);
                     t.word=read_word(l," \t\n;&|()<>",WORD_NORMAL);
                     if(t.word) {
                         /* 原始下标交由赋值解析器拆解；这一步只确定词边界。 */
                         BwWordPart prefix={0}; prefix.kind=BW_PART_LITERAL;
-                        prefix.text=bw_lex_slice(l,l->src+start,eq+1-start);
+                        prefix.text=spelling(l,start,eq+1,true);
                         BwWordPart *parts=bw_lex_alloc(l,(t.word->part_count+1)*sizeof(*parts),_Alignof(BwWordPart));
                         if(parts) {
                             parts[0]=prefix;
@@ -473,10 +543,26 @@ BwToken bw_lex_next(BwLex *l) {
                     goto done;
                 }
             }
+            /* Failed lookahead must not leave marks in a shared source map. */
+            if(l->removed) memset(l->removed+id,0,end-id);
+            if(l->probe_mode && l->src==l->main_src && end==l->len &&
+               (probe_result.status==BW_PARSE_INCOMPLETE || probe_result.trailing_continuation)) {
+                l->pos=end;
+                incomplete(l,"continued array assignment");
+                goto done;
+            }
         }
     }
     t.word=read_word(l," \t\n;&|()<>",l->delim_mode?WORD_DELIM:WORD_NORMAL);
 done:
+    /* A partial operator may still change kind on the next physical line. */
+    if(l->probe_mode && l->src==l->main_src && l->pos<l->len &&
+       (t.kind==TK_LP || t.kind==TK_SEMI || t.kind==TK_PIPE || t.kind==TK_AMP ||
+        t.kind==TK_DSEMI || t.kind==TK_REDIR) && skip_at(l,l->pos)==l->len) {
+        join_lines(l);
+        incomplete(l,"continued operator");
+    }
     t.len=l->pos-start;
+    t.spelling=spelling(l,start,l->pos,false);
     return t;
 }

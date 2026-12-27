@@ -2,6 +2,8 @@
 
 This page describes how the coding-agent numbers in the README were measured, so you can judge them (or rerun something similar) yourself.
 
+> These measurements used an earlier release that left PATH order unchanged by default. Current releases default to `before-system32`.
+
 ## Setup
 
 - **Machine:** Windows 11, Windows PowerShell 5.1, Node.js, Git for Windows.

@@ -26,11 +26,11 @@ bash [option ...] -c command_string [command_name [arg ...]]
 
 Flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>`, `+o <opt>`, `--login`, `--norc`, `--noprofile`, `--tools-first`, `--tools=<off|before-system32|prepend>`, `--version`, `--help`, `--`.
 
-Tool precedence options (opt-in, off by default):
+Tool precedence options (default `before-system32`):
 - `--tools-first` / `--tools=before-system32`: inserts the sibling `tools` directory (or `RAWBASH_TOOLS_DIR`) immediately before `System32` in `PATH` so POSIX `find`, `sort`, and `timeout` win over Windows `System32` while keeping earlier user tools intact.
 - `--tools=prepend`: places `tools` at the front of `PATH`.
 - `--tools=off`: disables automatic `PATH` reordering (overrides `RAWBASH_TOOLS_PRECEDENCE`).
-- Environment variables: `RAWBASH_TOOLS_PRECEDENCE` (`off` | `before-system32` | `prepend`), `RAWBASH_TOOLS_DIR` (explicit tools directory override).
+- Environment variables: `RAWBASH_TOOLS_PRECEDENCE` (`off` | `before-system32` (default) | `prepend`), `RAWBASH_TOOLS_DIR` (explicit tools directory override).
 
 ## Utilities
 
@@ -76,7 +76,7 @@ npx @rawbash/cli install   [--prefix <dir>] [--from <dir>] [--skill-dir <dir>] [
 npx @rawbash/cli upgrade   [--prefix <dir>] [--from <dir>] [--version <vX.Y.Z|latest>] [--check] [--force]
 npx @rawbash/cli uninstall [--prefix <dir>] [--no-path]
 npx @rawbash/cli doctor    [--prefix <dir>] [--offline]
-npx @rawbash/cli mcp       [--cwd <dir>] [--from <dir>] [--tools-first] [--tools-precedence <append|before-system32|prepend>] [--max-concurrent <n>]
+npx @rawbash/cli mcp       [--cwd <dir>] [--from <dir>] [--tools-first] [--tools-precedence <append|before-system32|prepend|off>] [--max-concurrent <n>]
 npx @rawbash/cli path      [--from <dir>]
 npx @rawbash/cli skill-path
 ```
@@ -101,10 +101,11 @@ import { exec, bashPath, createShellEnv } from '@rawbash/cli';
 
 | Export | Description |
 |---|---|
-| `exec(cmd, opts?)` | High-level async execution with timeout, `AbortSignal`, streaming callbacks, shared byte cap, `allowlist` env isolation (default), and `toolsPrecedence`. |
+| `exec(cmd, opts?)` | High-level async execution with timeout, `AbortSignal`, streaming callbacks, shared byte cap, `allowlist` env isolation (default), and `toolsPrecedence` (default `before-system32`). |
 | `bashPath`, `bwtoolsPath` | Paths to the bundled executables (auto-rewrites Electron `app.asar` to `app.asar.unpacked`). Override with `RAWBASH_BIN_DIR`. |
 | `skillPath`, `tryResolveSkillPath()` | Lazy path to the bundled `SKILL.md` (`null` if stripped by a bundler). |
 | `ensureToolsDir(dir?)`, `ensureToolsDirAsync(dir?)` | Atomically expands the 36 utilities into a content-hashed SDK cache (never deletes caller-owned non-empty directories). |
+| `DEFAULT_TOOLS_PRECEDENCE` | `before-system32` for SDK and MCP. MCP accepts `--tools-precedence off` or `RAWBASH_TOOLS_PRECEDENCE=off` to skip insertion. |
 | `createShellEnv(env?, opts?)` | Returns a filtered/reordered copy of `env` supporting `toolsPrecedence` (`append` \| `before-system32` \| `prepend`) and `envPolicy` (`inherit` \| `allowlist`). |
 | `reorderPathForTools()`, `filterEnv()` | Low-level `PATH` precedence and case-insensitive env isolation helpers. |
 | `startMcpServer(opts?)` | Starts the zero-dependency stdio MCP server programmatically. |

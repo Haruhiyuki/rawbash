@@ -114,7 +114,15 @@ static void tools_cli(const char *exe)
     const char *off[] = {exe, "--tools=off", "-c", script};
     const char *invalid[] = {exe, "--tools=bogus", "-c", "echo BAD"};
     const char *stop[] = {exe, "-c", "--", "printf '%s' \"$1\"", "name", "--tools=bogus"};
+#ifdef _WIN32
+    cli(sh, plain, 3, NULL, before.data, 0);
+    cli_env(sh, "RAWBASH_TOOLS_PRECEDENCE", "invalid");
+    cli(sh, plain, 3, NULL, before.data, 0);
+    cli_env(sh, "RAWBASH_TOOLS_PRECEDENCE", "");
+    cli(sh, plain, 3, NULL, before.data, 0);
+#else
     cli(sh, plain, 3, NULL, original.data, 0);
+#endif
     cli(sh, first, 4, NULL, before.data, 0);
     cli(sh, long_first, 4, NULL, before.data, 0);
     cli(sh, front, 4, NULL, prepend.data, 0);
@@ -122,6 +130,8 @@ static void tools_cli(const char *exe)
     cli(sh, plain, 3, NULL, prepend.data, 0);
     cli(sh, off, 4, NULL, original.data, 0);
     cli(sh, first, 4, NULL, before.data, 0);
+    const char *last[] = {exe, "--tools=prepend", "--tools=off", "-c", script};
+    cli(sh, last, 5, NULL, original.data, 0);
     cli(sh, invalid, 4, NULL, "", 2);
     cli(sh, stop, 6, NULL, "--tools=bogus", 0);
     cli_env(sh, "RAWBASH_TOOLS_PRECEDENCE", "before-system32");
@@ -169,11 +179,21 @@ static void tools_cli(const char *exe)
     cli(sh, staged, 4, NULL, "user", 0);
     CHECK(bw_pal_mkdir(full.data, "tools", NULL));
     CHECK(bw_pal_resolve_path(full.data, "tools", &invalid_dir));
+#ifdef _WIN32
+    cli(sh, staged, 4, NULL, "user", 0);
+    BwStrBuf marker={0};
+    CHECK(bw_pal_resolve_path(invalid_dir.data, "sort.exe", &marker));
+    CHECK(bw_pal_hardlink_or_copy(exe, marker.data, NULL, NULL));
+#endif
     bw_sb_clear(&tail);
     CHECK(bw_sb_appendf(&tail, "%s%cuser", invalid_dir.data, sep));
     cli(sh, staged, 4, NULL, tail.data, 0);
     CHECK(bw_var_unset(sh, "RAWBASH_TOOLS_DIR"));
     cli(sh, staged, 4, NULL, tail.data, 0);
+#ifdef _WIN32
+    CHECK(bw_pal_unlink(full.data, marker.data, false, NULL));
+    bw_sb_destroy(&marker);
+#endif
     CHECK(bw_pal_unlink(full.data, staged_exe.data, false, NULL));
     CHECK(bw_pal_rmdir(full.data, "bin", NULL));
     CHECK(bw_pal_rmdir(full.data, "tools", NULL));
@@ -217,20 +237,23 @@ static void history_cli(const char *exe)
     cli(sh,args,2,"echo hello\nexit\n","default\nhello\n",0);
     CHECK(!bw_pal_stat(full.data,".bash_history",true,&st));
     history_rc(full.data,"HISTFILE=\n");
+    cli(sh,args,2,"trap 'echo done' EXIT\necho a\\\nb\\\n","ab\ndone\n",0);
+    cli(sh,args,2,"false\n\\\n","",1);
+    cli(sh,args,2,"echo 'open\n","",2);
     cli(sh,args,2,"echo hello\nexit\n","hello\n",0);
     CHECK(!bw_pal_stat(full.data,".bash_history",true,&st));
     history_rc(full.data,"HISTSIZE=0\n");
     cli(sh,args,2,"echo hello\nhistory\nexit\n","hello\n",0);
     history_file_expect(full.data,"");
     history_rc(full.data,"HISTSIZE=10; HISTFILESIZE=10\n");
-    cli(sh,args,2,"echo hello\nexit\n","hello\n",0);
-    history_file_expect(full.data,"echo hello\nexit\n");
+    cli(sh,args,2,"# remember me\necho hello\nexit\n","hello\n",0);
+    history_file_expect(full.data,"# remember me\necho hello\nexit\n");
     cli(sh,args,2,"unset HISTFILE\nexit\n","",0);
-    history_file_expect(full.data,"echo hello\nexit\n");
+    history_file_expect(full.data,"# remember me\necho hello\nexit\n");
     cli(sh,args,2,"HISTFILE=\nexit\n","",0);
-    history_file_expect(full.data,"echo hello\nexit\n");
+    history_file_expect(full.data,"# remember me\necho hello\nexit\n");
     cli(sh,args,2,"HISTSIZE=0; history\nexit\n","",0);
-    history_file_expect(full.data,"echo hello\nexit\n");
+    history_file_expect(full.data,"# remember me\necho hello\nexit\n");
     history_rc(full.data,"HISTFILESIZE=0\n");
     cli(sh,args,2,"echo hello\nexit\n","hello\n",0);
     history_file_expect(full.data,"");
@@ -249,6 +272,18 @@ static void bom_cli(const char *exe)
 
     const char *stdin_s[] = {exe, "-s"};
     const char *stdin_imp[] = {exe};
+    cli(sh, stdin_s, 2, "false\n\\\n", "", 1);
+    cli(sh, stdin_s, 2, "printf x\\\n", "x", 0);
+    cli(sh, stdin_imp, 1, "false |\\\n| echo yes 2\\\n>&1\n", "yes\n", 0);
+    cli(sh, stdin_s, 2, "false\n\\\necho $?\n", "1\n", 0);
+    cli(sh, stdin_s, 2, "then\\\nx=ok\necho $thenx\n", "ok\n", 0);
+    cli(sh, stdin_s, 2, "f(\\\n) { echo ok; }\nf\n", "ok\n", 0);
+    cli(sh, stdin_s, 2, "f() i\\\nf true; then echo ok; fi\nf\n", "ok\n", 0);
+    cli(sh, stdin_s, 2, "a[(1+\\\n2)]=ok; echo ${a[3]}\n", "ok\n", 0);
+    cli(sh, stdin_s, 2, "read x <<E\nE\\\r\nb\nE\necho $x\n", "Eb\n", 0);
+    cli(sh, stdin_s, 2, "a\\\nb=ok; ab+\\\n=x; echo $a\\\nb ${ab} ${z:\\\n-d}\n", "okx okx d\n", 0);
+    cli(sh, stdin_s, 2, "a=\\\n([1]\\\n=x); a[1+\\\n2]=y; echo ${a[1]} ${a[3]}\n", "x y\n", 0);
+    cli(sh, stdin_s, 2, "[[ abc =\\\n~ ^a ]] &\\\n& echo $\\\n((1+2)\\\n) $\\\n(printf ok)\n", "3 ok\n", 0);
     /* -s 与隐式 stdin：普通命令、CRLF、read 不预读、多行 if、heredoc、仅 BOM。 */
     cli(sh, stdin_s, 2, "\xef\xbb\xbf" "printf 'ok'\n", "ok", 0);
     cli(sh, stdin_imp, 1, "\xef\xbb\xbf" "printf 'imp'\n", "imp", 0);

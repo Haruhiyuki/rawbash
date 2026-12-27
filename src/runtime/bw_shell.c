@@ -103,7 +103,8 @@ static void host_env(const char *name, size_t n, const char *val, size_t len, vo
     BwShell *sh = ud;
     char *key = bw_dup(name, n), *value = bw_dup(val, len);
 #ifdef _WIN32
-    static const char *const canonical[] = {"PATH", "HOME", "TMPDIR", "USERPROFILE", "TEMP", "TMP"};
+    static const char *const canonical[] = {"PATH", "HOME", "TMPDIR", "USERPROFILE", "TEMP", "TMP",
+        "RAWBASH_TOOLS_PRECEDENCE", "RAWBASH_TOOLS_DIR"};
     if (key) {
         for (size_t i = 0; i < sizeof(canonical)/sizeof(canonical[0]); ++i) {
             const char *canon = canonical[i];
