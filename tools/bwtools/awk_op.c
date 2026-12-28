@@ -65,7 +65,7 @@ typedef struct {
     size_t nf;
 } Awk;
 
-static void awk_fail(Awk *a,const char *message)
+static _Noreturn void awk_fail(Awk *a,const char *message)
 {
     diagnostic(a->tool,NULL,message,0);
     longjmp(*a->fail,1);
@@ -637,7 +637,6 @@ static Lvalue lvalue(Awk *a,Node *n)
     if (n->op==A_INDEX) return (Lvalue){n->s,str(a,eval(a,n->a)),0,false};
     if (n->op==A_FIELD) return (Lvalue){NULL,NULL,field_index(a,eval(a,n->a)),true};
     awk_fail(a,"expected awk variable");
-    return (Lvalue){0};
 }
 static Value load(Awk *a,Lvalue l)
 {
@@ -821,7 +820,6 @@ static Value call(Awk *a,Node *n)
         return number_value((double)count);
     }
     awk_fail(a,"unknown awk function");
-    return number_value(0);
 }
 static Value eval_inner(Awk *a,Node *n)
 {
@@ -882,7 +880,6 @@ static Value eval_inner(Awk *a,Node *n)
         case A_GE: return number_value(cmp>=0);
         default: awk_fail(a,"invalid awk expression");
     }
-    return number_value(0);
 }
 static Value eval(Awk *a,Node *n)
 {
@@ -990,7 +987,6 @@ static int execute_inner(Awk *a,Node *n)
         }
         default: awk_fail(a,"invalid awk statement");
     }
-    return 0;
 }
 static int execute(Awk *a,Node *n)
 {

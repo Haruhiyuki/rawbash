@@ -313,7 +313,7 @@ static bool copy_child(const char *name, bool is_dir, void *userdata)
 
 typedef struct MoveEntry {
     struct MoveEntry *next;
-    char name[];
+    char *name;
 } MoveEntry;
 typedef struct { MoveEntry *first, *last; bool ok; } MoveEntries;
 static bool collect_move_entry(const char *name, bool dir, void *ud)
@@ -324,6 +324,7 @@ static bool collect_move_entry(const char *name, bool dir, void *ud)
     MoveEntry *entry = malloc(sizeof(*entry)+n+1);
     if (!entry) { entries->ok = false; return false; }
     entry->next = NULL;
+    entry->name = (char *)(entry + 1);
     memcpy(entry->name, name, n+1);
     if (entries->last) entries->last->next = entry;
     else entries->first = entry;
