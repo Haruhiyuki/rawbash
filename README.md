@@ -13,7 +13,7 @@ A Bash 5.2–compatible shell for Windows, written from scratch in C11. It runs 
 An optional companion, `bwtools.exe`, bundles 36 common Unix utilities (`ls`, `grep`, `find`, `awk`, `sed`, `diff`, `sha256sum`, `timeout`, …) into one ~289 KB binary.
 
 ```powershell
-rawbash -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
+'find src -name "*.ts" | xargs grep -n TODO' | rawbash -euo pipefail -s
 ```
 
 ## Install
@@ -74,6 +74,8 @@ On Windows, coding agents usually fall back to PowerShell, where Bash habits bre
   }
 }
 ```
+
+If your client hasn't reloaded User `PATH` yet, set `"command"` to `%LOCALAPPDATA%\rawbash\bin\rawbash-mcp.cmd` (expanded to its absolute path). The MCP `bash` tool is designed for synchronous commands whose process tree is cleaned up on exit or timeout; for persistent GUIs or services, use `rawbash --launch` outside MCP.
 
 If you haven't installed rawbash, launch it through `npx` instead:
 

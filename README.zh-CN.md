@@ -13,7 +13,7 @@
 另有一个可选的 `bwtools.exe`，把 `ls`、`grep`、`find`、`awk`、`sed`、`diff`、`sha256sum`、`timeout` 等 36 个常用 Unix 命令打包成一个约 289 KB 的程序。
 
 ```powershell
-rawbash -euo pipefail -c 'find src -name "*.ts" | xargs grep -n TODO'
+'find src -name "*.ts" | xargs grep -n TODO' | rawbash -euo pipefail -s
 ```
 
 ## 安装
@@ -78,6 +78,8 @@ rawbash 最初是为 AI 编程助手和自动化脚本设计的，平时当交�
   }
 }
 ```
+
+如果客户端尚未重载用户 `PATH`，可直接把 `"command"` 填为 `%LOCALAPPDATA%\rawbash\bin\rawbash-mcp.cmd` 的绝对路径。MCP `bash` 工具用于同步执行并在退出或超时时清理进程树；需要跨命令存活的 GUI 或常驻服务请在外层使用 `rawbash --launch`。
 
 如果没有事先安装，可以改用 `npx` 启动：
 

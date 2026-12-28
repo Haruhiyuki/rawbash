@@ -54,8 +54,8 @@ The installer appends `tools` to the Windows User `PATH`. Native rawbash, the SD
 ### A. Direct CLI / Non-MCP Agent Calls (`rawbash.exe`)
 
 ```powershell
-# Default order
-rawbash -euo pipefail -c 'find src -name "*.ts" | sort | head -n 10'
+# Default order (pipe via -s when scripts contain double quotes under PowerShell 5.1)
+'find src -name "*.ts" | sort | head -n 10' | rawbash -euo pipefail -s
 
 # Choose a mode explicitly
 rawbash --tools=before-system32 -c 'type -P find; type -P sort; type -P timeout'

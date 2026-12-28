@@ -6,9 +6,9 @@
 rawbash --launch [--cwd DIR] [--log FILE] [--tools-first | --tools=MODE] [--] PROGRAM [ARG ...]
 ```
 
-Run directly from PowerShell for a GUI or service. Outer Windows jobs still control descendants, including nested launches from ordinary shell, SDK or MCP commands. Shell flags are invalid. Options stop at PROGRAM and subsequent arguments pass through unchanged. Both `--cwd=DIR` and `--log=FILE` work. Relative program and log paths use the selected working directory. Standard input reads EOF. Output and errors go to NUL or append to FILE.
+Run directly from PowerShell for a GUI or service. Outer Windows jobs still control descendants, including nested launches from ordinary shell, SDK or MCP commands. Shell flags are invalid. Options stop at PROGRAM and subsequent arguments pass through unchanged. Both `--cwd=DIR` and `--log=FILE` work. Relative program and log paths use the selected working directory. Standard input reads EOF. Output and errors go to NUL by default or append to FILE opened as an ordinary filesystem path (never virtualized via `/dev/null`).
 
-Success prints the initial PID and exits 0 without waiting for readiness. A launcher may exit before its descendants. Arrange shutdown separately. Exit codes are 2 for usage, 127 for missing programs, 126 for denied execution, directories or unsafe batch arguments, and 1 for setup failures.
+Success publishes the initial PID to stdout before committing persistence and exits 0 without waiting for readiness; if writing the PID fails (for example, closed stdout or a broken pipe), the temporary launch job is terminated and rawbash exits non-zero. A launcher may exit before its descendants. Arrange shutdown separately. Exit codes are 2 for usage, 127 for missing programs, 126 for denied execution, directories or unsafe batch arguments, and 1 for setup or publication failures.
 
 ## Builtins
 
@@ -32,9 +32,10 @@ Success prints the initial PID and exits 0 without waiting for readiness. A laun
 ```text
 bash [option ...] [script-file [arg ...]]
 bash [option ...] -c command_string [command_name [arg ...]]
+rawbash --launch [--cwd DIR] [--log FILE] [--tools-first | --tools=MODE] [--] PROGRAM [ARG ...]
 ```
 
-Flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>`, `+o <opt>`, `--login`, `--norc`, `--noprofile`, `--tools-first`, `--tools=<off|before-system32|prepend>`, `--version`, `--help`, `--`.
+Flags: `-e`, `-u`, `-x`, `-f`, `-C`, `-B`, `-i`, `-s`, `-l`, `-o <opt>`, `+o <opt>`, `--login`, `--norc`, `--noprofile`, `--launch`, `--cwd <dir>`, `--log <file>`, `--tools-first`, `--tools=<off|before-system32|prepend>`, `--version`, `--help`, `--`.
 
 Tool precedence options (default `before-system32`):
 - `--tools-first` / `--tools=before-system32`: inserts the sibling `tools` directory (or `RAWBASH_TOOLS_DIR`) immediately before `System32` in `PATH` so POSIX `find`, `sort`, and `timeout` win over Windows `System32` while keeping earlier user tools intact.
