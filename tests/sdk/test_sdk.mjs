@@ -15,6 +15,7 @@ import {
     hasAsarArchiveSegment,
     reorderPathForTools,
     resolveBinaries,
+    resolveSkillTargets,
     resolveUnpackedPath,
     skillPath,
     tryResolveSkillPath,
@@ -321,6 +322,21 @@ await test('tryResolveSkillPath and top-level skillPath work without throwing', 
     assert.equal(typeof skillPath, 'string');
     assert.equal(skillPath, tryResolveSkillPath());
     assert.ok(fs.existsSync(skillPath));
+});
+
+await test('resolveSkillTargets detects ~/.gemini, ~/.gemini/antigravity, and ~/.gemini/config', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rawbash-skills-'));
+    try {
+        fs.mkdirSync(path.join(tmp, '.gemini', 'config'), { recursive: true });
+        const targets = resolveSkillTargets({ homeDir: tmp });
+        assert.ok(targets.includes(path.join(tmp, '.agents', 'skills', 'rawbash')));
+        assert.ok(targets.includes(path.join(tmp, '.gemini', 'skills', 'rawbash')));
+        assert.ok(targets.includes(path.join(tmp, '.gemini', 'config', 'skills', 'rawbash')));
+        assert.equal(targets.includes(path.join(tmp, '.gemini', 'antigravity', 'skills', 'rawbash')), false);
+        assert.equal(targets.includes(path.join(tmp, '.claude', 'skills', 'rawbash')), false);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
 });
 
 await test('ensureToolsDir refuses to delete non-empty caller-owned directory', async () => {

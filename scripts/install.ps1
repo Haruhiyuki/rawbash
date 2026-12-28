@@ -244,6 +244,7 @@ function Get-GlobalSkillTargets([string[]]$ExtraDirs) {
         @{ Parent = '.claude';              Rel = '.claude\skills\rawbash' },
         @{ Parent = '.codex';               Rel = '.codex\skills\rawbash' },
         @{ Parent = '.cursor';              Rel = '.cursor\skills\rawbash' },
+        @{ Parent = '.gemini';              Rel = '.gemini\skills\rawbash' },
         @{ Parent = '.gemini\antigravity';  Rel = '.gemini\antigravity\skills\rawbash' },
         @{ Parent = '.gemini\config';       Rel = '.gemini\config\skills\rawbash' }
     )

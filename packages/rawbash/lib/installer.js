@@ -60,6 +60,7 @@ export function resolveSkillTargets(options = {}) {
         ['.claude', path.join('.claude', 'skills', 'rawbash')],
         ['.codex', path.join('.codex', 'skills', 'rawbash')],
         ['.cursor', path.join('.cursor', 'skills', 'rawbash')],
+        ['.gemini', path.join('.gemini', 'skills', 'rawbash')],
         [path.join('.gemini', 'antigravity'), path.join('.gemini', 'antigravity', 'skills', 'rawbash')],
         [path.join('.gemini', 'config'), path.join('.gemini', 'config', 'skills', 'rawbash')],
     ];
