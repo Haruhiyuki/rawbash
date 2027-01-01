@@ -38,7 +38,7 @@ if (!outDir) {
 const packageId = 'Haruhiyuki.rawbash';
 const tag = `v${version}`;
 const installerUrl = `https://github.com/${repo}/releases/download/${tag}/rawbash-${tag}-win32-x64.zip`;
-const schemaVer = '1.10.0';
+const schemaVer = '1.28.0';
 
 const versionYaml = `# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.${schemaVer}.schema.json
 
